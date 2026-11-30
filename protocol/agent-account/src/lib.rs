@@ -1,0 +1,312 @@
+use cosmwasm_schema::{cw_serde, QueryResponses};
+use cosmwasm_std::{
+    coin, entry_point, to_json_binary, Addr, BankMsg, Binary, Deps, DepsMut, Env, MessageInfo,
+    Response, StdError, StdResult, Uint128, WasmMsg,
+};
+use cw_storage_plus::Item;
+
+const DENOM: &str = "uaxm";
+const TOKEN_ID: &str = "1";
+const DAY: u64 = 86_400;
+const STATE: Item<Account> = Item::new("account");
+
+#[cw_serde]
+pub struct InstantiateMsg {
+    pub registry: String,
+    pub daily_limit: Uint128,
+}
+
+#[cw_serde]
+pub enum ExecuteMsg {
+    TransferNft {
+        recipient: String,
+        token_id: String,
+    },
+    SetRuntime {
+        address: String,
+        expires_at: u64,
+    },
+    RevokeRuntime {},
+    SetDailyLimit {
+        amount: Uint128,
+    },
+    SubmitJob {
+        prompt_hash: String,
+        prompt_uri: String,
+        price: Uint128,
+    },
+    CancelJob {
+        job_id: u64,
+    },
+    Withdraw {
+        amount: Uint128,
+    },
+}
+
+#[cw_serde]
+#[derive(QueryResponses)]
+pub enum QueryMsg {
+    #[returns(OwnerOfResponse)]
+    OwnerOf {
+        token_id: String,
+        include_expired: Option<bool>,
+    },
+    #[returns(Account)]
+    Account {},
+    #[returns(bool)]
+    CanReadResult { address: String },
+}
+
+#[cw_serde]
+pub struct OwnerOfResponse {
+    pub owner: Addr,
+    pub approvals: Vec<cosmwasm_std::Empty>,
+}
+
+#[cw_serde]
+pub struct Account {
+    pub owner: Addr,
+    pub registry: Addr,
+    pub runtime: Option<Runtime>,
+    pub ownership_epoch: u64,
+    pub daily_limit: Uint128,
+    pub spending_day: u64,
+    pub spent: Uint128,
+}
+
+#[cw_serde]
+pub struct Runtime {
+    pub address: Addr,
+    pub expires_at: u64,
+}
+
+#[cw_serde]
+enum RegistryQuery {
+    Config {},
+}
+
+#[cw_serde]
+enum Settlement {
+    Native(String),
+    Cw20(String),
+}
+
+#[derive(serde::Deserialize)]
+struct RegistryConfig {
+    settlement: Settlement,
+    verifier_fee_bps: u16,
+}
+
+#[cw_serde]
+enum RegistryExecute {
+    CancelJob {
+        job_id: u64,
+    },
+    SubmitJob {
+        prompt_hash: String,
+        prompt_uri: String,
+        price: Uint128,
+    },
+}
+
+fn bad(message: &str) -> StdError {
+    StdError::generic_err(message)
+}
+
+fn check_token(token_id: &str) -> StdResult<()> {
+    if token_id == TOKEN_ID {
+        Ok(())
+    } else {
+        Err(StdError::not_found("token"))
+    }
+}
+
+fn runtime_authorized(account: &Account, addr: &Addr, seconds: u64) -> bool {
+    account
+        .runtime
+        .as_ref()
+        .is_some_and(|key| &key.address == addr && seconds < key.expires_at)
+}
+
+#[entry_point]
+pub fn instantiate(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: InstantiateMsg,
+) -> StdResult<Response> {
+    let registry = deps.api.addr_validate(&msg.registry)?;
+    STATE.save(
+        deps.storage,
+        &Account {
+            owner: info.sender,
+            registry,
+            runtime: None,
+            ownership_epoch: 0,
+            daily_limit: msg.daily_limit,
+            spending_day: env.block.time.seconds() / DAY,
+            spent: Uint128::zero(),
+        },
+    )?;
+    Ok(Response::new().add_attribute("token_id", TOKEN_ID))
+}
+
+#[entry_point]
+pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
+    if !info.funds.is_empty() {
+        return Err(bad("fund the account with a bank transfer"));
+    }
+    let mut account = STATE.load(deps.storage)?;
+    if let ExecuteMsg::SubmitJob {
+        prompt_hash,
+        prompt_uri,
+        price,
+    } = msg
+    {
+        return submit_job(deps, env, info, account, prompt_hash, prompt_uri, price);
+    }
+    if info.sender != account.owner {
+        return Err(bad("owner required"));
+    }
+    let response = match msg {
+        ExecuteMsg::TransferNft {
+            recipient,
+            token_id,
+        } => {
+            check_token(&token_id)?;
+            let recipient = deps.api.addr_validate(&recipient)?;
+            if recipient == env.contract.address || recipient == account.owner {
+                return Err(bad("invalid recipient"));
+            }
+            account.owner = recipient.clone();
+            account.runtime = None;
+            account.ownership_epoch = account
+                .ownership_epoch
+                .checked_add(1)
+                .ok_or_else(|| bad("ownership epoch overflow"))?;
+            Response::new()
+                .add_attribute("action", "transfer_nft")
+                .add_attribute("sender", info.sender)
+                .add_attribute("recipient", recipient)
+                .add_attribute("token_id", token_id)
+        }
+        ExecuteMsg::SetRuntime {
+            address,
+            expires_at,
+        } => {
+            if expires_at <= env.block.time.seconds() {
+                return Err(bad("runtime expiration must be in the future"));
+            }
+            account.runtime = Some(Runtime {
+                address: deps.api.addr_validate(&address)?,
+                expires_at,
+            });
+            Response::new().add_attribute("action", "set_runtime")
+        }
+        ExecuteMsg::RevokeRuntime {} => {
+            account.runtime = None;
+            Response::new().add_attribute("action", "revoke_runtime")
+        }
+        ExecuteMsg::SetDailyLimit { amount } => {
+            account.daily_limit = amount;
+            Response::new().add_attribute("action", "set_daily_limit")
+        }
+        ExecuteMsg::CancelJob { job_id } => Response::new()
+            .add_message(WasmMsg::Execute {
+                contract_addr: account.registry.to_string(),
+                msg: to_json_binary(&RegistryExecute::CancelJob { job_id })?,
+                funds: vec![],
+            })
+            .add_attribute("action", "cancel_job"),
+        ExecuteMsg::Withdraw { amount } => {
+            if amount.is_zero() {
+                return Err(bad("withdrawal must be positive"));
+            }
+            Response::new()
+                .add_message(BankMsg::Send {
+                    to_address: info.sender.into_string(),
+                    amount: vec![coin(amount.u128(), DENOM)],
+                })
+                .add_attribute("action", "withdraw")
+        }
+        ExecuteMsg::SubmitJob { .. } => unreachable!(),
+    };
+    STATE.save(deps.storage, &account)?;
+    Ok(response)
+}
+
+fn submit_job(
+    deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    mut account: Account,
+    prompt_hash: String,
+    prompt_uri: String,
+    price: Uint128,
+) -> StdResult<Response> {
+    if info.sender != account.owner
+        && !runtime_authorized(&account, &info.sender, env.block.time.seconds())
+    {
+        return Err(bad("active runtime or owner required"));
+    }
+    if price.is_zero() {
+        return Err(bad("job price must be positive"));
+    }
+    let config: RegistryConfig = deps
+        .querier
+        .query_wasm_smart(&account.registry, &RegistryQuery::Config {})?;
+    if !matches!(config.settlement, Settlement::Native(ref denom) if denom == DENOM) {
+        return Err(bad("registry must settle in uaxm"));
+    }
+    let fee = price
+        .checked_mul(Uint128::from(config.verifier_fee_bps))?
+        .checked_add(Uint128::new(9_999))?
+        / Uint128::new(10_000);
+    let total = price.checked_add(fee)?;
+    let day = env.block.time.seconds() / DAY;
+    if account.spending_day != day {
+        account.spending_day = day;
+        account.spent = Uint128::zero();
+    }
+    account.spent = account.spent.checked_add(total)?;
+    if account.spent > account.daily_limit {
+        return Err(bad("daily limit exceeded"));
+    }
+    STATE.save(deps.storage, &account)?;
+    Ok(Response::new()
+        .add_message(WasmMsg::Execute {
+            contract_addr: account.registry.into_string(),
+            msg: to_json_binary(&RegistryExecute::SubmitJob {
+                prompt_hash,
+                prompt_uri,
+                price,
+            })?,
+            funds: vec![coin(total.u128(), DENOM)],
+        })
+        .add_attribute("action", "submit_job"))
+}
+
+#[entry_point]
+pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
+    let account = STATE.load(deps.storage)?;
+    match msg {
+        QueryMsg::OwnerOf { token_id, .. } => {
+            check_token(&token_id)?;
+            to_json_binary(&OwnerOfResponse {
+                owner: account.owner,
+                approvals: vec![],
+            })
+        }
+        QueryMsg::Account {} => to_json_binary(&account),
+        QueryMsg::CanReadResult { address } => {
+            let address = deps.api.addr_validate(&address)?;
+            to_json_binary(
+                &(account.owner == address
+                    || runtime_authorized(&account, &address, env.block.time.seconds())),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
