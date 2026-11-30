@@ -20,7 +20,10 @@
 """
 
 import json
+import hashlib
 import os
+import re
+import urllib.parse
 import urllib.request
 
 import chain
@@ -31,6 +34,34 @@ import sign
 #: подписи узел и заказчик получили бы 401. Задаётся `set_sign_key` либо
 #: файлом из VI_SIGN_KEY_FILE — так подписывает и `client.py`.
 _SIGN_KEY = None
+MAX_BUNDLE_BYTES = 4 * 1024 * 1024
+
+
+def relay_origin(url):
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username
+            or parts.password or not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*/?", parts.path)
+            or parts.query or parts.fragment):
+        raise ValueError("ретранслятору нужен публичный HTTPS-адрес")
+    return url.rstrip("/")
+
+
+def publish_bundle(origin, job_id, path, timeout=15):
+    key = _sign_key()
+    if key is None:
+        raise ValueError("для публикации связки нужен ключ подписи")
+    with open(path, "rb") as file:
+        body = file.read(MAX_BUNDLE_BYTES + 1)
+    if not body or len(body) > MAX_BUNDLE_BYTES:
+        raise ValueError("недопустимый размер связки")
+    digest = hashlib.sha256(body).hexdigest()
+    url = f"{origin}/upload/{int(job_id)}/{digest}"
+    headers = sign.headers_for(key, url)
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        if response.status != 204 or response.headers.get("X-VI-Bundle") != digest:
+            raise OSError("ретранслятор не подтвердил запись связки")
 
 
 def set_sign_key(priv):

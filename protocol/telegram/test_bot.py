@@ -473,6 +473,20 @@ def test_signed_prompt(tmp):
     b.cfg.allow_unsigned = True
     ok(get() == 200, "ALLOW_UNSIGNED=1 — для старого образа узла")
     srv.shutdown()
+    srv.server_close()
+
+    b.cfg.allow_unsigned = False
+    prefixed = bot.serve_prompts(b.cfg.prompts, 0, allowed=b.active_hashes,
+                                 auth=b.authorize, prefix="/vi-test-prompts")
+    try:
+        origin = f"http://127.0.0.1:{prefixed.server_address[1]}"
+        url = f"{origin}/{ph}.txt"
+        ok(get(ex_key) == 404, "запрос без префикса не обслуживается")
+        url = f"{origin}/vi-test-prompts/{ph}.txt"
+        ok(get(ex_key) == 200, "подпись проверяется с полным путём запроса")
+    finally:
+        prefixed.shutdown()
+        prefixed.server_close()
 
 
 def test_pay(tmp):

@@ -159,6 +159,11 @@ ME=$(axmd keys show node -a --keyring-backend test) || fail "адрес из к�
 ok "рабочий адрес $ME"
 
 say "7. раздача связок"
+delivery_args=(--endpoint "$ENDPOINT")
+if [ -n "${RELAY_URL:-}" ]; then
+    delivery_args+=(--relay "$RELAY_URL")
+    ok "связки публикуются через $RELAY_URL"
+else
 # Не `python3 -m http.server`: тот отдавал связку (вопрос и ответ) любому
 # и навсегда. serve_bundles.py пускает только участников задания и стирает
 # связки закрытых заданий через сутки.
@@ -169,9 +174,14 @@ sleep 2
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$BUNDLE_PORT/")
 [ "$code" = "200" ] || fail "раздача связок не поднялась (ответ $code)"
 ok "связки раздаются на $BUNDLE_PORT; снаружи это должен быть $ENDPOINT"
+fi
 
 say "8. петля"
 echo "  дальше работает loop.py; журнал идёт сюда же"
+if [ -n "${GRANTER:-}" ]; then
+    # Адрес доставки с холодного кошелька объявляется до запуска.
+    delivery_args+=(--granter "$GRANTER")
+fi
 exec python3 -u loop.py \
     --rest "$REST" --contract "$CONTRACT" \
     --base-url "http://127.0.0.1:$VLLM_PORT/v1" \
@@ -179,7 +189,7 @@ exec python3 -u loop.py \
     --send --key node --binary axmd \
     --node "$RPC" --chain-id "$CHAIN_ID" --keyring-backend test \
     --gas-prices "$GAS_PRICES" \
-    --endpoint "$ENDPOINT" \
+    "${delivery_args[@]}" \
     --prompts "$PROMPTS" --bundles "$BUNDLES" \
     --state "$NODE_HOME/loop-state.json" --sign-key "$NODE_HOME/sign.key" \
     --greedy-log "$NODE_HOME/greedy.jsonl" \

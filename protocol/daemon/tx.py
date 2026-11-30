@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -161,7 +162,7 @@ class Axmd:
     def __init__(self, contract, key, chain_id="axiome-1",
                  node="https://api-chain.axiomechain.org",
                  home=None, keyring="test", gas_prices="1uaxm",
-                 gas_adjustment="1.3", binary="axmd", wait=90):
+                 gas_adjustment="1.3", binary="axmd", wait=90, granter=None):
         if shutil.which(binary) is None:
             raise TxFailed(f"{binary} не найден в PATH: отправлять нечем")
         self.contract = contract
@@ -174,6 +175,7 @@ class Axmd:
         self.gas_adjustment = gas_adjustment
         self.binary = binary
         self.wait = wait
+        self.granter = granter
         self._address = None
 
     # --- служебное --------------------------------------------------------
@@ -203,6 +205,9 @@ class Axmd:
         return p.returncode, p.stdout, p.stderr
 
     def address(self):
+        return self.granter or self.signer_address()
+
+    def signer_address(self):
         """Свой адрес из связки. Нужен затем, что петля обязана знать,
         её ли это задание: `submit_answer` принимается только от взявшего,
         а `submit_check` от исполнителя контракт отвергает как самопроверку.
@@ -233,14 +238,27 @@ class Axmd:
         заказчик платит не реестру, а токену — `Send` на токен с
         вложенным сообщением, — и это единственный путь для тех денег.
         """
-        args = ["tx", "wasm", "execute", contract or self.contract,
-                json.dumps(msg, ensure_ascii=False, separators=(",", ":")),
-                "--from", self.key, "--chain-id", self.chain_id,
+        flags = ["--from", self.key, "--chain-id", self.chain_id,
                 "--gas", "auto", "--gas-adjustment", self.gas_adjustment,
-                "--gas-prices", self.gas_prices, "-y", "-o", "json"]
-        if funds:
-            args += ["--amount", funds]
-        rc, out, err = self._run(args + self._tx_flags())
+                "--gas-prices", self.gas_prices, "-y", "-o", "json"] + self._tx_flags()
+        if self.granter:
+            if funds or (contract and contract != self.contract):
+                raise TxFailed("делегированная отправка допускается только в реестр, без средств")
+            message = {"@type": "/cosmwasm.wasm.v1.MsgExecuteContract",
+                       "sender": self.granter, "contract": self.contract,
+                       "msg": msg, "funds": []}
+            unsigned = {"body": {"messages": [message]}, "auth_info": {}, "signatures": []}
+            with tempfile.TemporaryDirectory() as directory:
+                path = directory + "/unsigned.json"
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump(unsigned, file)
+                rc, out, err = self._run(["tx", "authz", "exec", path] + flags)
+        else:
+            args = ["tx", "wasm", "execute", contract or self.contract,
+                    json.dumps(msg, ensure_ascii=False, separators=(",", ":"))]
+            if funds:
+                args += ["--amount", funds]
+            rc, out, err = self._run(args + flags)
         text = f"{out}\n{err}"
         # Отказ на РАЗБОРЕ, до блока: симуляция газа исполняет сообщение, и
         # отказ контракта виден уже здесь. Это обычный путь для гонки за

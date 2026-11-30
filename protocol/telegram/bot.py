@@ -438,7 +438,7 @@ class Store:
 NAME = re.compile(r"^/([0-9a-f]{64})\.txt$")
 
 
-def serve_prompts(directory, port, allowed=None, auth=None):
+def serve_prompts(directory, port, allowed=None, auth=None, prefix=""):
     """Отдавать узлам тексты запросов: только `<хэш>.txt`.
 
     Ничего кроме: ни списка каталога, ни других файлов. Доверия к этому
@@ -458,7 +458,8 @@ def serve_prompts(directory, port, allowed=None, auth=None):
 
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            m = NAME.match(self.path)
+            m = (NAME.fullmatch(self.path.removeprefix(prefix))
+                 if self.path.startswith(prefix + "/") else None)
             p = m and os.path.join(directory, m.group(0)[1:])
             if m and allowed is not None and m.group(1) not in allowed():
                 p = None
@@ -683,6 +684,14 @@ HELP = """Бот проверяемого вывода на Axiome.
 #: модель и кеш выбираются по цепочке, Qwen2.5 и Qwen3 (protocol/УЗЕЛ.md).
 NODE_IMAGE = ("ghcr.io/marselzaripov1988/verifiable-inference-node@sha256:"
               "598261b75d93613f50b42225051c7bedd3640442dcc9d38c1e667eaefa8ad5d7")
+TEST_REGISTRY = "axm106jyr6sdutlwhpng0q9qclxfn5kz20e3np594fyqx38fyzuw0xfs0mm3fm"
+MAIN_REGISTRY = "axm1fe5dsxm3vcnwjkvlgjk9mkvqnl6ggpay3y3r94hls7g3hz4s68tqcp547r"
+RELAY_URLS = {
+    MAIN_REGISTRY: "https://artery-testnet.online/vi-relay-main",
+    TEST_REGISTRY: "https://artery-testnet.online/vi-relay",
+}
+RELAY_IMAGE = ("ghcr.io/marselzaripov1988/verifiable-inference-node@sha256:"
+               "c75a08c0083e5182080ac0dabc1636f30a613be26f50113df6d6609b6bcb4a87")
 GUIDE_URL = ("https://github.com/marselzaripov1988/verifiable-inference/"
              "blob/main/protocol/%D0%A3%D0%97%D0%95%D0%9B.md")
 
@@ -692,7 +701,7 @@ GPU = """🖥 Как подключить свою видеокарту
 
 Что нужно:
 • RTX 4090 (24 ГБ). Именно эта модель: у этого реестра класс {arch}, кеш ядер и эталон сняты на ней. Для 3090 и 5090 свои реестры — в инструкции.
-• Linux, Docker и драйвер NVIDIA; один TCP-порт, открытый наружу.
+• Linux, Docker и драйвер NVIDIA. Для узла за NAT нужен внешний HTTPS-ретранслятор.
 • Кошелёк Axiome (тип монеты 546, не 118), немного AXM на газ и {stake} на залог.
 
 1. Скачать образ:
@@ -702,16 +711,15 @@ docker pull {image}
 {contract}
 
 3. Запустить узел:
-docker run -d --gpus all --name node -p 8081:8081 \\
+docker run -d --gpus all --name node{ports} \\
   -e CONTRACT={contract} \\
-  -e ENDPOINT=http://ВАШ-IP:8081 \\
+  {network} \\
   -e KEY_HEX=<ключ рабочего адреса> \\
   {image}
 Образ сам проверит карту, кеш ядер и пробу на эталоне. Если что-то не так — откажется работать до всяких денег.
-
 4. Проверить: /node <ваш адрес> — запись узла и уведомления о его заданиях.
 
-Залог забирается обратно (withdraw_stake), пока узел не пойман на подмене. Ключ с залогом на арендованную машину везти не нужно — раздел 9 инструкции.
+Залог забирается обратно (withdraw_stake), пока узел не пойман на подмене. При запуске с GRANTER владелец заранее объявляет ENDPOINT в реестре и выдаёт рабочему адресу права по разделу 9 инструкции.
 {hours}
 Полная инструкция: {guide}"""
 
@@ -857,8 +865,13 @@ class Bot:
         except chain.ChainUnavailable:
             arch, stake = "sm_89", "залог реестра (/registry)"
         hours = getattr(self.cfg, "hours", None)
+        relay = RELAY_URLS.get(self.cfg.contract)
         return GPU.format(
-            arch=arch, stake=stake, image=NODE_IMAGE,
+            arch=arch, stake=stake, image=RELAY_IMAGE if relay else NODE_IMAGE,
+            ports="" if relay else " -p 8081:8081",
+            network=(f"-e ENDPOINT={relay} -e RELAY_URL={relay} "
+                     "-e GRANTER=<адрес-владельца>" if relay
+                     else "-e ENDPOINT=http://ВАШ-IP:8081"),
             contract=self.cfg.contract, guide=GUIDE_URL,
             hours=(f"\nЗадания в тестовом режиме идут с {hours[0]}:00 до "
                    f"{hours[1]}:00 по Москве.\n" if hours else ""))

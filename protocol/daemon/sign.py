@@ -394,7 +394,7 @@ class Access:
     в REST незачем."""
 
     def __init__(self, rest, contract, chainmod, ttl=20, now=time.time,
-                 granters=None):
+                 granters=None, agent_accounts=()):
         self.rest, self.contract, self.chain = rest, contract, chainmod
         #: Префикс адресов — тот же, что у адреса контракта: в Cosmos он
         #: один на сеть. Иначе на стенде (wasm1…) адрес спрашивающего
@@ -403,6 +403,7 @@ class Access:
         self.ttl, self.now = ttl, now
         self._granters = granters or self._authz_granters
         self.cache = {}
+        self.agent_accounts = frozenset(agent_accounts)
 
     def _cached(self, key, fn):
         hit = self.cache.get(key)
@@ -443,6 +444,12 @@ class Access:
         return self._cached(("job", int(job_id)), lambda: self.chain.load_job(
             self.rest, self.contract, int(job_id)))
 
+    def account_may_read(self, account, addr):
+        """An NFT transfer revokes access without waiting for the authz cache."""
+        return self.chain.query_smart(self.rest, account, {
+            "can_read_result": {"address": addr},
+        }) is True
+
     def may_read(self, what, job, addr):
         """(можно ли, почему). `what` — "prompt" или "bundle"."""
         st = str(job.get("state", "")).lower()
@@ -450,9 +457,13 @@ class Access:
         if what == "prompt" and job.get("executor") in me \
                 and st in ("claimed", "answered"):
             return True, "исполнитель задания"
-        if what == "bundle" and job.get("client") in me \
-                and st in ("answered", "settled"):
-            return True, "заказчик задания"
+        if what == "bundle" and st in ("answered", "settled"):
+            account = job.get("client")
+            if account in self.agent_accounts:
+                if self.account_may_read(account, addr):
+                    return True, "владелец или рабочий ключ аккаунта агента"
+            elif account in me:
+                return True, "заказчик задания"
         if st == "answered":
             checker = [a for a in me
                        if a != job.get("executor") and self.active(a)]

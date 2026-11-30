@@ -11,6 +11,19 @@ import vecher
 KEY = "ab" * 32
 
 
+class RelayNetwork(unittest.TestCase):
+    def test_ssh_without_bundle_port(self):
+        inst = {"ssh_host": "ssh.example.org", "ssh_port": 34567}
+        self.assertEqual(vecher.addr(inst, True), ("ssh.example.org", 34567, None))
+        self.assertIsNone(vecher.addr(inst))
+
+    def test_launch_sets_both_addresses(self):
+        url = "https://example.org/relay"
+        cmd = vecher.launch_cmd({"contract": "registry", "relay_url": url}, url)
+        self.assertIn("ENDPOINT=" + url, cmd)
+        self.assertIn("RELAY_URL=" + url, cmd)
+
+
 class KeyHex(unittest.TestCase):
     def file(self, data):
         f = tempfile.NamedTemporaryFile(delete=False)
@@ -163,7 +176,7 @@ class SshRefused(unittest.TestCase):
                 save_instance=lambda name, inst_id: None,
                 rent=rent,
                 wait_running=running,
-                addr=lambda inst: ("1.2.3.%d" % inst["id"], 22, 8081),
+                addr=lambda inst, relay=False: ("1.2.3.%d" % inst["id"], 22, 8081),
                 wait_ssh=lambda ip, port: ip in ssh_ok,
                 destroy=lambda conf, name, inst_id: destroyed.append(inst_id),
                 ssh=lambda *a, **k: (0, "да")),              mock.patch.object(vecher, "RENT_RETRY_PAUSE", 0):
@@ -217,7 +230,7 @@ class Down(unittest.TestCase):
                 vecher,
                 load_state=lambda: {"node1": {"instance": 7}},
                 show=lambda conf, i: {"actual_status": "running"},
-                addr=lambda inst: ("1.2.3.4", 22, 8081),
+                addr=lambda inst, relay=False: ("1.2.3.4", 22, 8081),
                 ssh=lambda *a, **k: (0, "ключ стёрт"),
                 vast=lambda conf, *a, **k: calls.append(a) or (0, ""),
                 destroy=lambda conf, name, i: destroyed.append(i),

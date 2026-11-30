@@ -212,7 +212,66 @@ def fresh(tmp, name):
     return d
 
 
+def test_background_collection(tmp):
+    p, ch, _, srv, _ = make(fresh(tmp, "background"), honest("Paris"))
+    try:
+        status, started = call(srv, "POST", "/v1/jobs", {"prompt": "Capital?"})
+        job_id = started["job_id"]
+        ok(status == 202, "фоновый тест: заявка принята")
+        plan = honest("Paris")
+        for phase in (1, 2, 3):
+            plan(ch, job_id, phase)
+            p.collect_pending()
+        saved = p.store.q("SELECT answer, done FROM jobs WHERE job_id=?", job_id)
+        ok(saved == [("Paris", 1)], "ответ сохранён без GET от клиента")
+        p.fetch = lambda *args: (None, None, ["relay expired"])
+        status, job = call(srv, "GET", f"/v1/jobs/{job_id}")
+        ok(status == 200 and job["verified"] and job["answer"] == "Paris",
+           "API отдаёт сохранённый ответ после исчезновения файла на релеере")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_contract_account(tmp):
+    token, account = "test-token", "axm1agentcontract"
+    p, ch, snd, srv, _ = make(fresh(tmp, "nft-account"), honest("Paris"),
+                               api_token=token, api_token_compat="previous-token",
+                               agent_account=account)
+    allowed = {snd.address()}
+
+    def query(rest, contract, request):
+        assert contract == account
+        return request["can_read_result"]["address"] in allowed
+
+    ch.query_smart = query
+    try:
+        status, started = call(srv, "POST", "/v1/jobs", {"prompt": "Capital?"}, token)
+        ok(status == 202 and snd.sent[0][1:] == (None, account),
+           "прокси платит через аккаунт с отдельной подписью за газ")
+        job_id = started["job_id"]
+        plan = honest("Paris")
+        for phase in (1, 2, 3):
+            plan(ch, job_id, phase)
+            p.collect_pending()
+        status, job = call(srv, "GET", f"/v1/jobs/{job_id}", token=token)
+        ok(status == 200 and job["answer"] == "Paris",
+           "прокси отдаёт сохранённый ответ разрешённому рантайму")
+        status, _ = call(srv, "GET", f"/v1/jobs/{job_id}", token="previous-token")
+        ok(status == 200, "действующий токен совместимости получает ответ")
+        allowed.clear()
+        status, _ = call(srv, "GET", f"/v1/jobs/{job_id}", token="previous-token")
+        ok(status == 403, "прежний API-токен не выдаёт сохранённый ответ после отзыва")
+        status, _ = call(srv, "POST", "/v1/jobs", {"prompt": "Again?"}, token)
+        ok(status == 403 and len(snd.sent) == 1, "отозванный рантайм не отправляет сделку")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def run(tmp):
+    test_background_collection(tmp)
+    test_contract_account(tmp)
     # --- честный путь ----------------------------------------------------
     p, ch, snd, srv, _ = make(fresh(tmp, "1"),
                               honest(" Париж.<|im_end|>"))

@@ -37,6 +37,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -178,10 +179,16 @@ def host_port(inst, container_port):
     return None
 
 
-def addr(inst):
+def addr(inst, relay=False):
     """(ip, порт ssh, порт связок) прямого доступа или None."""
     ip = (inst.get("public_ipaddr") or "").strip()
     p22, p8081 = host_port(inst, 22), host_port(inst, 8081)
+    if relay:
+        if ip and p22:
+            return ip, p22, None
+        if inst.get("ssh_host") and inst.get("ssh_port"):
+            return inst["ssh_host"], int(inst["ssh_port"]), None
+        return None
     if ip and p22 and p8081:
         return ip, p22, p8081
     return None
@@ -199,7 +206,7 @@ def wait_running(conf, name, inst_id, minutes):
         if st != last:
             log(name, f"машина {inst_id}: {st}")
             last = st
-        if st == "running" and addr(inst):
+        if st == "running" and addr(inst, conf.get("relay_url")):
             return inst
         time.sleep(15)
     log(name, f"машина {inst_id} не запустилась за {minutes} мин")
@@ -233,9 +240,10 @@ def rent(conf, name, avoid_machines, tried):
         avoid_machines.add(o.get("machine_id"))
         log(name, f"арендую предложение {o['id']}: ${o['dph_total']:.3f}/ч, "
                   f"{o.get('geolocation', '?')}")
+        network = [] if conf.get("relay_url") else ["--direct", "--env", "-p 8081:8081"]
         d = vast_json(conf, "create", "instance", o["id"], "--image", conf["image"],
-                      "--disk", conf["disk"], "--ssh", "--direct",
-                      "--env", "-p 8081:8081", "--onstart-cmd", "sleep infinity")
+                      "--disk", conf["disk"], "--ssh", *network,
+                      "--onstart-cmd", "sleep infinity")
     if not d.get("success") or not d.get("new_contract"):
         log(name, f"аренда не удалась: {json.dumps(d)[:200]}")
         return None
@@ -266,9 +274,11 @@ def wait_ssh(ip, port, minutes=5):
 
 def launch_cmd(conf, endpoint):
     """Команда запуска на машине. Ключ приходит первой строкой stdin."""
-    env = (f"CONTRACT={conf['contract']} ENDPOINT={endpoint} NODE_HOME=/root "
+    env = (f"CONTRACT={conf['contract']} ENDPOINT={shlex.quote(endpoint)} NODE_HOME=/root "
            f"VLLM_PORT=8000 BUNDLE_PORT=8081 PYTHONUNBUFFERED=1 "
            f"MAX_TOKENS={int(conf.get('max_tokens', 2048))}")
+    if conf.get("relay_url"):
+        env += " RELAY_URL=" + shlex.quote(conf["relay_url"])
     return ("read -r KEY_HEX; KEY_HEX=$(printf %s \"$KEY_HEX\" | tr -cd 0-9a-fA-F); "
             f"export KEY_HEX {env}; cd /root; "
             "nohup setsid /opt/node/start.sh > /root/node.log 2>&1 < /dev/null & "
@@ -334,7 +344,7 @@ def node_up(conf, node, avoid_machines, tried, results):
             log(name, "ОТКАЗ: машины нет")
             results[name] = False
             return
-        ip, p22, p8081 = addr(inst)
+        ip, p22, p8081 = addr(inst, conf.get("relay_url"))
         if wait_ssh(ip, p22):
             break
         log(name, f"ssh {ip}:{p22} не пускает — уничтожаю и беру другую")
@@ -342,7 +352,7 @@ def node_up(conf, node, avoid_machines, tried, results):
         save_instance(name, None)
         inst = None
 
-    endpoint = f"http://{ip}:{p8081}"
+    endpoint = conf.get("relay_url") or f"http://{ip}:{p8081}"
     if ssh(ip, p22, RUNNING)[1].endswith("да"):
         log(name, "петля уже работает — не трогаю")
         results[name] = True
@@ -577,8 +587,8 @@ def node_down(conf, node):
         log(name, f"машины {inst_id} уже нет")
         save_instance(name, None)
         return
-    if inst.get("actual_status") == "running" and addr(inst):
-        ip, p22, _ = addr(inst)
+    if inst.get("actual_status") == "running" and addr(inst, conf.get("relay_url")):
+        ip, p22, _ = addr(inst, conf.get("relay_url"))
         try:
             code, out = ssh(ip, p22, WIPE, timeout=90)
             log(name, out[-40:] or f"ssh код {code}")
@@ -607,7 +617,7 @@ def cmd_status(conf):
         if inst is None:
             print(f"{n['name']}: машины нет")
             continue
-        a = addr(inst)
+        a = addr(inst, conf.get("relay_url"))
         print(f"{n['name']}: {inst_id} {inst.get('actual_status')} "
               f"${inst.get('dph_total', 0):.3f}/ч {a[0] + ':' + str(a[1]) if a else ''}")
     try:
@@ -641,10 +651,10 @@ def cmd_stake(conf):
     for n in conf["nodes"]:
         inst_id = (st.get(n["name"]) or {}).get("instance")
         inst = show(conf, inst_id) if inst_id else None
-        if not inst or not addr(inst):
+        if not inst or not addr(inst, conf.get("relay_url")):
             log(n["name"], "машина не запущена — сначала up")
             continue
-        ip, p22, _ = addr(inst)
+        ip, p22, _ = addr(inst, conf.get("relay_url"))
         code, out = ssh(ip, p22, "bash -s", stdin=sh, timeout=240)
         log(n["name"], out[-300:])
     return 0

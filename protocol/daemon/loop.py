@@ -342,7 +342,7 @@ class Loop:
                  min_left=0, max_checks=1, max_scan=200, max_tokens=200,
                  skip_expired=False, endpoint=None, out=None,
                  gas_denom=None, min_gas=0, gas_every=600, clock=time.time,
-                 greedy_log=None):
+                 greedy_log=None, relay=None):
         self.rest = rest
         self.contract = contract
         self.sender = sender
@@ -351,6 +351,7 @@ class Loop:
         self.dtype = dtype
         self.roles = tuple(roles)
         self.bundles = bundles
+        self.relay = relay
         self.prompts = tuple(prompts)
         self.peers = tuple(peers)
         self.state_path = state_path
@@ -387,7 +388,8 @@ class Loop:
         if not self.gas_denom or self.min_gas <= 0:
             return None
         try:
-            have = chain.balance(self.rest, me, self.gas_denom)
+            payer = self.sender.signer_address() if isinstance(self.sender, tx.Axmd) else me
+            have = chain.balance(self.rest, payer, self.gas_denom)
         except chain.ChainUnavailable:
             return None
         if have < self.min_gas:
@@ -542,6 +544,16 @@ class Loop:
         return {"do": "answer", "job_id": job_id, "res": res}, None
 
     def do_answer(self, job_id, job, params, now, record=None):
+        msg = self.prepare_answer(job_id, job, params, now, record)
+        if msg and self.relay:
+            try:
+                delivery.publish_bundle(self.relay, job_id, self.bundle_path(job_id))
+            except (OSError, ValueError) as e:
+                self.say(f"  {job_id}: публикация связки не удалась ({e}); повторим")
+                return None
+        return msg
+
+    def prepare_answer(self, job_id, job, params, now, record=None):
         """Породить ответ и собрать `submit_answer`.
 
         Готовая связка ПЕРЕИСПОЛЬЗУЕТСЯ, если сходится с заданием. Это не
@@ -806,6 +818,8 @@ def main():
                    help="цена газа. На девнете единица другая")
     p.add_argument("--address", help="свой адрес. Нужен без --send: без "
                                      "ключа взять его негде")
+    p.add_argument("--granter", help="адрес узла, выдавшего рабочему ключу права authz")
+    p.add_argument("--relay", help="публичный HTTPS-адрес ретранслятора связок")
     p.add_argument("--prompts", action="append", default=[],
                    help="где искать запросы: каталог или http(s). Можно "
                         "несколько раз")
@@ -844,6 +858,15 @@ def main():
     p.add_argument("--skip-expired", action="store_true",
                    help="не проверять задания с вышедшим сроком сбора")
     a = p.parse_args()
+    if a.granter and not a.send:
+        p.error("--granter требует --send")
+    if a.relay:
+        try:
+            a.relay = delivery.relay_origin(a.relay)
+        except ValueError as e:
+            p.error(str(e))
+        if not a.bundles or not a.sign_key or a.endpoint != a.relay:
+            p.error("--relay требует --bundles, --sign-key и совпадающий --endpoint")
 
     roles = ("executor", "checker") if a.role == "both" else (a.role,)
 
@@ -865,7 +888,8 @@ def main():
             sender = tx.Axmd(a.contract, a.key, chain_id=a.chain_id,
                              node=a.node, home=a.home,
                              keyring=a.keyring_backend, binary=a.binary,
-                             gas_prices=a.gas_prices)
+                             gas_prices=a.gas_prices, granter=a.granter)
+            sender.signer_address()
             me = sender.address()
         except tx.TxFailed as e:
             print(f"ОТКАЗ: {e}", file=sys.stderr)
@@ -880,6 +904,11 @@ def main():
         me = a.address
         print("без отправки: сделки не уходят, сообщения печатаются",
               file=sys.stderr)
+
+    if a.granter and a.endpoint:
+        record = chain.load_executor(a.rest, a.contract, me)
+        if not record or record.get("endpoint") != a.endpoint:
+            p.error("владелец узла должен заранее объявить указанный --endpoint")
 
     if a.bundles:
         os.makedirs(a.bundles, exist_ok=True)
@@ -906,9 +935,9 @@ def main():
                 prompts=a.prompts, peers=a.peers, state_path=a.state,
                 min_left=a.min_time_left, max_checks=a.max_checks,
                 max_scan=a.max_scan, max_tokens=a.max_tokens,
-                skip_expired=a.skip_expired, endpoint=a.endpoint,
+                skip_expired=a.skip_expired, endpoint=None if a.granter else a.endpoint,
                 gas_denom=chain.gas_denom(a.gas_prices), min_gas=a.min_gas,
-                greedy_log=a.greedy_log)
+                greedy_log=a.greedy_log, relay=a.relay)
     print(f"узел {me}, роли {'+'.join(roles)}", file=sys.stderr)
 
     # Подряд неразобранных отказов. Один такой не должен убивать узел:

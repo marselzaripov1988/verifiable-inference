@@ -40,6 +40,7 @@ import sqlite3
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
@@ -77,6 +78,7 @@ class Config:
                 raise SystemExit(f"ОТКАЗ: не задан {k} (см. README.md)")
             return v
         self.contract = need("CONTRACT")
+        self.agent_account = env.get("AGENT_ACCOUNT", "").strip() or None
         #: Файл с ключом агента (64 hex, `keytool.py`): подпись сделок,
         #: подпись запросов к узлам и расшифровка ответов.
         self.sign_key = need("SIGN_KEY")
@@ -100,7 +102,8 @@ class Config:
         self.api_host = env.get("API_HOST", "127.0.0.1")
         self.api_port = int(env.get("API_PORT", "8088"))
         self.api_token = env.get("API_TOKEN", "").strip() or None
-        if self.api_host not in ("127.0.0.1", "localhost", "::1") \
+        self.api_token_compat = env.get("API_TOKEN_COMPAT", "").strip() or None
+        if (self.agent_account or self.api_host not in ("127.0.0.1", "localhost", "::1")) \
                 and not self.api_token:
             raise SystemExit("ОТКАЗ: API открыт наружу (API_HOST="
                              f"{self.api_host}) без API_TOKEN — любой, кто "
@@ -135,6 +138,10 @@ class Config:
                              f"{', '.join(CHAT_TEMPLATES)}, а не "
                              f"{self.template!r}")
         self.db = env.get("DB", "./agent.sqlite")
+        if self.agent_account:
+            self.db = need("DB")
+            if self.signer != "python":
+                raise SystemExit("AGENT_ACCOUNT требует SIGNER=python")
 
 
 MODES = ("settled", "answer")
@@ -161,6 +168,18 @@ class Store:
             cur = self.db.execute(sql, args)
             self.db.commit()
             return cur.fetchall()
+
+    def bind_account(self, account):
+        """Keep cached answers scoped to the wallet that owns their jobs."""
+        self.q("CREATE TABLE IF NOT EXISTS agent_identity (account TEXT PRIMARY KEY)")
+        rows = self.q("SELECT account FROM agent_identity")
+        if rows:
+            if rows != [(account,)]:
+                raise SystemExit("DB принадлежит другому аккаунту агента")
+        elif account:
+            if self.q("SELECT 1 FROM jobs LIMIT 1"):
+                raise SystemExit("Для AGENT_ACCOUNT нужна отдельная DB")
+            self.q("INSERT INTO agent_identity VALUES (?)", account)
 
     def spent(self, day):
         """Потрачено за сутки — по поставленным, вместе с возвращёнными.
@@ -247,17 +266,24 @@ class Proxy:
                  now=time.time, sleep=time.sleep):
         self.cfg, self.store, self.sender, self.chain = (cfg, store, sender,
                                                          chainmod)
+        self.agent_account = getattr(cfg, "agent_account", None)
         self.fetch, self.sources, self.now, self.sleep = (fetch, sources,
                                                           now, sleep)
         #: Одна сделка за раз: у кошелька один номер последовательности.
         #: Под тем же замком — проверка потолка, иначе два запроса разом
         #: оба прошли бы под ним и вместе его превысили.
         self.tx_lock = threading.Lock()
+        self.job_locks = [threading.Lock() for _ in range(64)]
         self._params, self._params_at = None, 0
         #: Хэши, выложенные до сделки: между файлом и строкой в базе
         #: проходит сделка, и раздавать текст в это время уже нужно.
         self.pending = set()
         self.access = sign.Access(cfg.rest, cfg.contract, chainmod, now=now)
+
+    def require_account_access(self):
+        if self.agent_account and not self.access.account_may_read(
+                self.agent_account, self.sender.address()):
+            raise Refused(403, "рабочий ключ аккаунта отозван или истёк")
 
     def params(self):
         if not self._params or self.now() - self._params_at > 300:
@@ -353,7 +379,11 @@ class Proxy:
             msg, funds, _ = client.submit_message(p, ph, self.cfg.price,
                                                   self.cfg.prompt_uri)
             try:
-                res = self.sender.send(msg, funds=funds)
+                if self.agent_account:
+                    # The outer signer pays gas. The contract pays the registry.
+                    res = self.sender.send(msg, contract=self.agent_account)
+                else:
+                    res = self.sender.send(msg, funds=funds)
             except Exception as e:
                 self.pending.discard(ph)
                 if ph not in self.active_hashes():
@@ -380,7 +410,32 @@ class Proxy:
 
     # --- присмотр за заданием ---------------------------------------------
 
+    def collect_pending(self):
+        """Advance jobs even when no API client is connected."""
+        # The relay retains settled results for one day by default. Retry
+        # beyond that window briefly, then leave old jobs to manual inspection.
+        cutoff = self.now() - 2 * 86400
+        rows = self.store.q(
+            "SELECT job_id FROM jobs WHERE done=0 "
+            "AND (state != 'settled' OR created >= ?) ORDER BY job_id", cutoff,
+        )
+        for (job_id,) in rows:
+            try:
+                self.step(job_id)
+            except Exception as exc:
+                print(f"collect job {job_id}: {exc}", file=sys.stderr)
+
+    def collect_forever(self):
+        while True:
+            self.collect_pending()
+            self.sleep(max(5, self.cfg.poll))
+
     def step(self, job_id):
+        # HTTP reads, synchronous requests and the collector share job state.
+        with self.job_locks[job_id % len(self.job_locks)]:
+            return self._step(job_id)
+
+    def _step(self, job_id):
         """Один шаг по заданию: прочитать цепочку, забрать ответ, снять
         невзятое по сроку. Возвращает состояние для агента."""
         rows = self.store.q("SELECT created,total,txhash,done,answer,state,"
@@ -406,7 +461,7 @@ class Proxy:
                                           job, ()), job_id)
                     if b is not None:
                         answer = b["answer"]
-                if state == "open" and \
+                if state == "open" and not self.agent_account and \
                         self.now() - created > self.cfg.open_timeout:
                     if self.cancel(job_id):
                         state, guilty = "settled", None
@@ -504,6 +559,8 @@ def make_handler(proxy):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if proxy.agent_account:
+                self.send_header("Cache-Control", "private, no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -515,13 +572,22 @@ def make_handler(proxy):
             self._send(code, {"error": err})
 
         def _authed(self):
-            if not cfg.api_token:
-                return True
-            got = self.headers.get("Authorization", "")
-            if secrets.compare_digest(got, f"Bearer {cfg.api_token}"):
-                return True
-            self._error(401, "нужен заголовок Authorization: Bearer <API_TOKEN>")
-            return False
+            got = self.headers.get("Authorization", "").encode()
+            tokens = (cfg.api_token, getattr(cfg, "api_token_compat", None))
+            if cfg.api_token and not any(
+                    secrets.compare_digest(got, f"Bearer {value}".encode())
+                    for value in tokens if value):
+                self._error(401, "нужен заголовок Authorization: Bearer <API_TOKEN>")
+                return False
+            try:
+                proxy.require_account_access()
+            except Refused as e:
+                self._error(e.code, str(e))
+                return False
+            except chain.ChainUnavailable:
+                self._error(503, "права аккаунта недоступны")
+                return False
+            return True
 
         def _json(self):
             n = int(self.headers.get("Content-Length") or 0)
@@ -547,7 +613,13 @@ def make_handler(proxy):
                     "owned_by": "verifiable-inference"}]})
             m = re.fullmatch(r"/v1/jobs/(\d+)", self.path)
             if m:
-                return self._send(200, proxy.step(int(m.group(1))))
+                try:
+                    result = proxy.step(int(m.group(1)))
+                except Refused as e:
+                    return self._error(e.code, str(e))
+                if self._authed():
+                    return self._send(200, result)
+                return
             self._error(404, "нет такого пути")
 
         def _health(self):
@@ -555,7 +627,7 @@ def make_handler(proxy):
                 p = proxy.params()
                 _, fee, total = client.totals(p, cfg.price)
                 self._send(200, {
-                    "ok": True, "agent": proxy.sender.address(),
+                    "ok": True, "agent": proxy.agent_account or proxy.sender.address(),
                     "contract": cfg.contract, "model": p.pinned_model,
                     "price": cfg.price, "verifier_fee": fee,
                     "per_request": total, "denom": DENOM,
@@ -607,6 +679,8 @@ def make_handler(proxy):
                                                            "no_verdict"):
                     code, text = failure(s)
                     return self._error(code, text, {"job_id": job_id})
+                if not self._authed():
+                    return
                 self._send(200, completion_body(
                     kind, s, proxy.params().pinned_model, created))
             except BadRequest as e:
@@ -628,7 +702,8 @@ def make_sender(cfg, key):
     if cfg.signer == "python":
         return wallet.Wallet(cfg.contract, key, rest=cfg.rest,
                              chain_id=cfg.chain_id,
-                             gas_prices=cfg.gas_prices)
+                             gas_prices=cfg.gas_prices,
+                             hrp=cfg.contract.split("1", 1)[0])
     return tx.Axmd(cfg.contract, cfg.key, chain_id=cfg.chain_id,
                    node=cfg.node, home=cfg.home, keyring=cfg.keyring,
                    gas_prices=cfg.gas_prices)
@@ -637,8 +712,10 @@ def make_sender(cfg, key):
 def main():
     cfg = Config()
     store = Store(cfg.db)
+    store.bind_account(cfg.agent_account)
     key = sign.load_key(cfg.sign_key)
-    mine = sign.address(sign.pubkey(key))
+    hrp = cfg.contract.split("1", 1)[0]
+    mine = sign.address(sign.pubkey(key), hrp)
     sender = make_sender(cfg, key)
     if mine != sender.address():
         raise SystemExit(f"ОТКАЗ: SIGN_KEY даёт {mine}, а ключ {cfg.key} — "
@@ -646,13 +723,18 @@ def main():
                          f"заказчику, а заказчик — адрес KEY")
     delivery.set_sign_key(key)
     proxy = Proxy(cfg, store, sender)
+    if cfg.agent_account:
+        account = chain.query_smart(cfg.rest, cfg.agent_account, {"account": {}})
+        if account["registry"] != cfg.contract:
+            raise SystemExit("AGENT_ACCOUNT привязан к другому реестру")
     p = proxy.params()
     _, fee, total = client.totals(p, cfg.price)
     print(f"агент {mine}, реестр {cfg.contract}, модель {p.pinned_model}; "
           f"запрос стоит {cfg.price} + {fee} = {total} {DENOM}, потолок "
           f"{cfg.max_spend} {DENOM} в сутки", file=sys.stderr)
     try:
-        print(f"на кошельке {chain.balance(cfg.rest, mine, DENOM)} {DENOM}",
+        payer = cfg.agent_account or mine
+        print(f"на кошельке {chain.balance(cfg.rest, payer, DENOM)} {DENOM}",
               file=sys.stderr)
     except chain.ChainUnavailable as e:
         print(f"баланс не прочитан: {e}", file=sys.stderr)
@@ -660,13 +742,15 @@ def main():
     if n:
         print(f"стёрто текстов закрытых заданий: {n}", file=sys.stderr)
     serve_prompts(cfg.prompts, cfg.prompt_port, allowed=proxy.active_hashes,
-                  auth=proxy.authorize)
+                  auth=proxy.authorize, prefix=urlsplit(cfg.prompt_uri).path)
     print(f"тексты узлам: :{cfg.prompt_port}, снаружи {cfg.prompt_uri}",
           file=sys.stderr)
     srv = http.server.ThreadingHTTPServer((cfg.api_host, cfg.api_port),
                                           make_handler(proxy))
     print(f"API агента: http://{cfg.api_host}:{cfg.api_port}/v1",
           file=sys.stderr)
+    threading.Thread(target=proxy.collect_forever, name="collect-jobs",
+                     daemon=True).start()
     srv.serve_forever()
 
 

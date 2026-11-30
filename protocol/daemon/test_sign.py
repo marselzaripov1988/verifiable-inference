@@ -245,13 +245,27 @@ def test_bundle_server():
     jobs = {5: {"state": "answered", "executor": "axm1ex", "client": cl,
                 "answered_at": 9_000}}
 
+    agent = "axm1agentcontract"
+    new_key = os.urandom(32)
+    new_owner = sign.address(sign.pubkey(new_key))
+    granted = {cl}
+    available = [True]
+
     class C(FakeChain):
         def load_job(self, rest, contract, job_id):
             return dict(jobs[int(job_id)])
 
+        def query_smart(self, rest, contract, query):
+            import chain
+            assert contract == agent
+            if not available[0]:
+                raise chain.ChainUnavailable("mock outage")
+            return query["can_read_result"]["address"] in granted
+
     access = sign.Access("rest", "axm1reg", C({ch: {"status": "active"}}),
                          ttl=0, now=lambda: now[0],
-                         granters=lambda g: set())
+                         granters=lambda g: {agent} if g == cl else set(),
+                         agent_accounts=[agent])
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "5.json")
         with open(path, "w", encoding="utf-8") as f:
@@ -284,6 +298,7 @@ def test_bundle_server():
             url, headers=sign.headers_for(cl_key, url, now=now[0])))
         raw_body = r.read()
         ok(r.headers.get(sign.H_SEALED) == "1"
+           and r.headers.get("Cache-Control") == "private, no-store"
            and "тайна".encode() not in raw_body,
            "по проводу идёт шифр, а не текст")
         ok(b"\xd1\x82\xd0\xb0\xd0\xb9" not in raw_body
@@ -308,6 +323,19 @@ def test_bundle_server():
         jobs[5]["state"] = "settled"
         ok(get("5.json", ch_key) == 403, "закрытое: узлу — уже нет")
         ok(get("5.json", cl_key) == 200, "закрытое: заказчику — ещё да")
+        jobs[5]["client"] = agent
+        ok(get("5.json", cl_key) == 200, "ключ аккаунта до передачи — 200")
+        granted.clear()
+        granted.add(new_owner)
+        ok(get("5.json", cl_key) == 403,
+           "прежний ключ после передачи — 403, даже при старом authz-разрешении")
+        with urllib.request.urlopen(urllib.request.Request(
+                url, headers=sign.headers_for(new_key, url, now=now[0]))) as resp:
+            payload = sign.open_sealed(new_key, resp.read()).decode()
+            ok("тайна" in payload, "новый владелец расшифровал тот же ответ")
+        available[0] = False
+        ok(get("5.json", new_key) == 503, "при недоступной цепочке ответ закрыт")
+        available[0] = True
         now[0] = 9_000 + 3601
         ok(get("5.json", cl_key) == 404 and not os.path.exists(path),
            "после срока хранения связка стёрта")
