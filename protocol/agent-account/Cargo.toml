@@ -6,6 +6,9 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+ica = ["cosmwasm-std/stargate", "dep:bech32", "dep:prost"]
+
 [dependencies]
 cosmwasm-std = "1.5.11"
 cosmwasm-schema = "1.5.11"
@@ -13,6 +16,8 @@ serde = { version = "1", features = ["derive"] }
 cw-storage-plus = "1.2"
 zeroize = "=1.8.1"
 base64ct = "=1.6.0"
+bech32 = { version = "0.9", optional = true }
+prost = { version = "0.13", optional = true }
 
 [profile.release]
 lto = true

@@ -1,0 +1,272 @@
+diff --git a/app/app.go b/app/app.go
+index 1217a93..22e2c1b 100755
+--- a/app/app.go
++++ b/app/app.go
+@@ -14,17 +14,17 @@ import (
+ 	_ "github.com/axiome-pro/axm-node/x/wasm"
+ 	dbm "github.com/cosmos/cosmos-db"
+ 
+-	distrkeeper "github.com/axiome-pro/axm-node/x/distribution/keeper"
+-	"github.com/axiome-pro/axm-node/x/genutil"
+-	genutiltypes "github.com/axiome-pro/axm-node/x/genutil/types"
+ 	"cosmossdk.io/core/appconfig"
+ 	"cosmossdk.io/depinject"
+ 	"cosmossdk.io/log"
+ 	storetypes "cosmossdk.io/store/types"
++	distrkeeper "github.com/axiome-pro/axm-node/x/distribution/keeper"
++	"github.com/axiome-pro/axm-node/x/genutil"
++	genutiltypes "github.com/axiome-pro/axm-node/x/genutil/types"
+ 
++	upgradekeeper "cosmossdk.io/x/upgrade/keeper"
+ 	slashigkeeper "github.com/axiome-pro/axm-node/x/slashing/keeper"
+ 	stakingkeeper "github.com/axiome-pro/axm-node/x/staking/keeper"
+-	upgradekeeper "cosmossdk.io/x/upgrade/keeper"
+ 	"github.com/cosmos/cosmos-sdk/baseapp"
+ 	"github.com/cosmos/cosmos-sdk/client"
+ 	"github.com/cosmos/cosmos-sdk/codec"
+@@ -39,14 +39,15 @@ import (
+ 	bankkeeper "github.com/cosmos/cosmos-sdk/x/bank/keeper"
+ 	consensuskeeper "github.com/cosmos/cosmos-sdk/x/consensus/keeper"
+ 	capabilitykeeper "github.com/cosmos/ibc-go/modules/capability/keeper"
++	ica "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts"
+ 	ibctransferkeeper "github.com/cosmos/ibc-go/v8/modules/apps/transfer/keeper"
+ 	ibckeeper "github.com/cosmos/ibc-go/v8/modules/core/keeper"
+ 
++	_ "cosmossdk.io/api/cosmos/tx/config/v1" // import for side-effects
++	_ "cosmossdk.io/x/upgrade"
+ 	_ "github.com/axiome-pro/axm-node/x/distribution" // import for side-effects
+ 	_ "github.com/axiome-pro/axm-node/x/slashing"     // import for side-effects
+ 	_ "github.com/axiome-pro/axm-node/x/staking"      // import for side-effects
+-	_ "cosmossdk.io/api/cosmos/tx/config/v1"        // import for side-effects
+-	_ "cosmossdk.io/x/upgrade"
+ 	// CosmWasm imports
+ 	_ "cosmossdk.io/x/feegrant/module" // import for side-effects
+ 	"github.com/CosmWasm/wasmd/x/wasm"
+@@ -98,6 +99,7 @@ type AxmApp struct {
+ 	CapabilityKeeper     *capabilitykeeper.Keeper
+ 	IBCKeeper            *ibckeeper.Keeper
+ 	TransferKeeper       ibctransferkeeper.Keeper
++	icaModule            ica.AppModule
+ 	ScopedIBCKeeper      capabilitykeeper.ScopedKeeper
+ 	ScopedTransferKeeper capabilitykeeper.ScopedKeeper
+ 
+diff --git a/app/app.yaml b/app/app.yaml
+index c1dfac2..0ec91f5 100755
+--- a/app/app.yaml
++++ b/app/app.yaml
+@@ -13,7 +13,7 @@ modules:
+       # NOTE: The genutils module must occur after staking so that pools are properly initialized with tokens from genesis accounts.
+       # NOTE: The genutils module must also occur after auth so that it can access the params from auth.
+       # NOTE: capability must be initialized before ibc and transfer (port binding claims capabilities).
+-      init_genesis: [ capability, auth, authz, bank, feegrant, distribution, referral, staking, slashing, vote, genutil, upgrade, ibc, transfer, wasm ]
++      init_genesis: [ capability, auth, authz, bank, feegrant, distribution, referral, staking, slashing, vote, genutil, upgrade, ibc, transfer, interchainaccounts, wasm ]
+       override_store_keys:
+         - module_name: auth
+           kv_store_key: acc
+@@ -32,6 +32,7 @@ modules:
+         - account: referral
+           permissions: [ minter, burner ]
+         - account: vote
++        - account: interchainaccounts
+         - account: transfer
+           permissions: [ minter, burner ]
+       authority: vote
+diff --git a/app/ibc.go b/app/ibc.go
+index f4de932..c85726a 100644
+--- a/app/ibc.go
++++ b/app/ibc.go
+@@ -15,6 +15,14 @@ import (
+ 	"github.com/cosmos/ibc-go/modules/capability"
+ 	capabilitykeeper "github.com/cosmos/ibc-go/modules/capability/keeper"
+ 	capabilitytypes "github.com/cosmos/ibc-go/modules/capability/types"
++	ica "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts"
++	icacontroller "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/controller"
++	icacontrollerkeeper "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/controller/keeper"
++	icacontrollertypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/controller/types"
++	icahost "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/host"
++	icahostkeeper "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/host/keeper"
++	icahosttypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/host/types"
++	icatypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/types"
+ 	ibctransfer "github.com/cosmos/ibc-go/v8/modules/apps/transfer"
+ 	ibctransferkeeper "github.com/cosmos/ibc-go/v8/modules/apps/transfer/keeper"
+ 	ibctransfertypes "github.com/cosmos/ibc-go/v8/modules/apps/transfer/types"
+@@ -85,6 +93,8 @@ func (app *AxmApp) registerIBCModules() error {
+ 		storetypes.NewKVStoreKey(capabilitytypes.StoreKey),
+ 		storetypes.NewKVStoreKey(ibcexported.StoreKey),
+ 		storetypes.NewKVStoreKey(ibctransfertypes.StoreKey),
++		storetypes.NewKVStoreKey(icacontrollertypes.StoreKey),
++		storetypes.NewKVStoreKey(icahosttypes.StoreKey),
+ 		storetypes.NewMemoryStoreKey(capabilitytypes.MemStoreKey),
+ 	); err != nil {
+ 		return err
+@@ -99,6 +109,8 @@ func (app *AxmApp) registerIBCModules() error {
+ 	)
+ 	scopedIBCKeeper := app.CapabilityKeeper.ScopeToModule(ibcexported.ModuleName)
+ 	scopedTransferKeeper := app.CapabilityKeeper.ScopeToModule(ibctransfertypes.ModuleName)
++	scopedICAController := app.CapabilityKeeper.ScopeToModule(icacontrollertypes.SubModuleName)
++	scopedICAHost := app.CapabilityKeeper.ScopeToModule(icahosttypes.SubModuleName)
+ 	app.CapabilityKeeper.Seal()
+ 
+ 	app.IBCKeeper = ibckeeper.NewKeeper(
+@@ -124,12 +136,25 @@ func (app *AxmApp) registerIBCModules() error {
+ 		authority,
+ 	)
+ 
++	controller := icacontrollerkeeper.NewKeeper(
++		app.appCodec, app.GetKey(icacontrollertypes.StoreKey), nil,
++		app.IBCKeeper.ChannelKeeper, app.IBCKeeper.ChannelKeeper, app.IBCKeeper.PortKeeper,
++		scopedICAController, app.MsgServiceRouter(), authority,
++	)
++	host := icahostkeeper.NewKeeper(
++		app.appCodec, app.GetKey(icahosttypes.StoreKey), nil,
++		app.IBCKeeper.ChannelKeeper, app.IBCKeeper.ChannelKeeper, app.IBCKeeper.PortKeeper,
++		app.AccountKeeper, scopedICAHost, app.MsgServiceRouter(), authority,
++	)
+ 	ibcRouter := porttypes.NewRouter().
+-		AddRoute(ibctransfertypes.ModuleName, ibctransfer.NewIBCModule(app.TransferKeeper))
++		AddRoute(ibctransfertypes.ModuleName, ibctransfer.NewIBCModule(app.TransferKeeper)).
++		AddRoute(icacontrollertypes.SubModuleName, icacontroller.NewIBCMiddleware(nil, controller)).
++		AddRoute(icahosttypes.SubModuleName, icahost.NewIBCModule(host))
+ 	app.IBCKeeper.SetRouter(ibcRouter)
+ 
+ 	app.ScopedIBCKeeper = scopedIBCKeeper
+ 	app.ScopedTransferKeeper = scopedTransferKeeper
++	app.icaModule = ica.NewAppModule(&controller, &host)
+ 
+ 	sdkstakingtypes.RegisterQueryServer(app.GRPCQueryRouter(), &sdkStakingQuery{k: app.StakingKeeper})
+ 
+@@ -137,6 +162,7 @@ func (app *AxmApp) registerIBCModules() error {
+ 		capability.NewAppModule(app.appCodec, *app.CapabilityKeeper, false),
+ 		ibc.NewAppModule(app.IBCKeeper),
+ 		ibctransfer.NewAppModule(app.TransferKeeper),
++		app.icaModule,
+ 		ibctm.NewAppModule(),
+ 	)
+ }
+@@ -154,6 +180,7 @@ func RegisterIBC(registry cdctypes.InterfaceRegistry) map[string]appmodule.AppMo
+ 		capabilitytypes.ModuleName:  capability.AppModule{},
+ 		ibcexported.ModuleName:      ibc.AppModule{},
+ 		ibctransfertypes.ModuleName: ibctransfer.AppModule{},
++		icatypes.ModuleName:         ica.AppModule{},
+ 		ibctm.ModuleName:            ibctm.AppModule{},
+ 	}
+ 	for name, m := range modules {
+diff --git a/app/upgrades.go b/app/upgrades.go
+index 807e70e..5ebc09f 100755
+--- a/app/upgrades.go
++++ b/app/upgrades.go
+@@ -3,18 +3,21 @@ package app
+ import (
+ 	"context"
+ 
++	storetypes "cosmossdk.io/store/types"
++	upgradetypes "cosmossdk.io/x/upgrade/types"
+ 	"github.com/axiome-pro/axm-node/x/referral"
+ 	"github.com/axiome-pro/axm-node/x/referral/keeper"
+ 	stakingkeeper "github.com/axiome-pro/axm-node/x/staking/keeper"
+ 	stakingtypes "github.com/axiome-pro/axm-node/x/staking/types"
+-	storetypes "cosmossdk.io/store/types"
+-	upgradetypes "cosmossdk.io/x/upgrade/types"
+-	capabilitytypes "github.com/cosmos/ibc-go/modules/capability/types"
+-	ibctransfertypes "github.com/cosmos/ibc-go/v8/modules/apps/transfer/types"
+-	ibcexported "github.com/cosmos/ibc-go/v8/modules/core/exported"
+ 	sdk "github.com/cosmos/cosmos-sdk/types"
+ 	authkeeper "github.com/cosmos/cosmos-sdk/x/auth/keeper"
+ 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
++	capabilitytypes "github.com/cosmos/ibc-go/modules/capability/types"
++	icacontrollertypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/controller/types"
++	icahosttypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/host/types"
++	icatypes "github.com/cosmos/ibc-go/v8/modules/apps/27-interchain-accounts/types"
++	ibctransfertypes "github.com/cosmos/ibc-go/v8/modules/apps/transfer/types"
++	ibcexported "github.com/cosmos/ibc-go/v8/modules/core/exported"
+ 
+ 	referraltypes "github.com/axiome-pro/axm-node/x/referral/types"
+ 	"github.com/cosmos/cosmos-sdk/types/module"
+@@ -40,7 +43,13 @@ func (app *AxmApp) setIBCStoreLoader() error {
+ 	}
+ 	if info.Name == UpgradeNameV230 && !app.UpgradeKeeper.IsSkipHeight(info.Height) {
+ 		app.SetStoreLoader(upgradetypes.UpgradeStoreLoader(info.Height, &storetypes.StoreUpgrades{
+-			Added: []string{capabilitytypes.StoreKey, ibcexported.StoreKey, ibctransfertypes.StoreKey},
++			Added: []string{
++				capabilitytypes.StoreKey,
++				ibcexported.StoreKey,
++				ibctransfertypes.StoreKey,
++				icacontrollertypes.StoreKey,
++				icahosttypes.StoreKey,
++			},
+ 		}))
+ 	}
+ 	return nil
+@@ -128,14 +137,25 @@ func (app *AxmApp) RegisterUpgradeHandlers() {
+ 		},
+ 	)
+ 
+-	// v2.3.0-ibc: adds capability, ibc and transfer. RunMigrations sees them
+-	// missing from fromVM and runs their InitGenesis with default params
+-	// (capability first, by the default migration order), which also binds
+-	// the transfer port.
++	// v2.3.0-ibc adds IBC with ICA controller support. Initialize ICA after
++	// the default migrations so its port can claim an initialized capability.
+ 	app.UpgradeKeeper.SetUpgradeHandler(
+ 		UpgradeNameV230,
+ 		func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+-			return app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
++			if _, initialized := fromVM[icatypes.ModuleName]; initialized {
++				return app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
++			}
++			// Skip ICA's default genesis, which enables the host with a wildcard.
++			fromVM[icatypes.ModuleName] = app.icaModule.ConsensusVersion()
++			versions, err := app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
++			if err != nil {
++				return nil, err
++			}
++			app.icaModule.InitModule(sdk.UnwrapSDKContext(ctx),
++				icacontrollertypes.Params{ControllerEnabled: true},
++				icahosttypes.Params{HostEnabled: false, AllowMessages: []string{}},
++			)
++			return versions, nil
+ 		},
+ 	)
+ 
+diff --git a/scripts/ibc-localnet/init-chain.sh b/scripts/ibc-localnet/init-chain.sh
+index 218b572..6e8ab25 100644
+--- a/scripts/ibc-localnet/init-chain.sh
++++ b/scripts/ibc-localnet/init-chain.sh
+@@ -30,6 +30,24 @@ $AXMD genesis gentx alice 23529411764uaxm --chain-id "$CHAIN" --keyring-backend
+ $AXMD genesis collect-gentxs >/dev/null 2>&1
+ jq '.app_state.referral = input' "$G" /fixtures/referrals.json > "$G.tmp" && mv "$G.tmp" "$G"
+ 
++# Enable only the requested ICA role on this throwaway local chain.
++case "${ICA_ROLE:-}" in
++  controller|host)
++    jq --arg role "$ICA_ROLE" '
++      .app_state.interchainaccounts.controller_genesis_state.params.controller_enabled = ($role == "controller")
++      | .app_state.interchainaccounts.host_genesis_state.params.host_enabled = ($role == "host")
++      | .app_state.interchainaccounts.host_genesis_state.params.allow_messages = ["/cosmos.bank.v1beta1.MsgSend"]
++    ' "$G" > "$G.tmp" && mv "$G.tmp" "$G"
++    ;;
++  *)
++    jq '
++      .app_state.interchainaccounts.controller_genesis_state.params.controller_enabled = false
++      | .app_state.interchainaccounts.host_genesis_state.params.host_enabled = false
++      | .app_state.interchainaccounts.host_genesis_state.params.allow_messages = []
++    ' "$G" > "$G.tmp" && mv "$G.tmp" "$G"
++    ;;
++esac
++
+ # fast blocks, open ports inside the docker network, zero gas price
+ sed -i 's/timeout_commit = "5s"/timeout_commit = "1s"/' $H/config/config.toml
+ sed -i 's#laddr = "tcp://127.0.0.1:26657"#laddr = "tcp://0.0.0.0:26657"#' $H/config/config.toml
+diff --git a/x/wasm/module.go b/x/wasm/module.go
+index a6045cb..9040b72 100755
+--- a/x/wasm/module.go
++++ b/x/wasm/module.go
+@@ -99,7 +99,7 @@ func ProvideWasmKeeper(in ModuleInputs) ModuleOutputs {
+ 			nil,
+ 			homeDir,
+ 			types.DefaultWasmConfig(),
+-			"iterator,staking,distribution,cosmwasm_1_1,cosmwasm_1_2,cosmwasm_1_3,cosmwasm_1_4",
++			"iterator,staking,distribution,stargate,cosmwasm_1_1,cosmwasm_1_2,cosmwasm_1_3,cosmwasm_1_4",
+ 			authority,
+ 		)
+ 
