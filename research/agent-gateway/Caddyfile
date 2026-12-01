@@ -1,0 +1,27 @@
+{$AGENT_HOST} {
+	@name {
+		method GET HEAD
+		path /n/* /v1/names/*
+	}
+	handle @name {
+		reverse_proxy {$NAME_RESOLVER:127.0.0.1:8080} {
+			header_up -Authorization
+			header_up -Cookie
+			header_down -Set-Cookie
+		}
+	}
+	@passport {
+		method GET
+		vars_regexp {http.request.orig_uri} ^/v1/agents/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$
+	}
+	handle @passport {
+		reverse_proxy {$AGENT_API} {
+			header_up -Authorization
+			header_up -Cookie
+			header_down -Set-Cookie
+		}
+	}
+	handle {
+		respond 404
+	}
+}

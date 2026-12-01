@@ -1,0 +1,16 @@
+agents.test:1053 {
+    bind 127.0.0.1
+    template IN A {
+        match ^demo[.]agents[.]test[.]$
+        answer "{{ .Name }} 30 IN A 127.0.0.1"
+        fallthrough
+    }
+    template IN ANY {
+        match ^(demo[.])?agents[.]test[.]$
+        rcode NOERROR
+        fallthrough
+    }
+    template IN ANY {
+        rcode NXDOMAIN
+    }
+}
