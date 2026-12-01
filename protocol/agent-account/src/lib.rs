@@ -5,6 +5,9 @@ use cosmwasm_std::{
 };
 use cw_storage_plus::Item;
 
+#[cfg(feature = "ica")]
+mod ica;
+
 const DENOM: &str = "uaxm";
 const TOKEN_ID: &str = "1";
 const DAY: u64 = 86_400;
@@ -18,6 +21,8 @@ pub struct InstantiateMsg {
 
 #[cw_serde]
 pub enum ExecuteMsg {
+    #[cfg(feature = "ica")]
+    Ica(ica::Execute),
     TransferNft {
         recipient: String,
         token_id: String,
@@ -46,6 +51,9 @@ pub enum ExecuteMsg {
 #[cw_serde]
 #[derive(QueryResponses)]
 pub enum QueryMsg {
+    #[cfg(feature = "ica")]
+    #[returns(Option<ica::Policy>)]
+    IcaPolicy {},
     #[returns(OwnerOfResponse)]
     OwnerOf {
         token_id: String,
@@ -157,6 +165,10 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
         return Err(bad("fund the account with a bank transfer"));
     }
     let mut account = STATE.load(deps.storage)?;
+    #[cfg(feature = "ica")]
+    if let ExecuteMsg::Ica(action) = msg {
+        return ica::execute(deps, &env, &info.sender, &account, action);
+    }
     if let ExecuteMsg::SubmitJob {
         prompt_hash,
         prompt_uri,
@@ -230,6 +242,8 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                 .add_attribute("action", "withdraw")
         }
         ExecuteMsg::SubmitJob { .. } => unreachable!(),
+        #[cfg(feature = "ica")]
+        ExecuteMsg::Ica(_) => unreachable!(),
     };
     STATE.save(deps.storage, &account)?;
     Ok(response)
@@ -290,6 +304,8 @@ fn submit_job(
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let account = STATE.load(deps.storage)?;
     match msg {
+        #[cfg(feature = "ica")]
+        QueryMsg::IcaPolicy {} => to_json_binary(&ica::query(deps)?),
         QueryMsg::OwnerOf { token_id, .. } => {
             check_token(&token_id)?;
             to_json_binary(&OwnerOfResponse {
