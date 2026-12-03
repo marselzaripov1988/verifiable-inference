@@ -214,6 +214,8 @@ def wait_running(conf, name, inst_id, minutes):
 
 
 def destroy(conf, name, inst_id):
+    if conf.get("worker_lcd"):
+        stop_worker_link(inst_id)
     code, out = vast(conf, "destroy", "instance", inst_id, "-y")
     log(name, f"уничтожена {inst_id}: {out[-120:]}")
 
@@ -272,6 +274,45 @@ def wait_ssh(ip, port, minutes=5):
     return False
 
 
+def worker_link_unit(inst_id):
+    return f"vi-gpu-axiome-{int(inst_id)}.service"
+
+
+def stop_worker_link(inst_id):
+    subprocess.run(["systemctl", "stop", worker_link_unit(inst_id)],
+                   capture_output=True, timeout=30, check=False)
+
+
+def start_worker_link(inst_id, ip, port):
+    unit = worker_link_unit(inst_id)
+    stop_worker_link(inst_id)
+    forwarded = subprocess.run([
+        "systemd-run", "--quiet", "--unit", unit, "--collect",
+        "--property=Restart=always", "--property=RestartSec=3",
+        "/usr/bin/ssh", *SSH_OPTS, "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveCountMax=3", "-NT",
+        "-R", "127.0.0.1:31317:127.0.0.1:1317",
+        "-R", "127.0.0.1:31657:127.0.0.1:26657", "-p", str(port), f"root@{ip}",
+    ], capture_output=True, timeout=20, check=False)
+    if forwarded.returncode:
+        return False
+    for _ in range(5):
+        try:
+            code, output = ssh(ip, port,
+                               "curl -fsS --max-time 5 http://127.0.0.1:31317/cosmos/base/tendermint/v1beta1/node_info >/dev/null && "
+                               "curl -fsS --max-time 5 http://127.0.0.1:31657/status", timeout=15)
+            if code == 0:
+                status = json.loads(output)["result"]
+                if (status["node_info"]["network"] == "axiome-1"
+                        and status["sync_info"]["catching_up"] is False):
+                    return True
+        except (KeyError, ValueError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(3)
+    stop_worker_link(inst_id)
+    return False
+
+
 def launch_cmd(conf, endpoint):
     """Команда запуска на машине. Ключ приходит первой строкой stdin."""
     env = (f"CONTRACT={conf['contract']} ENDPOINT={shlex.quote(endpoint)} NODE_HOME=/root "
@@ -279,6 +320,8 @@ def launch_cmd(conf, endpoint):
            f"MAX_TOKENS={int(conf.get('max_tokens', 2048))}")
     if conf.get("relay_url"):
         env += " RELAY_URL=" + shlex.quote(conf["relay_url"])
+    if conf.get("worker_lcd"):
+        env += " REST=http://127.0.0.1:31317 RPC=http://127.0.0.1:31657"
     return ("read -r KEY_HEX; KEY_HEX=$(printf %s \"$KEY_HEX\" | tr -cd 0-9a-fA-F); "
             f"export KEY_HEX {env}; cd /root; "
             "nohup setsid /opt/node/start.sh > /root/node.log 2>&1 < /dev/null & "
@@ -353,6 +396,10 @@ def node_up(conf, node, avoid_machines, tried, results):
         inst = None
 
     endpoint = conf.get("relay_url") or f"http://{ip}:{p8081}"
+    if conf.get("worker_lcd") and not start_worker_link(inst["id"], ip, p22):
+        log(name, "ОТКАЗ: узел Axiome недоступен через SSH-туннель")
+        results[name] = False
+        return
     if ssh(ip, p22, RUNNING)[1].endswith("да"):
         log(name, "петля уже работает — не трогаю")
         results[name] = True
@@ -418,8 +465,10 @@ echo "ОТКАЗ: проба не сдана"; exit 1
 
 
 def ensure_conformance(conf, name, ip, p22):
+    rpc = ("http://127.0.0.1:31657" if conf.get("worker_lcd")
+           else conf.get("rpc", "https://api-chain.axiomechain.org"))
     sh = CONF_SH.format(contract=conf["contract"],
-                        rpc=conf.get("rpc", "https://api-chain.axiomechain.org"))
+                        rpc=rpc)
     try:
         code, out = ssh(ip, p22, "bash -s", stdin=sh, timeout=240)
     except subprocess.TimeoutExpired:
@@ -584,6 +633,8 @@ def node_down(conf, node):
         return
     inst = show(conf, inst_id)
     if inst is None:
+        if conf.get("worker_lcd"):
+            stop_worker_link(inst_id)
         log(name, f"машины {inst_id} уже нет")
         save_instance(name, None)
         return
