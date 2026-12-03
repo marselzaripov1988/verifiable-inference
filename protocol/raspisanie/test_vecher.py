@@ -5,6 +5,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
 import vecher
 
@@ -22,6 +24,28 @@ class RelayNetwork(unittest.TestCase):
         cmd = vecher.launch_cmd({"contract": "registry", "relay_url": url}, url)
         self.assertIn("ENDPOINT=" + url, cmd)
         self.assertIn("RELAY_URL=" + url, cmd)
+
+    def test_worker_link_waits_for_forwarded_chain_and_runs_under_systemd(self):
+        status = json.dumps({"result": {"node_info": {"network": "axiome-1"},
+                                       "sync_info": {"catching_up": False}}})
+        with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)) as run, \
+             patch.object(vecher, "ssh", side_effect=[(7, "connection refused"), (0, status)]) as remote, \
+             patch.object(vecher.time, "sleep"):
+            self.assertTrue(vecher.start_worker_link(72, "worker.example.org", 2222))
+        command = run.call_args.args[0]
+        self.assertIn("--property=Restart=always", command)
+        self.assertIn("vi-gpu-axiome-72.service", command)
+        self.assertIn("127.0.0.1:31317:127.0.0.1:1317", command)
+        self.assertIn("127.0.0.1:31657:127.0.0.1:26657", command)
+        self.assertIn("31317", remote.call_args.args[2])
+        self.assertIn("31657", remote.call_args.args[2])
+
+    def test_failed_probe_stops_worker_link(self):
+        with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)) as run, \
+             patch.object(vecher, "ssh", return_value=(7, "connection refused")), \
+             patch.object(vecher.time, "sleep"):
+            self.assertFalse(vecher.start_worker_link(72, "worker.example.org", 2222))
+        self.assertEqual(run.call_args.args[0], ["systemctl", "stop", "vi-gpu-axiome-72.service"])
 
 
 class KeyHex(unittest.TestCase):
