@@ -131,7 +131,7 @@ def main():
     for mode in ("attest", "verify"):
         command = modes.add_parser(mode)
         command.add_argument("--account", required=True)
-        command.add_argument("--chain-id", default="axiome-1")
+        command.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-1"))
         command.add_argument("--epoch", required=True, type=int)
         command.add_argument("--nonce", required=True)
         command.add_argument("--output", required=True, type=Path, help="public evidence directory")

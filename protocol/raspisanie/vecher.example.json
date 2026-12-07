@@ -4,6 +4,7 @@
   "stake": 1000000000,
   "relay_url": "https://artery-testnet.online/vi-relay-main",
   "image": "ghcr.io/marselzaripov1988/verifiable-inference-node@sha256:c75a08c0083e5182080ac0dabc1636f30a613be26f50113df6d6609b6bcb4a87",
+  "chain_id": "axiome-1",
   "rest": "https://axm-lcd.trickle.pro",
   "rpc": "https://api-chain.axiomechain.org",
   "worker_lcd": false,

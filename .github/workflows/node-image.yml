@@ -25,9 +25,15 @@ env:
   # отвергает владелец/репозиторий/имя на манифесте (слои уходят, а
   # манифест получает denied), и принимает владелец/имя.
   IMAGE: ghcr.io/${{ github.repository_owner }}/verifiable-inference-node
-  # Официальный выпуск Axiome v2.2.1. Сумма сверяется внутри сборки;
-  # без неё Dockerfile отказывается собираться.
+  # Официальный выпуск Axiome. Сумма сверяется внутри сборки;
+  # без неё Dockerfile отказывается собираться. При смене версии цепочки
+  # (v2.3.0, axiome-2, 9 декабря 2026) меняются только эти четыре строки:
+  # версия, сумма axmd и адрес с суммой libwasmvm той версии, что требует
+  # новый axmd.
+  AXMD_VERSION: 2.2.1
   AXMD_SHA256: c8ef347f91b1378225f102c1124efcdc81fe6bb83ae2223fd8175df2041c0d4d
+  WASMVM_URL: https://github.com/CosmWasm/wasmvm/releases/download/v1.5.0/libwasmvm.x86_64.so
+  WASMVM_SHA256: 372c4fe957549939d1b2f6368628e38c9abfa85b9b93cfc5eeebbeaa3a2ababf
 
 jobs:
   obraz:
@@ -56,7 +62,10 @@ jobs:
           docker build \
             -f protocol/node-image/Dockerfile \
             -t "$IMAGE:${{ github.sha }}" \
+            --build-arg AXMD_URL="https://github.com/axiome-pro/axm-node/releases/download/v$AXMD_VERSION/axmd-linux-amd64-$AXMD_VERSION" \
             --build-arg AXMD_SHA256="$AXMD_SHA256" \
+            --build-arg WASMVM_URL="$WASMVM_URL" \
+            --build-arg WASMVM_SHA256="$WASMVM_SHA256" \
             protocol/
           echo "собрано, размер:"
           docker images "$IMAGE" --format '{{.Repository}}:{{.Tag}} {{.Size}}'
@@ -88,7 +97,7 @@ jobs:
           ')
           echo "$out"
           case "$out" in
-            *v2.2.1*) echo "ок: axmd запускается, значит libwasmvm на месте" ;;
+            *"$AXMD_VERSION"*) echo "ок: axmd $AXMD_VERSION запускается, значит libwasmvm на месте" ;;
             *) echo "ОТКАЗ: axmd не запустился"; exit 1 ;;
           esac
           case "$out" in
