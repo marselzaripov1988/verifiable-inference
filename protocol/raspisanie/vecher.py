@@ -69,6 +69,15 @@ def log(name, msg):
 
 # ---------------------------------------------------------------- настройки
 
+#: Идентификатор сети. 9 декабря 2026 Axiome переходит с axiome-1 на
+#: axiome-2 через экспорт состояния: в настройке это одно поле chain_id.
+DEFAULT_CHAIN_ID = "axiome-1"
+
+
+def chain_id(conf):
+    return conf.get("chain_id") or DEFAULT_CHAIN_ID
+
+
 def load_conf():
     conf = json.loads((HOME / "vecher.json").read_text(encoding="utf-8"))
     for k in ("contract", "image", "nodes", "offer_query"):
@@ -283,7 +292,7 @@ def stop_worker_link(inst_id):
                    capture_output=True, timeout=30, check=False)
 
 
-def start_worker_link(inst_id, ip, port):
+def start_worker_link(inst_id, ip, port, chain_id=DEFAULT_CHAIN_ID):
     unit = worker_link_unit(inst_id)
     stop_worker_link(inst_id)
     forwarded = subprocess.run([
@@ -303,7 +312,7 @@ def start_worker_link(inst_id, ip, port):
                                "curl -fsS --max-time 5 http://127.0.0.1:31657/status", timeout=15)
             if code == 0:
                 status = json.loads(output)["result"]
-                if (status["node_info"]["network"] == "axiome-1"
+                if (status["node_info"]["network"] == chain_id
                         and status["sync_info"]["catching_up"] is False):
                     return True
         except (KeyError, ValueError, subprocess.TimeoutExpired):
@@ -317,7 +326,8 @@ def launch_cmd(conf, endpoint):
     """Команда запуска на машине. Ключ приходит первой строкой stdin."""
     env = (f"CONTRACT={conf['contract']} ENDPOINT={shlex.quote(endpoint)} NODE_HOME=/root "
            f"VLLM_PORT=8000 BUNDLE_PORT=8081 PYTHONUNBUFFERED=1 "
-           f"MAX_TOKENS={int(conf.get('max_tokens', 2048))}")
+           f"MAX_TOKENS={int(conf.get('max_tokens', 2048))} "
+           f"CHAIN_ID={shlex.quote(chain_id(conf))}")
     if conf.get("relay_url"):
         env += " RELAY_URL=" + shlex.quote(conf["relay_url"])
     if conf.get("worker_lcd"):
@@ -396,7 +406,7 @@ def node_up(conf, node, avoid_machines, tried, results):
         inst = None
 
     endpoint = conf.get("relay_url") or f"http://{ip}:{p8081}"
-    if conf.get("worker_lcd") and not start_worker_link(inst["id"], ip, p22):
+    if conf.get("worker_lcd") and not start_worker_link(inst["id"], ip, p22, chain_id(conf)):
         log(name, "ОТКАЗ: узел Axiome недоступен через SSH-туннель")
         results[name] = False
         return
@@ -448,7 +458,7 @@ for i in 1 2 3 4; do
   G=$(axmd q wasm contract-state smart $C '{{"config":{{}}}}' $N -o json)
   [ "$(need "$E" "$G")" = нет ] && {{ echo "проба в цепочке"; exit 0; }}
   [ -s /root/conf.json ] || {{ echo "ОТКАЗ: нет /root/conf.json"; exit 1; }}
-  out=$(axmd tx wasm execute $C "$(cat /root/conf.json)" --from node --keyring-backend test $N --chain-id axiome-1 --gas auto --gas-adjustment 1.3 --gas-prices 0.0025uaxm -y -o json 2>&1 | grep '^{{')
+  out=$(axmd tx wasm execute $C "$(cat /root/conf.json)" --from node --keyring-backend test $N --chain-id {chain_id} --gas auto --gas-adjustment 1.3 --gas-prices 0.0025uaxm -y -o json 2>&1 | grep '^{{')
   echo "попытка $i: $(echo "$out" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["code"],d["txhash"][:10],d.get("raw_log","")[:120])' 2>/dev/null)"
   sleep 12
 done
@@ -468,7 +478,7 @@ def ensure_conformance(conf, name, ip, p22):
     rpc = ("http://127.0.0.1:31657" if conf.get("worker_lcd")
            else conf.get("rpc", "https://api-chain.axiomechain.org"))
     sh = CONF_SH.format(contract=conf["contract"],
-                        rpc=rpc)
+                        rpc=rpc, chain_id=shlex.quote(chain_id(conf)))
     try:
         code, out = ssh(ip, p22, "bash -s", stdin=sh, timeout=240)
     except subprocess.TimeoutExpired:
@@ -687,7 +697,7 @@ A=$(axmd keys show node -a $K)
 S=$(axmd q wasm contract-state smart $T "{{\"executor\":{{\"address\":\"$A\"}}}}" $N -o json | python3 -c 'import json,sys;print(json.load(sys.stdin)["data"]["stake"])')
 if [ "$S" -ge {amount} ]; then echo "$A залог уже $S"; exit 0; fi
 HOOK=$(printf '{{"deposit_stake":{{}}}}' | base64 -w0)
-h=$(axmd tx wasm execute $B "{{\"send\":{{\"contract\":\"$T\",\"amount\":\"{amount}\",\"msg\":\"$HOOK\"}}}}" --from node $K $N --chain-id axiome-1 --gas auto --gas-adjustment 1.3 --gas-prices 0.0025uaxm -y -o json 2>&1 | grep '^{{' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["txhash"])')
+h=$(axmd tx wasm execute $B "{{\"send\":{{\"contract\":\"$T\",\"amount\":\"{amount}\",\"msg\":\"$HOOK\"}}}}" --from node $K $N --chain-id {chain_id} --gas auto --gas-adjustment 1.3 --gas-prices 0.0025uaxm -y -o json 2>&1 | grep '^{{' | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["txhash"])')
 for i in $(seq 1 30); do R=$(axmd q tx $h $N -o json 2>/dev/null) && break; sleep 3; done
 echo "$R" | python3 -c 'import json,sys;d=json.load(sys.stdin);print("код",d["code"],d.get("raw_log","")[:150])'
 axmd q wasm contract-state smart $T "{{\"executor\":{{\"address\":\"$A\"}}}}" $N -o json | python3 -c 'import json,sys;d=json.load(sys.stdin)["data"];print(d["status"],"залог",d["stake"])'
@@ -698,7 +708,8 @@ def cmd_stake(conf):
     st = load_state()
     sh = STAKE_SH.format(contract=conf["contract"], bartr=conf["bartr"],
                          rpc=conf.get("rpc", "https://api-chain.axiomechain.org"),
-                         amount=int(conf.get("stake", 300000)))
+                         amount=int(conf.get("stake", 300000)),
+                         chain_id=shlex.quote(chain_id(conf)))
     for n in conf["nodes"]:
         inst_id = (st.get(n["name"]) or {}).get("instance")
         inst = show(conf, inst_id) if inst_id else None

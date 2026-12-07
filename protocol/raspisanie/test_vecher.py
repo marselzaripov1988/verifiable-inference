@@ -40,6 +40,25 @@ class RelayNetwork(unittest.TestCase):
         self.assertIn("31317", remote.call_args.args[2])
         self.assertIn("31657", remote.call_args.args[2])
 
+    def test_worker_link_rejects_other_chain(self):
+        # После 9 декабря узел axiome-1 остаётся архивным: связь с ним не годится.
+        status = json.dumps({"result": {"node_info": {"network": "axiome-1"},
+                                       "sync_info": {"catching_up": False}}})
+        with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)), \
+             patch.object(vecher, "ssh", return_value=(0, status)), \
+             patch.object(vecher.time, "sleep"):
+            self.assertFalse(vecher.start_worker_link(72, "worker.example.org", 2222,
+                                                      "axiome-2"))
+
+    def test_chain_id_from_conf(self):
+        conf = {"contract": "axm1x", "chain_id": "axiome-2"}
+        self.assertIn("CHAIN_ID=axiome-2", vecher.launch_cmd(conf, "http://1.2.3.4:1"))
+        self.assertIn("CHAIN_ID=axiome-1", vecher.launch_cmd({"contract": "axm1x"},
+                                                             "http://1.2.3.4:1"))
+        sh = vecher.CONF_SH.format(contract="axm1x", rpc="https://r", chain_id="axiome-2")
+        self.assertIn("--chain-id axiome-2", sh)
+        self.assertNotIn("axiome-1", sh)
+
     def test_failed_probe_stops_worker_link(self):
         with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)) as run, \
              patch.object(vecher, "ssh", return_value=(7, "connection refused")), \
@@ -161,7 +180,7 @@ class State(unittest.TestCase):
 
 class ConfScript(unittest.TestCase):
     def test_formats(self):
-        sh = vecher.CONF_SH.format(contract="axm1p", rpc="https://r")
+        sh = vecher.CONF_SH.format(contract="axm1p", rpc="https://r", chain_id="axiome-1")
         self.assertIn("C=axm1p;", sh)
         self.assertIn('{"config":{}}', sh)
         self.assertIn("ref_version", sh)
@@ -169,7 +188,7 @@ class ConfScript(unittest.TestCase):
 
 class StakeScript(unittest.TestCase):
     def test_formats(self):
-        sh = vecher.STAKE_SH.format(contract="axm1t", bartr="axm1b", rpc="https://r", amount=300000)
+        sh = vecher.STAKE_SH.format(contract="axm1t", bartr="axm1b", rpc="https://r", amount=300000, chain_id="axiome-1")
         self.assertIn('{"deposit_stake":{}}', sh)
         self.assertIn('\\"amount\\":\\"300000\\"', sh)
 
@@ -235,7 +254,7 @@ class SshRefused(unittest.TestCase):
 class ConfScript(unittest.TestCase):
     def test_bash_syntax(self):
         import shutil, subprocess
-        sh = vecher.CONF_SH.format(contract="axm1x", rpc="https://rpc")
+        sh = vecher.CONF_SH.format(contract="axm1x", rpc="https://rpc", chain_id="axiome-1")
         self.assertEqual(sh.count("echo \"проба в цепочке\""), 2)
         bash = shutil.which("bash")
         if bash:
