@@ -37,3 +37,4 @@ protocol/devnet/.stand*/
 # Сборка контрактов агента и реестра имён.
 protocol/agent-account/target/
 protocol/name-service/target/
+protocol/agent-factory/target/

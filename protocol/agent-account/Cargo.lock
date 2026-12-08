@@ -13,6 +13,7 @@ dependencies = [
  "cw-storage-plus",
  "prost",
  "serde",
+ "serde_json",
  "zeroize",
 ]
 

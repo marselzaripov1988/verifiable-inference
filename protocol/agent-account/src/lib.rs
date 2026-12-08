@@ -18,6 +18,9 @@ const STATE: Item<Account> = Item::new("account");
 pub struct InstantiateMsg {
     pub registry: String,
     pub daily_limit: Uint128,
+    /// Владелец аккаунта. Без поля — тот, кто создаёт. Фабрика передаёт
+    /// сюда адрес пользователя: создаёт она, а владеет он.
+    pub owner: Option<String>,
 }
 
 #[cw_serde]
@@ -130,6 +133,21 @@ enum RegistryExecute {
 #[cw_serde]
 enum Cw20Transfer {
     Transfer { recipient: String, amount: Uint128 },
+    Send {
+        contract: String,
+        amount: Uint128,
+        msg: Binary,
+    },
+}
+
+/// Вложенное сообщение `Send` для реестра с расчётом в CW20 (BARTR).
+#[cw_serde]
+enum RegistryHook {
+    SubmitJob {
+        prompt_hash: String,
+        prompt_uri: String,
+        price: Uint128,
+    },
 }
 
 fn bad(message: &str) -> StdError {
@@ -159,10 +177,14 @@ pub fn instantiate(
     msg: InstantiateMsg,
 ) -> StdResult<Response> {
     let registry = deps.api.addr_validate(&msg.registry)?;
+    let owner = match msg.owner {
+        Some(owner) => deps.api.addr_validate(&owner)?,
+        None => info.sender,
+    };
     STATE.save(
         deps.storage,
         &Account {
-            owner: info.sender,
+            owner: owner.clone(),
             registry,
             runtime: None,
             ownership_epoch: 0,
@@ -171,7 +193,9 @@ pub fn instantiate(
             spent: Uint128::zero(),
         },
     )?;
-    Ok(Response::new().add_attribute("token_id", TOKEN_ID))
+    Ok(Response::new()
+        .add_attribute("token_id", TOKEN_ID)
+        .add_attribute("owner", owner))
 }
 
 #[entry_point]
@@ -303,8 +327,9 @@ fn submit_job(
     let config: RegistryConfig = deps
         .querier
         .query_wasm_smart(&account.registry, &RegistryQuery::Config {})?;
-    if !matches!(config.settlement, Settlement::Native(ref denom) if denom == DENOM) {
-        return Err(bad("registry must settle in uaxm"));
+    // Дневной предел считается в единице реестра: uaxm или токен CW20.
+    if matches!(config.settlement, Settlement::Native(ref denom) if denom != DENOM) {
+        return Err(bad("registry must settle in uaxm or CW20"));
     }
     let fee = price
         .checked_mul(Uint128::from(config.verifier_fee_bps))?
@@ -321,17 +346,37 @@ fn submit_job(
         return Err(bad("daily limit exceeded"));
     }
     STATE.save(deps.storage, &account)?;
-    Ok(Response::new()
-        .add_message(WasmMsg::Execute {
-            contract_addr: account.registry.into_string(),
+    let registry = account.registry.into_string();
+    let message = match config.settlement {
+        Settlement::Native(_) => WasmMsg::Execute {
+            contract_addr: registry,
             msg: to_json_binary(&RegistryExecute::SubmitJob {
                 prompt_hash,
                 prompt_uri,
                 price,
             })?,
             funds: vec![coin(total.u128(), DENOM)],
-        })
-        .add_attribute("action", "submit_job"))
+        },
+        // CW20 приходит в реестр только через Send: токен сам вызывает
+        // Receive у реестра, и заказчиком задания становится этот аккаунт.
+        Settlement::Cw20(token) => WasmMsg::Execute {
+            contract_addr: token,
+            msg: to_json_binary(&Cw20Transfer::Send {
+                contract: registry,
+                amount: total,
+                msg: to_json_binary(&RegistryHook::SubmitJob {
+                    prompt_hash,
+                    prompt_uri,
+                    price,
+                })?,
+            })?,
+            funds: vec![],
+        },
+    };
+    Ok(Response::new()
+        .add_message(message)
+        .add_attribute("action", "submit_job")
+        .add_attribute("total", total))
 }
 
 #[entry_point]
