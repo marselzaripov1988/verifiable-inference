@@ -1,0 +1,69 @@
+# Наши контракты на настоящем узле axmd 2.3.0 (axiome-2).
+#
+# Почему здесь: CDN Axiome, откуда раздаётся 2.3.0, с машины автора и из
+# рабочей среды недоступен, а раннер GitHub до него доходит. Сеть
+# однонодовая, генезис — сценарием самой Axiome. Ничего не выкладывает.
+name: контракты на axiome-2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AXMD_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/axmd-linux-amd64-2.3.0
+  AXMD_SHA256: dca2355e1e6cb1fd636523325a8010be99c3fb8fad63ed6a509685dd03653bd9
+  WASMVM_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/libwasmvm.x86_64.so-2.3.7
+  WASMVM_SHA256: 359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f
+
+jobs:
+  localnet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: axmd 2.3.0 и libwasmvm 2.3.7
+        run: |
+          set -eu
+          curl -fsSL "$WASMVM_URL" -o libwasmvm.x86_64.so
+          echo "$WASMVM_SHA256  libwasmvm.x86_64.so" | sha256sum -c -
+          sudo cp libwasmvm.x86_64.so /usr/lib/libwasmvm.x86_64.so
+          sudo ldconfig
+          curl -fsSL "$AXMD_URL" -o axmd
+          echo "$AXMD_SHA256  axmd" | sha256sum -c -
+          sudo install -m 755 axmd /usr/local/bin/axmd
+          axmd version
+
+      - name: сценарий генезиса Axiome
+        run: git clone --depth 1 https://github.com/axiome-pro/axm-node "$RUNNER_TEMP/axm-node"
+
+      - name: собрать аккаунт агента и реестр имён
+        # Rust 1.81: начиная с 1.82 wasm собирается с reference-types,
+        # которые узел отвергает.
+        run: |
+          set -eu
+          rustup toolchain install 1.81.0 --profile minimal --target wasm32-unknown-unknown
+          mkdir -p "$RUNNER_TEMP/wasm"
+          for c in agent-account name-service; do
+            ( cd protocol/$c && RUSTFLAGS='-C link-arg=-s' cargo +1.81.0 build --release --target wasm32-unknown-unknown )
+          done
+          cp protocol/agent-account/target/wasm32-unknown-unknown/release/agent_account.wasm "$RUNNER_TEMP/wasm/"
+          cp protocol/name-service/target/wasm32-unknown-unknown/release/name_service.wasm "$RUNNER_TEMP/wasm/"
+          cp protocol/contract/artifacts/inference_registry.wasm "$RUNNER_TEMP/wasm/"
+          cp protocol/contract/deploy/instantiate-test.json "$RUNNER_TEMP/wasm/"
+          ( cd protocol/contract/artifacts && grep ' inference_registry.wasm$' checksums.txt | sha256sum -c - )
+          ls -la "$RUNNER_TEMP/wasm"
+
+      - name: прогон
+        run: |
+          AXM_NODE="$RUNNER_TEMP/axm-node" WASM_DIR="$RUNNER_TEMP/wasm" \
+            bash protocol/devnet/axiome2.sh
+
+      - name: журнал узла при сбое
+        if: failure()
+        run: |
+          tail -60 /tmp/init.log 2>/dev/null || true
+          tail -80 /tmp/node.log 2>/dev/null || true
