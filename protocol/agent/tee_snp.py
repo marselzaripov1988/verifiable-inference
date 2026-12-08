@@ -2,22 +2,27 @@
 """Bind an Axiome runtime key to an AMD SEV-SNP attestation report."""
 
 import argparse
+import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "daemon"))
 import sign
 
 DOMAIN = b"verifiable-inference/sev-snp/runtime/v1\x00"
 REPORT_SIZE = 1184
+SUPPORTED_REPORT_VERSIONS = (2, 3, 4, 5)
 
 
 def fixed_hex(value, size, field):
@@ -42,12 +47,17 @@ def binding(args, public_key):
         "nonce": args.nonce,
         "public_key": public_key.hex(),
     }
+    tls_digest = getattr(args, "tls_cert_sha256", None)
+    if tls_digest is not None:
+        fixed_hex(tls_digest, 32, "TLS certificate fingerprint")
+        payload["tls_cert_sha256"] = tls_digest
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha512(DOMAIN + canonical).digest()
 
 
 def check_report(report, expected_data, measurement, tcb):
-    if len(report) != REPORT_SIZE or int.from_bytes(report[:4], "little") not in (2, 3):
+    if (len(report) != REPORT_SIZE
+            or int.from_bytes(report[:4], "little") not in SUPPORTED_REPORT_VERSIONS):
         raise ValueError("unsupported SNP report format")
     policy = int.from_bytes(report[0x08:0x10], "little")
     if policy & ((1 << 19) | (1 << 18)):
@@ -63,20 +73,24 @@ def check_report(report, expected_data, measurement, tcb):
             raise ValueError(f"unexpected {name}")
 
 
-def attest(args):
+def attest(args, *, reuse_key=False):
     if not Path("/dev/sev-guest").exists():
         raise ValueError("/dev/sev-guest is required")
     if args.key_file.resolve().is_relative_to(args.output.resolve()):
         raise ValueError("the private key must be outside the evidence directory")
-    if args.key_file.exists() or args.output.exists():
-        raise ValueError("key file and evidence directory must be new")
-    while True:
-        key = secrets.token_bytes(32)
-        try:
-            pub = sign.pubkey(key)
-            break
-        except ValueError:
-            continue
+    if args.key_file.exists() != reuse_key or args.output.exists():
+        raise ValueError("unexpected key file or evidence directory state")
+    if reuse_key:
+        key = sign.load_key(args.key_file)
+    else:
+        while True:
+            key = secrets.token_bytes(32)
+            try:
+                sign.pubkey(key)
+                break
+            except ValueError:
+                continue
+    pub = sign.pubkey(key)
     data = binding(args, pub)
     args.output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory() as temporary:
@@ -86,9 +100,17 @@ def attest(args):
             ["snpguest", "report", str(args.output / "report.bin"), str(request), "--vmpl", "0"],
             check=True, timeout=30,
         )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    with os.fdopen(os.open(args.key_file, flags, 0o600), "w", encoding="ascii") as file:
-        file.write(key.hex() + "\n")
+    if not reuse_key:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(args.key_file, flags, 0o600), "w", encoding="ascii") as file:
+            file.write(key.hex() + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        directory = os.open(args.key_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     (args.output / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
     print(sign.address(pub))
 
@@ -111,29 +133,97 @@ def verify(args):
         base = Path(temporary)
         (base / "ark.pem").write_bytes(ark)
         (base / "ask.pem").write_bytes(args.ask.read_bytes())
-        (base / "vcek.pem").write_bytes(args.vcek.read_bytes())
         (base / "report.bin").write_bytes(report)
-        subprocess.run(["openssl", "verify", "-CAfile", str(base / "ark.pem"),
-                        "-untrusted", str(base / "ask.pem"), "-CRLfile", str(args.crl),
-                        "-crl_check", str(base / "vcek.pem")], check=True, timeout=30,
+        ca_check = ["openssl", "verify", "-CAfile", str(base / "ark.pem")]
+        leaf_check = [*ca_check, "-untrusted", str(base / "ask.pem")]
+        if args.ask_crl is not None:
+            subprocess.run([*ca_check, "-CRLfile", str(args.ask_crl), "-crl_check",
+                            str(base / "ask.pem")], check=True, timeout=30, stdout=sys.stderr)
+            # AMD's product CRL is signed by the ARK and covers the ASK.
+            # In this mode, get the leaf for this report directly from AMD KDS.
+            subprocess.run(["snpguest", "fetch", "vcek", "pem", str(base),
+                            str(base / "report.bin")], check=True, timeout=30, stdout=sys.stderr)
+        else:
+            (base / "vcek.pem").write_bytes(args.vcek.read_bytes())
+            leaf_check.extend(["-CRLfile", str(args.crl), "-crl_check"])
+        subprocess.run([*leaf_check, str(base / "vcek.pem")], check=True, timeout=30,
                        stdout=sys.stderr)
         subprocess.run(["snpguest", "verify", "certs", str(base)], check=True,
                        timeout=30, stdout=sys.stderr)
         subprocess.run(["snpguest", "verify", "attestation", str(base),
                         str(base / "report.bin")], check=True, timeout=30,
                        stdout=sys.stderr)
-    print(sign.address(pub))
+    return sign.address(pub)
+
+
+def fetch_evidence(endpoint, client_cert, client_key):
+    url = urlsplit(endpoint)
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.query or url.fragment or url.path not in ("", "/")):
+        raise ValueError("expected an HTTPS origin for the runtime")
+    # This connection is only a bootstrap for public evidence. The report
+    # authenticates the peer certificate captured on this exact connection.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.load_cert_chain(client_cert, client_key)
+    conn = http.client.HTTPSConnection(url.hostname, url.port, context=context, timeout=10)
+    try:
+        conn.connect()
+        cert = conn.sock.getpeercert(binary_form=True)
+        conn.request("GET", "/attestation", headers={"Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"runtime evidence endpoint returned HTTP {response.status}")
+        payload = response.read(4097)
+        if len(payload) > 4096:
+            raise ValueError("runtime evidence response is too large")
+    finally:
+        conn.close()
+    evidence = json.loads(payload)
+    if not isinstance(evidence, dict) or set(evidence) != {"report", "public_key"}:
+        raise ValueError("invalid runtime evidence response")
+    if not isinstance(evidence["report"], str):
+        raise ValueError("runtime report must be Base64 text")
+    report = base64.b64decode(evidence["report"], validate=True)
+    if len(report) != REPORT_SIZE:
+        raise ValueError("invalid runtime report size")
+    pub = fixed_hex(evidence["public_key"], 33, "public key")
+    return report, pub, cert
+
+
+def verify_remote(args):
+    target = args.output
+    if target.exists():
+        raise ValueError("the verified evidence directory must be new")
+    report, pub, cert = fetch_evidence(args.endpoint, args.client_cert, args.client_key)
+    cert_digest = hashlib.sha256(cert).hexdigest()
+    if args.tls_cert_sha256 is not None and not hmac.compare_digest(args.tls_cert_sha256, cert_digest):
+        raise ValueError("runtime TLS certificate does not match the pinned fingerprint")
+    args.tls_cert_sha256 = cert_digest
+    with tempfile.TemporaryDirectory() as temporary:
+        args.output = Path(temporary)
+        (args.output / "report.bin").write_bytes(report)
+        (args.output / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
+        runtime = verify(args)
+    target.mkdir(mode=0o700)
+    (target / "report.bin").write_bytes(report)
+    (target / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
+    (target / "server.pem").write_text(ssl.DER_cert_to_PEM_cert(cert), encoding="ascii")
+    return runtime
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("attest", "verify"):
+    for mode in ("attest", "verify", "verify-remote"):
         command = modes.add_parser(mode)
         command.add_argument("--account", required=True)
-        command.add_argument("--chain-id", default="axiome-1")
+        command.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-1"))
         command.add_argument("--epoch", required=True, type=int)
         command.add_argument("--nonce", required=True)
+        command.add_argument("--tls-cert-sha256", help="bind the SHA-256 of the server certificate in DER form")
         command.add_argument("--output", required=True, type=Path, help="public evidence directory")
         if mode == "attest":
             command.add_argument("--key-file", required=True, type=Path)
@@ -141,12 +231,26 @@ def main():
             command.add_argument("--measurement", required=True)
             command.add_argument("--tcb", required=True)
             command.add_argument("--ark-sha256", required=True)
-            for cert in ("ark", "ask", "vcek", "crl"):
+            for cert in ("ark", "ask"):
                 command.add_argument(f"--{cert}", required=True, type=Path)
+            command.add_argument("--vcek", type=Path, help="VCEK file for use with --crl")
+            revocation = command.add_mutually_exclusive_group(required=True)
+            revocation.add_argument("--crl", type=Path, help="CRL issued by the VCEK signer")
+            revocation.add_argument("--ask-crl", type=Path,
+                                    help="AMD product CRL plus a fresh VCEK lookup from AMD KDS")
+            if mode == "verify-remote":
+                command.add_argument("--endpoint", required=True, help="HTTPS origin of the runtime")
+                command.add_argument("--client-cert", required=True, type=Path)
+                command.add_argument("--client-key", required=True, type=Path)
     args = parser.parse_args()
+    if args.mode != "attest" and (args.vcek is None) != (args.crl is None):
+        parser.error("--vcek is required with --crl and cannot be used with --ask-crl")
     try:
-        (attest if args.mode == "attest" else verify)(args)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if args.mode == "attest":
+            attest(args)
+        else:
+            print((verify_remote if args.mode == "verify-remote" else verify)(args))
+    except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
         parser.exit(1, f"Attestation failed: {exc}\n")
 
 

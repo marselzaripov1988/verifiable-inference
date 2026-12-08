@@ -438,7 +438,8 @@ class Store:
 NAME = re.compile(r"^/([0-9a-f]{64})\.txt$")
 
 
-def serve_prompts(directory, port, allowed=None, auth=None, prefix=""):
+def serve_prompts(directory, port, allowed=None, auth=None, prefix="",
+                  server_factory=http.server.ThreadingHTTPServer):
     """Отдавать узлам тексты запросов: только `<хэш>.txt`.
 
     Ничего кроме: ни списка каталога, ни других файлов. Доверия к этому
@@ -491,7 +492,7 @@ def serve_prompts(directory, port, allowed=None, auth=None, prefix=""):
         def log_message(self, *a):
             pass
 
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), H)
+    srv = server_factory(("0.0.0.0", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv
 

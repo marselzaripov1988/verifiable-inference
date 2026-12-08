@@ -435,6 +435,30 @@ class Proxy:
         with self.job_locks[job_id % len(self.job_locks)]:
             return self._step(job_id)
 
+    def recover_settled_job(self, job_id):
+        # A previous runtime may have settled this job before its local DB was lost.
+        if not self.agent_account:
+            return None
+        try:
+            job = self.chain.job_or_none(self.cfg.rest, self.cfg.contract, job_id)
+        except chain.ChainUnavailable as exc:
+            raise Refused(503, "история аккаунта недоступна") from exc
+        if not job or job["client"] != self.agent_account or job["state"] != "settled":
+            return None
+        guilty = job.get("guilty")
+        answer = None
+        if guilty is False and job.get("answer_hash"):
+            bundle, _, _ = self.fetch(
+                job, self.sources(self.cfg.rest, self.cfg.contract, job, ()), job_id,
+            )
+            if bundle is not None:
+                answer = bundle["answer"]
+        verdict = {True: "guilty", False: "confirmed", None: "no_verdict"}[guilty]
+        return {"job_id": job_id, "state": "settled", "verdict": verdict,
+                "executor": job.get("executor"), "txhash": None,
+                "paid": int(job["price"]) + int(job["fee_total"]), "denom": DENOM,
+                "verified": guilty is False, "answer": answer}
+
     def _step(self, job_id):
         """Один шаг по заданию: прочитать цепочку, забрать ответ, снять
         невзятое по сроку. Возвращает состояние для агента."""
@@ -442,6 +466,9 @@ class Proxy:
                             "guilty,executor FROM jobs WHERE job_id=?",
                             job_id)
         if not rows:
+            recovered = self.recover_settled_job(job_id)
+            if recovered is not None:
+                return recovered
             raise Refused(404, f"задание {job_id} ставил не этот прокси")
         created, total, txhash, done, answer, state, guilty, executor = rows[0]
         if not done:
@@ -549,7 +576,7 @@ def failure(s):
                  f"ответ заберите GET /v1/jobs/{s['job_id']}")
 
 
-def make_handler(proxy):
+def make_handler(proxy, *, client_authenticated=False):
     cfg = proxy.cfg
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -574,7 +601,7 @@ def make_handler(proxy):
         def _authed(self):
             got = self.headers.get("Authorization", "").encode()
             tokens = (cfg.api_token, getattr(cfg, "api_token_compat", None))
-            if cfg.api_token and not any(
+            if not client_authenticated and cfg.api_token and not any(
                     secrets.compare_digest(got, f"Bearer {value}".encode())
                     for value in tokens if value):
                 self._error(401, "нужен заголовок Authorization: Bearer <API_TOKEN>")
@@ -638,6 +665,7 @@ def make_handler(proxy):
 
         def do_POST(self):
             if not self._authed():
+                self.close_connection = True
                 return
             try:
                 d = self._json()
@@ -709,7 +737,7 @@ def make_sender(cfg, key):
                    gas_prices=cfg.gas_prices)
 
 
-def main():
+def main(server_factory=None, prompt_server_factory=http.server.ThreadingHTTPServer):
     cfg = Config()
     store = Store(cfg.db)
     store.bind_account(cfg.agent_account)
@@ -742,12 +770,16 @@ def main():
     if n:
         print(f"стёрто текстов закрытых заданий: {n}", file=sys.stderr)
     serve_prompts(cfg.prompts, cfg.prompt_port, allowed=proxy.active_hashes,
-                  auth=proxy.authorize, prefix=urlsplit(cfg.prompt_uri).path)
+                  auth=proxy.authorize, prefix=urlsplit(cfg.prompt_uri).path,
+                  server_factory=prompt_server_factory)
     print(f"тексты узлам: :{cfg.prompt_port}, снаружи {cfg.prompt_uri}",
           file=sys.stderr)
-    srv = http.server.ThreadingHTTPServer((cfg.api_host, cfg.api_port),
-                                          make_handler(proxy))
-    print(f"API агента: http://{cfg.api_host}:{cfg.api_port}/v1",
+    if server_factory is None:
+        srv = http.server.ThreadingHTTPServer((cfg.api_host, cfg.api_port), make_handler(proxy))
+    else:
+        srv = server_factory(proxy)
+    scheme = "https" if server_factory is not None else "http"
+    print(f"API агента: {scheme}://{cfg.api_host}:{cfg.api_port}/v1",
           file=sys.stderr)
     threading.Thread(target=proxy.collect_forever, name="collect-jobs",
                      daemon=True).start()

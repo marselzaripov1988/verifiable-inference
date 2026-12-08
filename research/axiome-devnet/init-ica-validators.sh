@@ -2,16 +2,26 @@
 # Run inside a fresh Docker volume with the official v2.2.1 binary and test fixtures.
 set -eu
 
-chain=axm-ica-multi
+chain=${1:-axm-ica-multi}
+case "$chain" in
+    *[!A-Za-z0-9_-]*) echo "invalid test chain identifier" >&2; exit 1 ;;
+esac
+count=${2:-3}
+case "$count" in
+    3|4) ;;
+    *) echo "expected 3 or 4 validators" >&2; exit 1 ;;
+esac
+others=$(seq 2 "$count")
 first="/data/$chain"
 test ! -e "$first"
-test ! -e /data/v2
-test ! -e /data/v3
+for i in $others; do
+    test ! -e "/data/v$i"
+done
 sh /fixture/init-single.sh "$chain"
 genesis="$first/config/genesis.json"
 referrer=$(axmd keys show alice -a --home "$first" --keyring-backend test)
 
-for i in 2 3; do
+for i in $others; do
     home="/data/v$i"
     axmd init "v$i" --home "$home" --chain-id "$chain" --default-denom uaxm >/dev/null 2>&1
     axmd keys add validator --home "$home" --keyring-backend test >/dev/null 2>&1
@@ -24,7 +34,7 @@ for i in 2 3; do
     mv "$genesis.tmp" "$genesis"
 done
 
-for i in 2 3; do
+for i in $others; do
     home="/data/v$i"
     cp "$first/config/genesis.json" "$home/config/genesis.json"
     axmd genesis gentx validator 23529411764uaxm --home "$home" --chain-id "$chain" \
@@ -33,15 +43,17 @@ done
 axmd genesis collect-gentxs --home "$first" >/dev/null 2>&1
 axmd genesis validate-genesis --home "$first"
 
-for i in 2 3; do
+for i in $others; do
     cp "$first/config/genesis.json" "/data/v$i/config/genesis.json"
 done
 
-node1=$(axmd comet show-node-id --home "$first")
-node2=$(axmd comet show-node-id --home /data/v2)
-node3=$(axmd comet show-node-id --home /data/v3)
-printf '%s\n' "$node1@v1:26656" "$node2@v2:26656" "$node3@v3:26656" > /data/ica-peers
-for home in "$first" /data/v2 /data/v3; do
-    sed -i 's/^addr_book_strict = true/addr_book_strict = false/' "$home/config/config.toml"
-    sed -i 's/^timeout_commit = "5s"/timeout_commit = "1s"/' "$home/config/config.toml"
-done
+{
+    for i in $(seq 1 "$count"); do
+        home="/data/v$i"
+        if [ "$i" = 1 ]; then home="$first"; fi
+        node=$(axmd comet show-node-id --home "$home")
+        printf '%s@v%s:26656\n' "$node" "$i"
+        sed -i 's/^addr_book_strict = true/addr_book_strict = false/' "$home/config/config.toml"
+        sed -i 's/^timeout_commit = "5s"/timeout_commit = "1s"/' "$home/config/config.toml"
+    done
+} > /data/ica-peers

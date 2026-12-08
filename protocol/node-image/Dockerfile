@@ -17,17 +17,18 @@
 # оператор доверял бы моей сборке узла цепочки.
 FROM vllm/vllm-openai:v0.31.0
 
-ARG AXMD_URL=https://github.com/axiome-pro/axm-node/releases/download/v2.2.1/axmd-linux-amd64-2.2.1
+ARG AXMD_URL=https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/axmd-linux-amd64-2.3.0
 # Суммы подставляются при сборке. Пустая означает «не сверять», и сборка
 # на этом ОТКАЗЫВАЕТСЯ: молча поставить непроверенный бинарь, которым
 # подписываются сделки с залогом, нельзя.
 ARG AXMD_SHA256=""
 # axmd не статический: без libwasmvm он не стартует вовсе —
-# «error while loading shared libraries». Берётся официальным выпуском
-# CosmWasm той версии, что у цепочки (1.5.0), и сверяется по их же
-# checksums.txt.
-ARG WASMVM_URL=https://github.com/CosmWasm/wasmvm/releases/download/v1.5.0/libwasmvm.x86_64.so
-ARG WASMVM_SHA256=372c4fe957549939d1b2f6368628e38c9abfa85b9b93cfc5eeebbeaa3a2ababf
+# «error while loading shared libraries». Версия строго та, что требует
+# axmd: для v2.3.0 (axiome-2) это 2.3.7 из выпуска Axiome, с другой узел
+# не стартует. Для v2.2.1 (axiome-1) была 1.5.0 из выпуска CosmWasm,
+# sha256 372c4fe957549939d1b2f6368628e38c9abfa85b9b93cfc5eeebbeaa3a2ababf.
+ARG WASMVM_URL=https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/libwasmvm.x86_64.so-2.3.7
+ARG WASMVM_SHA256=359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -39,7 +40,8 @@ RUN set -eu; \
     curl -fsSL "$AXMD_URL" -o /usr/local/bin/axmd; \
     echo "$AXMD_SHA256  /usr/local/bin/axmd" | sha256sum -c -; \
     chmod +x /usr/local/bin/axmd; \
-    axmd version
+    axmd version; \
+    axmd q wasm libwasmvm-version || true
 
 # Кеш ядер по классам и эталоны пробы. Распаковывает не сборка, а запуск:
 # класс выбирается по карте, которой при сборке ещё нет.

@@ -25,9 +25,18 @@ env:
   # отвергает владелец/репозиторий/имя на манифесте (слои уходят, а
   # манифест получает denied), и принимает владелец/имя.
   IMAGE: ghcr.io/${{ github.repository_owner }}/verifiable-inference-node
-  # Официальный выпуск Axiome v2.2.1. Сумма сверяется внутри сборки;
-  # без неё Dockerfile отказывается собираться.
-  AXMD_SHA256: c8ef347f91b1378225f102c1124efcdc81fe6bb83ae2223fd8175df2041c0d4d
+  # Официальный выпуск Axiome. Сумма сверяется внутри сборки;
+  # без неё Dockerfile отказывается собираться. При смене версии цепочки
+  # меняются только эти строки.
+  #
+  # v2.3.0 (axiome-2, старт 9 декабря 2026) Axiome выложила не на GitHub,
+  # а на свой CDN; адреса и суммы — из инструкции Романа Кравца от
+  # 7 декабря. libwasmvm нужна ровно 2.3.7: с другой узел не стартует.
+  AXMD_VERSION: 2.3.0
+  AXMD_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/axmd-linux-amd64-2.3.0
+  AXMD_SHA256: dca2355e1e6cb1fd636523325a8010be99c3fb8fad63ed6a509685dd03653bd9
+  WASMVM_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/libwasmvm.x86_64.so-2.3.7
+  WASMVM_SHA256: 359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f
 
 jobs:
   obraz:
@@ -56,7 +65,10 @@ jobs:
           docker build \
             -f protocol/node-image/Dockerfile \
             -t "$IMAGE:${{ github.sha }}" \
+            --build-arg AXMD_URL="$AXMD_URL" \
             --build-arg AXMD_SHA256="$AXMD_SHA256" \
+            --build-arg WASMVM_URL="$WASMVM_URL" \
+            --build-arg WASMVM_SHA256="$WASMVM_SHA256" \
             protocol/
           echo "собрано, размер:"
           docker images "$IMAGE" --format '{{.Repository}}:{{.Tag}} {{.Size}}'
@@ -88,7 +100,7 @@ jobs:
           ')
           echo "$out"
           case "$out" in
-            *v2.2.1*) echo "ок: axmd запускается, значит libwasmvm на месте" ;;
+            *"$AXMD_VERSION"*) echo "ок: axmd $AXMD_VERSION запускается, значит libwasmvm на месте" ;;
             *) echo "ОТКАЗ: axmd не запустился"; exit 1 ;;
           esac
           case "$out" in
