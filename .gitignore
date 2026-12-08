@@ -33,3 +33,7 @@ research/axiome-devnet/.stand*/
 # Рабочий каталог прогона петли на девнете: копии демонов, артефакт,
 # связки и состояние узлов. Создаётся заново одной командой.
 protocol/devnet/.stand*/
+
+# Сборка контрактов агента и реестра имён.
+protocol/agent-account/target/
+protocol/name-service/target/

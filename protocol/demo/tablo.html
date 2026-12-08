@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Проверяемый инференс — табло</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --line: #30363d; --text: #e6edf3;
+    --dim: #8b949e; --green: #3fb950; --red: #f85149; --yellow: #d29922;
+    --blue: #58a6ff; --violet: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.45 "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  .sub { color: var(--dim); margin-bottom: 20px; }
+  .mono { font-family: Consolas, "Cascadia Mono", monospace; }
+  .row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 860px) { .row { grid-template-columns: repeat(2, 1fr); } }
+  .card { background: var(--panel); border: 1px solid var(--line);
+          border-radius: 10px; padding: 14px 16px; }
+  .wallet .name { font-weight: 600; }
+  .wallet .role { font-size: 13px; color: var(--dim); min-height: 18px; }
+  .wallet .bal { font-size: 22px; margin-top: 6px; }
+  .wallet .delta { font-size: 15px; min-height: 22px; }
+  .wallet.on { border-color: var(--blue); }
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  .status { margin: 20px 0 12px; font-size: 18px; display: flex; gap: 10px; align-items: center; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--yellow);
+         animation: pulse 1.4s infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .steps { display: grid; gap: 10px; }
+  .step { display: grid; grid-template-columns: 44px 1fr auto; gap: 14px;
+          background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+          padding: 14px 16px; opacity: .35; transition: opacity .4s, border-color .4s; }
+  .step.done { opacity: 1; border-color: #2ea04366; }
+  .step.bad { opacity: 1; border-color: var(--red); }
+  .num { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
+         background: #21262d; font-weight: 700; }
+  .step.done .num { background: var(--green); color: #0d1117; }
+  .step.bad .num { background: var(--red); }
+  .title { font-weight: 600; font-size: 17px; }
+  .detail { margin-top: 2px; }
+  .note { color: var(--dim); font-size: 14px; margin-top: 6px; }
+  .time { color: var(--dim); white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+  th, td { text-align: right; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { color: var(--dim); font-weight: 500; font-size: 14px; }
+  .big { font-size: 30px; font-weight: 700; color: var(--green); margin-top: 14px; }
+  .bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 22px;
+         color: var(--dim); font-size: 14px; }
+  input, button { background: #21262d; color: var(--text); border: 1px solid var(--line);
+                  border-radius: 6px; padding: 6px 10px; font: inherit; }
+  button { cursor: pointer; } button:hover { border-color: var(--blue); }
+  a { color: var(--blue); }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Проверяемый инференс</h1>
+  <div class="sub" id="sub">один вопрос — от оплаты до выплат, данные прямо из сети Axiome</div>
+
+  <div class="row" id="wallets"></div>
+
+  <div class="status"><span class="dot" id="dot"></span><span id="status">Подключаемся к цепочке…</span></div>
+
+  <div class="steps">
+    <div class="step" id="s1"><div class="num">1</div><div>
+      <div class="title">Вопрос оплачен</div><div class="detail" id="d1"></div>
+      <div class="note">Деньги никому не ушли: они заперты в смарт-контракте, пока ответ не проверят.
+        В цепочку попадает только хэш вопроса, сам текст бот отдаёт по подписи и в шифре только узлу, взявшему задание.</div>
+    </div><div class="time" id="t1"></div></div>
+
+    <div class="step" id="s2"><div class="num">2</div><div>
+      <div class="title">Задание взял исполнитель</div><div class="detail" id="d2"></div>
+      <div class="note">Брать задания может только узел с залогом. Кто первым взял, тот и отвечает.</div>
+    </div><div class="time" id="t2"></div></div>
+
+    <div class="step" id="s3"><div class="num">3</div><div>
+      <div class="title">Ответ готов</div><div class="detail" id="d3"></div>
+      <div class="note">Исполнитель прогнал модель на своей видеокарте и записал в цепочку хэш ответа и хэш «отпечатка»
+        вычисления: вероятностей каждого токена. Подменить ответ теперь нельзя.</div>
+    </div><div class="time" id="t3"></div></div>
+
+    <div class="step" id="s4"><div class="num">4</div><div>
+      <div class="title">Независимая проверка</div><div class="detail" id="d4"></div>
+      <div class="note">Другие узлы на таких же картах заново пересчитывают «отпечаток» того же ответа.
+        Схитрил исполнитель (другая модель, урезанное вычисление) — хэши не сойдутся, и его залог изымут.</div>
+    </div><div class="time" id="t4"></div></div>
+
+    <div class="step" id="s5"><div class="num">5</div><div>
+      <div class="title">Вердикт и выплаты</div><div class="detail" id="d5"></div>
+      <div id="pay" class="hidden">
+        <table><thead><tr><th>кошелёк</th><th>роль</th><th>по контракту</th><th>газ</th><th>итого по балансу</th></tr></thead>
+          <tbody id="paybody"></tbody></table>
+        <div class="big" id="earned"></div>
+        <div class="note">«По контракту» — что контракт обязан выплатить по своим правилам: цену исполнителю,
+          плату за проверку поровну проверяющим. «Газ» — плата сети за транзакции; её получают валидаторы.</div>
+      </div>
+    </div><div class="time" id="t5"></div></div>
+  </div>
+
+  <div class="bar">
+    <span id="cfg"></span>
+    <span style="flex:1"></span>
+    показать прошлый вопрос № <input id="jobno" size="4" class="mono"> <button id="replay">показать</button>
+    <button id="live">ждать новый</button>
+  </div>
+</main>
+
+<script>
+const REST = "https://axm-lcd.trickle.pro";
+const CONTRACT = "axm106jyr6sdutlwhpng0q9qclxfn5kz20e3np594fyqx38fyzuw0xfs0mm3fm";
+const USD_PER_AXM = 0.0014;
+const WHO = [
+  ["Бот-заказчик", "axm1uq57waxxcajk6cwumvcl8lv3wcv5xmdw00nnxy"],
+  ["Узел 1", "axm1fvfvjp5w6nutyhfs47tmqatr9zjtprdg9fu7jx"],
+  ["Узел 2", "axm12qql8th0yfucdkjchs90kvzhu4kejka8uw54eh"],
+  ["Узел 3", "axm1a67wmlrp6c4zklz0atpnfne9lcxhwzzu4stz6g"],
+];
+const POLL = 2000;
+const PACE = +(location.search.match(/pace=(\d+)/) || [0, 1500])[1];
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const nameOf = a => (WHO.find(w => w[1] === a) || [a.slice(0, 8) + "…" + a.slice(-4)])[0];
+const fmt = n => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n).toLocaleString("ru-RU");
+const axm = n => (n / 1e6).toLocaleString("ru-RU", { maximumFractionDigits: 6 });
+let cfg, denom = "uaxm", run = 0;
+
+async function q(query) {
+  const r = await fetch(`${REST}/cosmwasm/wasm/v1/contract/${CONTRACT}/smart/${btoa(JSON.stringify(query))}`);
+  if (!r.ok) throw new Error("REST " + r.status);
+  return (await r.json()).data;
+}
+async function bal(a) {
+  try {
+    const r = await fetch(`${REST}/cosmos/bank/v1beta1/balances/${a}/by_denom?denom=${denom}`);
+    return parseInt((await r.json()).balance.amount);
+  } catch { return null; }
+}
+async function snapshot() {
+  const s = {};
+  for (const [, a] of WHO) s[a] = await bal(a);
+  return s;
+}
+
+function drawWallets(snap, roles = {}, delta = {}) {
+  $("wallets").innerHTML = WHO.map(([n, a]) => {
+    const d = delta[a];
+    return `<div class="card wallet ${roles[a] ? "on" : ""}">
+      <div class="name">${n}</div><div class="role">${roles[a] || ""}</div>
+      <div class="bal mono">${snap[a] == null ? "?" : axm(snap[a])} AXM</div>
+      <div class="delta mono ${d > 0 ? "pos" : d < 0 ? "neg" : ""}">${d ? fmt(d) + " " + denom : ""}</div>
+    </div>`;
+  }).join("");
+}
+
+function reset() {
+  for (let i = 1; i <= 5; i++) {
+    $("s" + i).className = "step"; $("d" + i).innerHTML = ""; $("t" + i).textContent = "";
+  }
+  $("pay").classList.add("hidden");
+}
+function mark(i, html, t, bad) {
+  $("s" + i).className = "step " + (bad ? "bad" : "done");
+  if (html != null) $("d" + i).innerHTML = html;
+  if (t != null) $("t" + i).textContent = t;
+}
+function status(text, waiting) {
+  $("status").textContent = text;
+  $("dot").style.visibility = waiting ? "visible" : "hidden";
+}
+
+async function follow(id, snap, my, replay) {
+  const t0 = Date.now();
+  const el = () => replay ? "" : `+${Math.round((Date.now() - t0) / 1000)} с`;
+  let j = await q({ job: { job_id: id } });
+  const price = +j.price, fee = +j.fee_total, client = j.client;
+  const roles = { [client]: "заказчик" };
+  drawWallets(snap, roles);
+  mark(1, `Вопрос №${id}: цена ответа <b class="mono">${price.toLocaleString("ru-RU")}</b> ${denom} — исполнителю,
+    за проверку <b class="mono">${fee.toLocaleString("ru-RU")}</b> ${denom} — проверяющим.
+    <div class="mono note">хэш вопроса ${j.prompt_hash.slice(0, 24)}…</div>`, replay ? "" : "+0 с");
+  status(replay ? `Повтор вопроса №${id}` : `Вопрос №${id}: ждём исполнителя…`, !replay);
+
+  let shown = { 2: false, 3: false }, nChecks = 0;
+  while (my === run) {
+    if (replay) await sleep(PACE);
+    j = await q({ job: { job_id: id } });
+    if (j.executor && !shown[2] && j.state !== "open") {
+      shown[2] = true; roles[j.executor] = "исполнитель"; drawWallets(snap, roles);
+      mark(2, `<b>${nameOf(j.executor)}</b>`, el());
+      status(`Вопрос №${id}: ${nameOf(j.executor)} считает ответ на видеокарте…`, !replay);
+      if (replay) continue;
+    }
+    if ((j.state === "answered" || j.state === "settled") && !shown[3]) {
+      shown[3] = true;
+      mark(3, `${j.answer_tokens} токенов
+        <div class="mono note">хэш ответа ${String(j.answer_hash).slice(0, 24)}…<br>
+        хэш отпечатка ${String(j.logprobs_hash).slice(0, 24)}…</div>`, el());
+      status(`Вопрос №${id}: ответ проверяют другие узлы…`, !replay);
+      if (replay) continue;
+    }
+    if (shown[3]) {
+      const checks = (await q({ checks: { job_id: id } })).checks || [];
+      if (checks.length > nChecks) {
+        nChecks = checks.length;
+        checks.forEach(c => { roles[c.checker] = "проверяющий"; });
+        drawWallets(snap, roles);
+        const bad = checks.some(c => c.logprobs_hash !== j.logprobs_hash);
+        mark(4, checks.map((c, i) => {
+          const ok = c.logprobs_hash === j.logprobs_hash;
+          return `Проверка ${i + 1} из ${cfg.checks_required}: <b>${nameOf(c.checker)}</b> —
+            <span class="${ok ? "pos" : "neg"}">${ok ? "совпало" : "НЕ совпало"}</span>,
+            расхождение ${c.divergence_micro} микродолей`;
+        }).join("<br>"), el(), bad);
+        if (replay) continue;
+      }
+    }
+    if (j.state === "settled") break;
+    if (j.state === "cancelled") { status(`Вопрос №${id} отменён — деньги вернулись заказчику`, false); return; }
+    if (!replay) await sleep(POLL);
+  }
+  if (my !== run) return;
+
+  const checks = (await q({ checks: { job_id: id } })).checks || [];
+  const share = Math.floor(fee / Math.max(checks.length, 1));
+  const due = {};
+  const add = (a, v) => due[a] = (due[a] || 0) + v;
+  add(client, -price - fee + (fee - share * checks.length));
+  if (j.guilty) add(client, price); else add(j.executor, price);
+  checks.forEach(c => add(c.checker, share));
+
+  let now = null, real = {};
+  if (!replay) {
+    await sleep(POLL);
+    now = await snapshot();
+    for (const [, a] of WHO) if (snap[a] != null && now[a] != null) real[a] = now[a] - snap[a];
+  }
+  mark(5, j.guilty
+    ? `<span class="neg"><b>Исполнитель виновен</b>: цена вернулась заказчику, залог изъят.</span>`
+    : `<span class="pos"><b>Ответ честный.</b></span> Контракт сам разослал деньги — без посредника.`, el(), j.guilty);
+  $("paybody").innerHTML = WHO.filter(([, a]) => due[a] != null || real[a]).map(([n, a]) => {
+    const d = due[a] || 0, r = real[a];
+    const gas = r == null ? null : r - d;
+    return `<tr><td>${n}</td><td>${roles[a] || "—"}</td>
+      <td class="mono">${fmt(d)}</td>
+      <td class="mono">${gas == null ? "—" : fmt(gas)}</td>
+      <td class="mono ${r > 0 ? "pos" : r < 0 ? "neg" : ""}"><b>${r == null ? "—" : fmt(r)}</b></td></tr>`;
+  }).join("");
+  const ex = j.executor, earn = replay ? due[ex] : real[ex];
+  $("earned").textContent = j.guilty || earn == null ? "" :
+    `Исполнитель заработал: ${fmt(earn)} ${denom} = ${axm(earn)} AXM ≈ $${(earn / 1e6 * USD_PER_AXM).toFixed(6)}`
+    + (replay ? " (до газа)" : "");
+  $("pay").classList.remove("hidden");
+  if (now) drawWallets(now, roles, real);
+  status(replay ? `Повтор вопроса №${id} — готово` :
+    `Вопрос №${id} закрыт за ${Math.round((Date.now() - t0) / 1000)} с. Можно задать следующий.`, false);
+  return now;
+}
+
+async function live() {
+  const my = ++run;
+  reset();
+  let snap = await snapshot();
+  drawWallets(snap);
+  let after = (await q({ next_job: {} })).next_job - 1;
+  while (my === run) {
+    status("Ждём вопрос. Задайте его боту в Telegram.", true);
+    let jobs = [];
+    try { jobs = (await q({ jobs: { start_after: after, limit: 10 } })).jobs || []; } catch {}
+    if (jobs.length) {
+      const id = jobs[0].job_id;
+      reset();
+      const now = await follow(id, snap, my, false);
+      if (my !== run) return;
+      snap = now || await snapshot();
+      after = id;
+      await sleep(4000);
+      continue;
+    }
+    await sleep(POLL);
+  }
+}
+
+async function replay(id) {
+  const my = ++run;
+  reset();
+  const snap = await snapshot();
+  drawWallets(snap);
+  try { await follow(id, snap, my, true); }
+  catch (e) { status(`Вопроса №${id} нет: ${e.message}`, false); }
+}
+
+(async () => {
+  try {
+    cfg = await q({ config: {} });
+    denom = cfg.settlement.native || "uaxm";
+    $("cfg").innerHTML = `${cfg.pinned_model} · ${cfg.pinned_runtime} · карты ${cfg.pinned_arch} ·
+      ${cfg.checks_required} проверки · проверяющим ${cfg.verifier_fee_bps / 100}% · 1 AXM ≈ $${USD_PER_AXM}`;
+  } catch (e) { status("Цепочка не отвечает: " + e.message, false); return; }
+  $("replay").onclick = () => { const n = parseInt($("jobno").value); if (n) replay(n); };
+  $("live").onclick = live;
+  const m = location.search.match(/job=(\d+)/);
+  if (m) { $("jobno").value = m[1]; replay(+m[1]); } else live();
+})();
+</script>
+</body>
+</html>
