@@ -16,6 +16,8 @@ env:
   AXMD_SHA256: dca2355e1e6cb1fd636523325a8010be99c3fb8fad63ed6a509685dd03653bd9
   WASMVM_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/libwasmvm.x86_64.so-2.3.7
   WASMVM_SHA256: 359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f
+  LCD: https://axm-lcd.trickle.pro
+  REGISTRY_SHA256: e54777f4e75ca71753ba98276dfe03aa09e6934d330cc758ef651d2ec97ef02f
 
 jobs:
   localnet:
@@ -52,9 +54,17 @@ jobs:
           done
           cp protocol/agent-account/target/wasm32-unknown-unknown/release/agent_account.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/name-service/target/wasm32-unknown-unknown/release/name_service.wasm "$RUNNER_TEMP/wasm/"
-          cp protocol/contract/artifacts/inference_registry.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/contract/deploy/instantiate-test.json "$RUNNER_TEMP/wasm/"
-          ( cd protocol/contract/artifacts && grep ' inference_registry.wasm$' checksums.txt | sha256sum -c - )
+          ls -la "$RUNNER_TEMP/wasm"
+
+      - name: реестр GPU — код 355 из основной сети
+        # artifacts/ не хранится в git. Берём ровно тот байткод, что
+        # работает в axiome-1 под code_id 355, и сверяем с суммой из
+        # РАЗВЁРТЫВАНИЕ.md.
+        run: |
+          set -eu
+          curl -fsS "$LCD/cosmwasm/wasm/v1/code/355" | jq -r .data | base64 -d > "$RUNNER_TEMP/wasm/inference_registry.wasm"
+          echo "$REGISTRY_SHA256  $RUNNER_TEMP/wasm/inference_registry.wasm" | sha256sum -c -
           ls -la "$RUNNER_TEMP/wasm"
 
       - name: прогон
