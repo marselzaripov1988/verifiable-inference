@@ -22,6 +22,21 @@ wasmd 0.60 / wasmvm 2.3, ibc-go v10. Анонс: бинарники и инст�
     reference-types, который валидатор отвергает: собирать через
     `cosmwasm/optimizer` или заменить `is_none_or` в `ica.rs`.
 
+## Что объявила Axiome 7 декабря
+
+- `axmd` 2.3.0: `https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/axmd-linux-amd64-2.3.0`,
+  sha256 `dca2355e1e6cb1fd636523325a8010be99c3fb8fad63ed6a509685dd03653bd9`
+  (для Ubuntu 20 — `…-2.3.0-glibc2.31`, `f0dc1525…884b`).
+- `libwasmvm` 2.3.7: `…/libwasmvm.x86_64.so-2.3.7`,
+  sha256 `359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f`.
+  С другой версией узел не стартует.
+- Скрипт генезиса `migrate-genesis-v230.py` (`90961cd9…7c15`) и
+  `GENESIS-MIGRATION.md`. Высота остановки, время старта и генезис
+  `axiome-2` с sha256 — во время обновления.
+- Клиентам сменить chain-id на `axiome-2`; изменения API — в
+  `CHANGELOG.md`, раздел «Breaking Changes for Clients».
+- 8 декабря обещан харнес и мануал по локалнету для разработчиков.
+
 ## Когда выйдут бинарники (7–8 декабря)
 
 1. Записать sha256 `axmd` v2.3.0 и адрес с суммой `libwasmvm`, которую
