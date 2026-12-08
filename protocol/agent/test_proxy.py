@@ -65,6 +65,9 @@ class Chain:
     def load_job(self, rest, contract, job_id):
         return dict(self.jobs[int(job_id)])
 
+    def job_or_none(self, rest, contract, job_id):
+        return self.jobs.get(int(job_id))
+
     def load_executor(self, rest, contract, addr):
         return self.nodes.get(addr)
 
@@ -259,6 +262,14 @@ def test_contract_account(tmp):
            "прокси отдаёт сохранённый ответ разрешённому рантайму")
         status, _ = call(srv, "GET", f"/v1/jobs/{job_id}", token="previous-token")
         ok(status == 200, "действующий токен совместимости получает ответ")
+        p.store.q("DELETE FROM jobs WHERE job_id=?", job_id)
+        ch.jobs[job_id].update(client=account, price="10000", fee_total="1000")
+        status, job = call(srv, "GET", f"/v1/jobs/{job_id}", token=token)
+        ok(status == 200 and job["answer"] == "Paris" and job["verified"] and job["paid"] == 11000,
+           "подтверждённое задание аккаунта читается при утрате локальной строки")
+        ch.jobs[job_id]["client"] = "axm1other"
+        status, _ = call(srv, "GET", f"/v1/jobs/{job_id}", token=token)
+        ok(status == 404, "цепочка не позволяет прочитать чужое задание")
         allowed.clear()
         status, _ = call(srv, "GET", f"/v1/jobs/{job_id}", token="previous-token")
         ok(status == 403, "прежний API-токен не выдаёт сохранённый ответ после отзыва")
