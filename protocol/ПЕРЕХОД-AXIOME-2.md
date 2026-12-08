@@ -37,6 +37,17 @@ wasmd 0.60 / wasmvm 2.3, ibc-go v10. Анонс: бинарники и инст�
   `CHANGELOG.md`, раздел «Breaking Changes for Clients».
 - 8 декабря обещан харнес и мануал по локалнету для разработчиков.
 
+## Образ узла для axiome-2
+
+Собран 8 декабря из ветки `spot-trading` (`axmd` v2.3.0, `libwasmvm` 2.3.7,
+суммы сошлись, признаки CI пройдены):
+
+```
+ghcr.io/marselzaripov1988/verifiable-inference-node@sha256:827ec8f45b37d671f49b04090067067fc4923f847cd3cf7cb18f017980f04856
+```
+
+С `axiome-1` он не работает: до старта `axiome-2` узлы остаются на v6.
+
 ## Когда выйдут бинарники (7–8 декабря)
 
 1. Записать sha256 `axmd` v2.3.0 и адрес с суммой `libwasmvm`, которую
