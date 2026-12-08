@@ -207,3 +207,267 @@ fn runtime_pays_the_registry_with_fee_and_respects_the_daily_cap() {
         Uint128::new(10_485)
     );
 }
+
+mod spot {
+    use super::*;
+    use crate::trade::{AssetInput, Execute as Trade, Side};
+
+    fn call(deps: DepsMut, env: &Env, sender: &str, action: Trade) -> StdResult<Response> {
+        execute(deps, env.clone(), mock_info(sender, &[]), ExecuteMsg::Trade(action))
+    }
+
+    fn body(msg: &CosmosMsg) -> (String, String, Vec<cosmwasm_std::Coin>) {
+        match msg {
+            CosmosMsg::Wasm(WasmMsg::Execute {
+                contract_addr,
+                msg,
+                funds,
+            }) => (
+                contract_addr.clone(),
+                String::from_utf8(msg.to_vec()).unwrap(),
+                funds.clone(),
+            ),
+            other => panic!("unexpected message {other:?}"),
+        }
+    }
+
+    /// Пара AXM/AUSD как в ответе SPOT: Token1 = AXM, Token2 = AUSD (CW20).
+    fn configure(deps: &mut cosmwasm_std::OwnedDeps<cosmwasm_std::MemoryStorage, cosmwasm_std::testing::MockApi, cosmwasm_std::testing::MockQuerier>, env: &Env) {
+        setup(deps.as_mut());
+        grant(deps.as_mut(), env);
+        call(
+            deps.as_mut(),
+            env,
+            "alice",
+            Trade::SetPair {
+                pool: "pool".into(),
+                orders: "orders".into(),
+                token1: AssetInput::Native("uaxm".into()),
+                token2: AssetInput::Cw20("ausd".into()),
+            },
+        )
+        .unwrap();
+        for asset in [AssetInput::Native("uaxm".into()), AssetInput::Cw20("ausd".into())] {
+            call(
+                deps.as_mut(),
+                env,
+                "alice",
+                Trade::SetLimit {
+                    asset,
+                    per_trade: Uint128::new(1_000_000),
+                    daily: Uint128::new(1_500_000),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    fn swap(input: Side, amount: u128, min_output: u128) -> Trade {
+        Trade::Swap {
+            pool: "pool".into(),
+            input,
+            amount: Uint128::new(amount),
+            min_output: Uint128::new(min_output),
+        }
+    }
+
+    #[test]
+    fn only_owner_sets_policy() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        configure(&mut deps, &env);
+        for sender in ["worker", "mallory"] {
+            assert!(call(
+                deps.as_mut(),
+                &env,
+                sender,
+                Trade::SetLimit {
+                    asset: AssetInput::Native("uaxm".into()),
+                    per_trade: Uint128::new(u128::MAX),
+                    daily: Uint128::new(u128::MAX),
+                },
+            )
+            .is_err());
+            assert!(call(deps.as_mut(), &env, sender, Trade::RemovePair { pool: "pool".into() }).is_err());
+        }
+    }
+
+    #[test]
+    fn native_swap_matches_spot_abi() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        configure(&mut deps, &env);
+        let res = call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1_000_000, 500)).unwrap();
+        assert_eq!(res.messages.len(), 1);
+        let (to, msg, funds) = body(&res.messages[0].msg);
+        assert_eq!(to, "pool");
+        assert_eq!(
+            msg,
+            r#"{"swap":{"input_token":"Token1","input_amount":"1000000","min_output":"500"}}"#
+        );
+        assert_eq!(funds, vec![coin(1_000_000, "uaxm")]);
+    }
+
+    #[test]
+    fn cw20_swap_grants_exact_allowance_in_same_tx() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        configure(&mut deps, &env);
+        let res = call(deps.as_mut(), &env, "worker", swap(Side::Token2, 1_000, 1_000_000)).unwrap();
+        assert_eq!(res.messages.len(), 2);
+        let (to, msg, funds) = body(&res.messages[0].msg);
+        assert_eq!(to, "ausd");
+        assert_eq!(
+            msg,
+            r#"{"increase_allowance":{"spender":"pool","amount":"1000","expires":null}}"#
+        );
+        assert!(funds.is_empty());
+        let (to, msg, funds) = body(&res.messages[1].msg);
+        assert_eq!(to, "pool");
+        assert_eq!(
+            msg,
+            r#"{"swap":{"input_token":"Token2","input_amount":"1000","min_output":"1000000"}}"#
+        );
+        assert!(funds.is_empty());
+    }
+
+    #[test]
+    fn swap_guards() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        configure(&mut deps, &env);
+        // без защиты от проскальзывания
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1_000, 0)).is_err());
+        // пул вне списка
+        let other = Trade::Swap {
+            pool: "evilpool".into(),
+            input: Side::Token1,
+            amount: Uint128::new(1),
+            min_output: Uint128::new(1),
+        };
+        assert!(call(deps.as_mut(), &env, "worker", other).is_err());
+        // предел на сделку
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1_000_001, 1)).is_err());
+        // суточный предел: 1 000 000 + 500 000 можно, ещё 1 нельзя
+        call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1_000_000, 1)).unwrap();
+        call(deps.as_mut(), &env, "worker", swap(Side::Token1, 500_000, 1)).unwrap();
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1, 1)).is_err());
+        // другой актив считается отдельно
+        call(deps.as_mut(), &env, "worker", swap(Side::Token2, 1_000, 1)).unwrap();
+        // на следующий день UTC предел снова полный
+        env.block.time = env.block.time.plus_seconds(DAY);
+        grant(deps.as_mut(), &env);
+        call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1_000_000, 1)).unwrap();
+        // нулевой суточный предел останавливает актив
+        call(
+            deps.as_mut(),
+            &env,
+            "alice",
+            Trade::SetLimit {
+                asset: AssetInput::Native("uaxm".into()),
+                per_trade: Uint128::new(1_000_000),
+                daily: Uint128::zero(),
+            },
+        )
+        .unwrap();
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1, 1)).is_err());
+    }
+
+    #[test]
+    fn asset_without_limit_cannot_be_traded() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        setup(deps.as_mut());
+        call(
+            deps.as_mut(),
+            &env,
+            "alice",
+            Trade::SetPair {
+                pool: "pool".into(),
+                orders: "orders".into(),
+                token1: AssetInput::Native("uaxm".into()),
+                token2: AssetInput::Cw20("ausd".into()),
+            },
+        )
+        .unwrap();
+        assert!(call(deps.as_mut(), &env, "alice", swap(Side::Token1, 1, 1)).is_err());
+    }
+
+    #[test]
+    fn orders_match_spot_abi() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        configure(&mut deps, &env);
+        let place = Trade::PlaceOrder {
+            pool: "pool".into(),
+            input: Side::Token1,
+            amount: Uint128::new(1_000_000),
+            min_output: Uint128::new(500),
+            expires: 0,
+        };
+        let res = call(deps.as_mut(), &env, "worker", place).unwrap();
+        let (to, msg, funds) = body(&res.messages[0].msg);
+        assert_eq!(to, "orders");
+        assert_eq!(
+            msg,
+            r#"{"place_native":{"input":"token1","amount":"1000000","min_output":"500","expires":0,"cycle_return":null,"execution_fee":null}}"#
+        );
+        assert_eq!(funds, vec![coin(1_000_000, "uaxm")]);
+
+        let res = call(deps.as_mut(), &env, "worker", Trade::ExecuteOrder { pool: "pool".into(), id: 123 }).unwrap();
+        assert_eq!(body(&res.messages[0].msg), ("orders".into(), r#"{"execute":{"id":123}}"#.into(), vec![]));
+        let res = call(deps.as_mut(), &env, "worker", Trade::CancelOrder { pool: "pool".into(), id: 123 }).unwrap();
+        assert_eq!(body(&res.messages[0].msg), ("orders".into(), r#"{"cancel":{"id":123}}"#.into(), vec![]));
+
+        // заявка с CW20 на входе пока не поддержана
+        let cw20 = Trade::PlaceOrder {
+            pool: "pool".into(),
+            input: Side::Token2,
+            amount: Uint128::new(1_000),
+            min_output: Uint128::new(1),
+            expires: 0,
+        };
+        assert!(call(deps.as_mut(), &env, "worker", cw20).is_err());
+    }
+
+    #[test]
+    fn expired_or_transferred_runtime_cannot_trade() {
+        let mut deps = mock_dependencies();
+        let mut env = mock_env();
+        configure(&mut deps, &env);
+        assert!(call(deps.as_mut(), &env, "mallory", swap(Side::Token1, 1, 1)).is_err());
+        env.block.time = env.block.time.plus_seconds(61);
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1, 1)).is_err());
+        grant(deps.as_mut(), &env);
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            mock_info("alice", &[]),
+            ExecuteMsg::TransferNft {
+                recipient: "bob".into(),
+                token_id: "1".into(),
+            },
+        )
+        .unwrap();
+        assert!(call(deps.as_mut(), &env, "worker", swap(Side::Token1, 1, 1)).is_err());
+        assert!(call(deps.as_mut(), &env, "alice", swap(Side::Token1, 1, 1)).is_err());
+        call(deps.as_mut(), &env, "bob", swap(Side::Token1, 1, 1)).unwrap();
+    }
+
+    #[test]
+    fn only_owner_withdraws_cw20() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+        configure(&mut deps, &env);
+        let withdraw = || ExecuteMsg::WithdrawCw20 {
+            token: "ausd".into(),
+            amount: Uint128::new(5),
+        };
+        assert!(execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), withdraw()).is_err());
+        let res = execute(deps.as_mut(), env.clone(), mock_info("alice", &[]), withdraw()).unwrap();
+        assert_eq!(
+            body(&res.messages[0].msg),
+            ("ausd".into(), r#"{"transfer":{"recipient":"alice","amount":"5"}}"#.into(), vec![])
+        );
+    }
+}
