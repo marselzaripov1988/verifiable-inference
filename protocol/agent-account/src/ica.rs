@@ -157,7 +157,7 @@ fn validate_connection(value: &str) -> StdResult<()> {
     let sequence = value
         .strip_prefix("connection-")
         .and_then(|sequence| sequence.parse::<u64>().ok());
-    if sequence.is_none_or(|sequence| format!("connection-{sequence}") != value) {
+    if sequence.map_or(true, |sequence| format!("connection-{sequence}") != value) {
         return Err(bad("invalid ICA connection ID"));
     }
     Ok(())

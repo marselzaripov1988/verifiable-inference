@@ -7,10 +7,11 @@ use cw_storage_plus::Item;
 
 #[cfg(feature = "ica")]
 mod ica;
+mod trade;
 
 const DENOM: &str = "uaxm";
 const TOKEN_ID: &str = "1";
-const DAY: u64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 const STATE: Item<Account> = Item::new("account");
 
 #[cw_serde]
@@ -23,6 +24,8 @@ pub struct InstantiateMsg {
 pub enum ExecuteMsg {
     #[cfg(feature = "ica")]
     Ica(ica::Execute),
+    /// Торговля в SPOT AXIOME: пары, пределы, своп, заявки.
+    Trade(trade::Execute),
     TransferNft {
         recipient: String,
         token_id: String,
@@ -46,6 +49,11 @@ pub enum ExecuteMsg {
     Withdraw {
         amount: Uint128,
     },
+    /// Владелец: вывести CW20, купленный агентом.
+    WithdrawCw20 {
+        token: String,
+        amount: Uint128,
+    },
 }
 
 #[cw_serde]
@@ -63,6 +71,8 @@ pub enum QueryMsg {
     Account {},
     #[returns(bool)]
     CanReadResult { address: String },
+    #[returns(trade::Policy)]
+    TradePolicy {},
 }
 
 #[cw_serde]
@@ -117,6 +127,11 @@ enum RegistryExecute {
     },
 }
 
+#[cw_serde]
+enum Cw20Transfer {
+    Transfer { recipient: String, amount: Uint128 },
+}
+
 fn bad(message: &str) -> StdError {
     StdError::generic_err(message)
 }
@@ -129,7 +144,7 @@ fn check_token(token_id: &str) -> StdResult<()> {
     }
 }
 
-fn runtime_authorized(account: &Account, addr: &Addr, seconds: u64) -> bool {
+pub(crate) fn runtime_authorized(account: &Account, addr: &Addr, seconds: u64) -> bool {
     account
         .runtime
         .as_ref()
@@ -168,6 +183,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     #[cfg(feature = "ica")]
     if let ExecuteMsg::Ica(action) = msg {
         return ica::execute(deps, &env, &info.sender, &account, action);
+    }
+    if let ExecuteMsg::Trade(action) = msg {
+        return trade::execute(deps, &env, &info, &account, action);
     }
     if let ExecuteMsg::SubmitJob {
         prompt_hash,
@@ -241,7 +259,23 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                 })
                 .add_attribute("action", "withdraw")
         }
-        ExecuteMsg::SubmitJob { .. } => unreachable!(),
+        ExecuteMsg::WithdrawCw20 { token, amount } => {
+            if amount.is_zero() {
+                return Err(bad("withdrawal must be positive"));
+            }
+            let token = deps.api.addr_validate(&token)?;
+            Response::new()
+                .add_message(WasmMsg::Execute {
+                    contract_addr: token.into_string(),
+                    msg: to_json_binary(&Cw20Transfer::Transfer {
+                        recipient: info.sender.into_string(),
+                        amount,
+                    })?,
+                    funds: vec![],
+                })
+                .add_attribute("action", "withdraw_cw20")
+        }
+        ExecuteMsg::SubmitJob { .. } | ExecuteMsg::Trade(_) => unreachable!(),
         #[cfg(feature = "ica")]
         ExecuteMsg::Ica(_) => unreachable!(),
     };
@@ -314,6 +348,7 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
             })
         }
         QueryMsg::Account {} => to_json_binary(&account),
+        QueryMsg::TradePolicy {} => trade::query(deps),
         QueryMsg::CanReadResult { address } => {
             let address = deps.api.addr_validate(&address)?;
             to_json_binary(
