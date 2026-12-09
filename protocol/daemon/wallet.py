@@ -223,7 +223,7 @@ class Wallet:
     """
 
     def __init__(self, contract, key, rest="https://axm-lcd.trickle.pro",
-                 chain_id="axiome-1", gas_prices="0.0025uaxm",
+                 chain_id="axiome-2", gas_prices="0.0025uaxm",
                  gas_adjustment=1.3, hrp="axm", wait=90, timeout=20,
                  http=None, sleep=time.sleep):
         self.contract = contract

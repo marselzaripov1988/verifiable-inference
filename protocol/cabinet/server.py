@@ -70,7 +70,7 @@ HOT_KEYS = ("claim_job,submit_answer,submit_check,finalize,release_job,"
             "expire_checks")
 
 RPC = "https://api-chain.axiomechain.org"
-CHAIN_ID = os.environ.get("CHAIN_ID", "axiome-1")
+CHAIN_ID = os.environ.get("CHAIN_ID", "axiome-2")
 
 
 # --- адреса и суммы ---------------------------------------------------------
