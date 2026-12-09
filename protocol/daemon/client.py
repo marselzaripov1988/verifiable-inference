@@ -334,7 +334,7 @@ def main():
     p.add_argument("--send", action="store_true")
     p.add_argument("--key")
     p.add_argument("--node", default="https://api-chain.axiomechain.org")
-    p.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-1"))
+    p.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-2"))
     p.add_argument("--keyring-backend", default="test")
     p.add_argument("--home")
     p.add_argument("--binary", default="axmd")

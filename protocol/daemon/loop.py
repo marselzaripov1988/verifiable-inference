@@ -809,7 +809,7 @@ def main():
     p.add_argument("--key", help="ключ в связке axmd; нужен с --send")
     p.add_argument("--node", default="https://api-chain.axiomechain.org",
                    help="RPC для отправки")
-    p.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-1"))
+    p.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-2"))
     p.add_argument("--keyring-backend", default="test")
     p.add_argument("--home", help="--home для axmd")
     p.add_argument("--binary", default="axmd",

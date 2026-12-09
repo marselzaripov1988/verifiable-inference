@@ -159,7 +159,7 @@ class Axmd:
     человека, и человека рядом нет.
     """
 
-    def __init__(self, contract, key, chain_id="axiome-1",
+    def __init__(self, contract, key, chain_id="axiome-2",
                  node="https://api-chain.axiomechain.org",
                  home=None, keyring="test", gas_prices="1uaxm",
                  gas_adjustment="1.3", binary="axmd", wait=90, granter=None):

@@ -26,7 +26,7 @@ class RelayNetwork(unittest.TestCase):
         self.assertIn("RELAY_URL=" + url, cmd)
 
     def test_worker_link_waits_for_forwarded_chain_and_runs_under_systemd(self):
-        status = json.dumps({"result": {"node_info": {"network": "axiome-1"},
+        status = json.dumps({"result": {"node_info": {"network": "axiome-2"},
                                        "sync_info": {"catching_up": False}}})
         with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)) as run, \
              patch.object(vecher, "ssh", side_effect=[(7, "connection refused"), (0, status)]) as remote, \
@@ -47,13 +47,12 @@ class RelayNetwork(unittest.TestCase):
         with patch.object(vecher.subprocess, "run", return_value=CompletedProcess([], 0)), \
              patch.object(vecher, "ssh", return_value=(0, status)), \
              patch.object(vecher.time, "sleep"):
-            self.assertFalse(vecher.start_worker_link(72, "worker.example.org", 2222,
-                                                      "axiome-2"))
+            self.assertFalse(vecher.start_worker_link(72, "worker.example.org", 2222))
 
     def test_chain_id_from_conf(self):
         conf = {"contract": "axm1x", "chain_id": "axiome-2"}
         self.assertIn("CHAIN_ID=axiome-2", vecher.launch_cmd(conf, "http://1.2.3.4:1"))
-        self.assertIn("CHAIN_ID=axiome-1", vecher.launch_cmd({"contract": "axm1x"},
+        self.assertIn("CHAIN_ID=axiome-2", vecher.launch_cmd({"contract": "axm1x"},
                                                              "http://1.2.3.4:1"))
         sh = vecher.CONF_SH.format(contract="axm1x", rpc="https://r", chain_id="axiome-2")
         self.assertIn("--chain-id axiome-2", sh)
