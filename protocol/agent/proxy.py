@@ -110,7 +110,7 @@ class Config:
                              "достучится, потратит кошелёк агента")
         self.rest = env.get("REST", "https://axm-lcd.trickle.pro")
         self.node = env.get("NODE", "https://api-chain.axiomechain.org")
-        self.chain_id = env.get("CHAIN_ID", "axiome-2")
+        self.chain_id = env.get("CHAIN_ID", "axiome-3")
         self.gas_prices = env.get("GAS_PRICES", "0.0025uaxm")
         self.home = env.get("AXMD_HOME") or None
         self.keyring = env.get("KEYRING_BACKEND", "test")

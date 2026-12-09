@@ -167,7 +167,7 @@ def make_prompt_server(address, handler, *, context, health_path, account):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--account", required=True)
-    parser.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-2"))
+    parser.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-3"))
     parser.add_argument("--epoch", required=True, type=int)
     parser.add_argument("--nonce", required=True)
     parser.add_argument("--settings", type=Path, required=True)

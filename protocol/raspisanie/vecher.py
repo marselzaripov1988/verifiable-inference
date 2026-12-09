@@ -71,7 +71,7 @@ def log(name, msg):
 
 #: Идентификатор сети. 9 декабря 2026 Axiome переходит с axiome-1 на
 #: axiome-2 через экспорт состояния: в настройке это одно поле chain_id.
-DEFAULT_CHAIN_ID = "axiome-2"
+DEFAULT_CHAIN_ID = "axiome-3"
 
 
 def chain_id(conf):

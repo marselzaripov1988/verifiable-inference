@@ -220,7 +220,7 @@ def main():
     for mode in ("attest", "verify", "verify-remote"):
         command = modes.add_parser(mode)
         command.add_argument("--account", required=True)
-        command.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-2"))
+        command.add_argument("--chain-id", default=os.environ.get("CHAIN_ID", "axiome-3"))
         command.add_argument("--epoch", required=True, type=int)
         command.add_argument("--nonce", required=True)
         command.add_argument("--tls-cert-sha256", help="bind the SHA-256 of the server certificate in DER form")
