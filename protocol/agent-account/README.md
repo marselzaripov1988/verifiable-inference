@@ -25,7 +25,7 @@
 ```sh
 python protocol/agent/renew_runtime.py --account "<адрес-аккаунта>" \
   --owner-key-file "<локальный-файл-ключа>" --rest https://axm-lcd.trickle.pro \
-  --chain-id axiome-2 --days 30
+  --chain-id axiome-3 --days 30
 ```
 
 ## Доверенная среда и другие сети

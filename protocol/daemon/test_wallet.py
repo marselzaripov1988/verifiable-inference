@@ -123,7 +123,7 @@ class LCD:
     """Отвечает как LCD. Сделки, пришедшие на отправку, разбирать не
     нужно: проверяется их подпись по тем же функциям."""
 
-    def __init__(self, seq=5, network="axiome-2"):
+    def __init__(self, seq=5, network="axiome-3"):
         self.seq = seq
         self.network = network
         self.calls = []
@@ -222,7 +222,7 @@ check("последовательность из счёта", signer[3] == [5])
 check("газ — симуляция × 1.3", fee[2] == [130000])
 check("плата за газ — 0.0025uaxm", fields(fee[1][0]) ==
       {1: [b"uaxm"], 2: [b"325"]})
-doc = wallet.sign_doc(body, info, "axiome-2", 42)
+doc = wallet.sign_doc(body, info, "axiome-3", 42)
 check("подпись сходится с ключом агента", len(sigs) == 1 and
       sign.verify_digest(sign.pubkey(KEY), hashlib.sha256(doc).digest(),
                          sigs[0]))

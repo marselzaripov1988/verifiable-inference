@@ -166,7 +166,7 @@ def run(tmp):
     body = json.loads(base64.b64decode(a["axiomesign"][len("axiomesign://"):]))
     msg = body["msg"]["register_executor"]
     ok(body["contract_addr"] == REG and body["type"] == "cosmwasm_execute"
-       and body["network"] == "axiome-2" and body["funds"] == [],
+       and body["network"] == "axiome-3" and body["funds"] == [],
        "запись: строка Axiome Connect на реестр")
     ok(msg == {"model": "Qwen/Qwen2.5-7B-Instruct", "runtime": "vllm-0.31.0",
                "dtype": "bfloat16", "card_class": "sm_89",
