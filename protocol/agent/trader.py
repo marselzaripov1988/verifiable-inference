@@ -171,7 +171,9 @@ PROMPT = """Ты торговый агент на споте Axiome. Пара {p
 - за {probe2_h} {sym2} ({probe2} мин. ед.): {out1_h} {sym1} ({out1} мин. ед.)
 Баланс сейфа: {bal1_h} {sym1} ({bal1}), {bal2_h} {sym2} ({bal2}).
 Открытые заявки: {orders}
-Предел одной сделки: {max_trade}. Заявка не дальше {band} % от рынка.
+amount в ответе — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже если на
+балансе больше: крупнее предела решение отвергается целиком.
+min_output заявки — не дальше {band} % от того, что пул даёт за этот amount.
 Лимитную заявку можно ставить только с {sym1} на входе (input token1).
 {sym2} продаётся только обменом по рынку (swap, input token2).
 
@@ -438,7 +440,8 @@ class Trader:
             out1=out1, out1_h=human(out1), bal1=bal1, bal1_h=human(bal1),
             bal2=bal2, bal2_h=human(bal2),
             orders=sorted(self.orders) or "нет",
-            max_trade=c["max_trade"], band=int(c["price_band_bps"]) / 100)
+            max_trade=c["max_trade"], max_trade_h=human(c["max_trade"]),
+            band=int(c["price_band_bps"]) / 100)
 
     def step(self):
         now = int(self.clock())
