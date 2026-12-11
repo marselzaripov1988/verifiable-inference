@@ -230,7 +230,15 @@ class Model:
         try:
             d = self.post(body)
             text = d["choices"][0]["message"]["content"]
-        except Exception as e:      # сеть, 402 от прокси, пустой ответ
+        except urllib.error.HTTPError as e:
+            # Причину прокси пишет в теле ответа: без него 502 немой.
+            try:
+                body = e.read().decode(errors="replace")[:400]
+            except Exception:
+                body = ""
+            return {"action": "hold",
+                    "reason": f"модель недоступна: {e}: {body}"}
+        except Exception as e:      # сеть, пустой ответ
             return {"action": "hold", "reason": f"модель недоступна: {e}"}
         out = parse_decision(text)
         out.setdefault("raw", text[:500])
