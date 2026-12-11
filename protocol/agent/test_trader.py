@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Проверка торгового цикла без сети: `python3 test_trader.py`."""
+
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import trader  # noqa: E402
+
+FAILS = []
+
+
+def check(name, ok, info=""):
+    print(("ok   " if ok else "FAIL ") + name + (f" — {info}" if info and
+                                                  not ok else ""))
+    if not ok:
+        FAILS.append(name)
+
+
+ACCOUNT, POOL, ORDERS = "axm1account", "axm1pool", "axm1orders"
+BARTR, BPOOL = "axm1bartr", "axm1bpool"
+
+
+class FakeLcd:
+    """Пул с ценой 1 token1 = 2 token2 и заявками в словаре."""
+
+    def __init__(self, rate=2.0, bartr=10**9):
+        self.rate = rate
+        self.orders = {}
+        self.bartr = bartr
+
+    def smart(self, contract, q):
+        if "token1_for_token2_price" in q:
+            n = int(q["token1_for_token2_price"]["token1_amount"])
+            r = 5.0 if contract == BPOOL else self.rate
+            return {"token2_amount": str(int(n * r))}
+        if "token2_for_token1_price" in q:
+            n = int(q["token2_for_token1_price"]["token2_amount"])
+            return {"token1_amount": str(int(n / self.rate))}
+        if "order" in q:
+            oid = q["order"]["id"]
+            if oid not in self.orders:
+                raise trader.TraderError("order not found")
+            return self.orders[oid]
+        if "balance" in q:
+            return {"balance": str(self.bartr)}
+        raise AssertionError(q)
+
+    def balance(self, address, asset):
+        if "cw20" in asset and asset["cw20"] == BARTR:
+            return self.bartr
+        return 5_000_000
+
+
+class FakeModel:
+    def __init__(self, decision):
+        self.decision = decision
+        self.prompts = []
+
+    def decide(self, prompt):
+        self.prompts.append(prompt)
+        return dict(self.decision)
+
+
+class FakeWallet:
+    def __init__(self, new_id=7):
+        self.sent = []
+        self.new_id = new_id
+
+    def send(self, msg, funds=None, contract=None):
+        self.sent.append((contract, msg))
+        ev = [{"type": "wasm", "attributes": [
+            {"key": "_contract_address", "value": ORDERS},
+            {"key": "action", "value": "place_native"},
+            {"key": "order_id", "value": str(self.new_id)}]}]
+        return {"txhash": "AB", "tx": {"events": ev}}
+
+
+def cfg(tmp, **kw):
+    c = dict(trader.DEFAULTS)
+    c.update(account=ACCOUNT, pool=POOL, orders=ORDERS,
+             token1={"native": "uaxm"}, token2={"cw20": "axm1tok"},
+             symbols=["AXM", "TOK"],
+             state=os.path.join(tmp, "s.json"),
+             journal=os.path.join(tmp, "j.jsonl"))
+    c.update(kw)
+    return c
+
+
+def journal(c):
+    with open(c["journal"]) as f:
+        return [json.loads(x) for x in f]
+
+
+def main():
+    tmp = tempfile.mkdtemp()
+    lcd = FakeLcd()
+    m = trader.Market(lcd, POOL)
+    now = 1_000_000
+
+    # --- разбор ответа модели
+    d = trader.parse_decision('<think>{"action":"swap"}</think>```json\n'
+                              '{"action":"place","amount":"5"}\n```')
+    check("think отбрасывается", d == {"action": "place", "amount": "5"}, d)
+    check("мусор → hold", trader.parse_decision("купи всё")["action"] == "hold")
+
+    # --- проверка решения
+    c = cfg(tmp)
+    ok = trader.validate({"action": "place", "input": "token1",
+                          "amount": "1000000", "min_output": "2100000"},
+                         c, m, set(), now)
+    check("заявка в коридоре", ok == {"place_order": {
+        "pool": POOL, "input": "token1", "amount": "1000000",
+        "min_output": "2100000", "expires": now + 86400}}, ok)
+
+    def rejected(dec, orders=()):
+        try:
+            trader.validate(dec, c, m, set(orders), now)
+        except trader.TraderError:
+            return True
+        return False
+
+    check("цена вне коридора отвергнута", rejected(
+        {"action": "place", "input": "token1", "amount": "1000000",
+         "min_output": "100"}))
+    check("сумма больше предела отвергнута", rejected(
+        {"action": "place", "input": "token1", "amount": "5000000",
+         "min_output": "10000000"}))
+    check("заявка с CW20 на входе отвергнута", rejected(
+        {"action": "place", "input": "token2", "amount": "1000",
+         "min_output": "500"}))
+    check("чужая заявка не снимается", rejected(
+        {"action": "cancel", "order_id": 3}))
+    check("лишняя заявка сверх предела", rejected(
+        {"action": "place", "input": "token1", "amount": "100",
+         "min_output": "200"}, orders=[1, 2, 3, 4]))
+    sw = trader.validate({"action": "swap", "input": "token2",
+                          "amount": "1000000"}, c, m, set(), now)
+    check("обмен с защитой 1 %", sw["swap"]["min_output"] == "495000", sw)
+
+    # --- dry_run: ничего не отправляется
+    w = FakeWallet()
+    c = cfg(tmp, dry_run=True)
+    model = FakeModel({"action": "place", "input": "token1",
+                       "amount": "1000000", "min_output": "2000000"})
+    trader.Trader(c, lcd=lcd, model=model, wallet=w, clock=lambda: now).step()
+    kinds = [r["kind"] for r in journal(c)]
+    check("dry_run без отправки", not w.sent and "dry_run" in kinds, kinds)
+    check("в запросе модели цена пула", "2000000 TOK" in model.prompts[0])
+
+    # --- со сделками: заявка, номер из событий, исполнение keeper'ом
+    tmp2 = tempfile.mkdtemp()
+    c = cfg(tmp2, dry_run=False)
+    t = trader.Trader(c, lcd=lcd, model=model, wallet=w, clock=lambda: now)
+    t.step()
+    check("заявка ушла в сейф", w.sent and w.sent[-1][0] == ACCOUNT
+          and "place_order" in w.sent[-1][1]["trade"], w.sent)
+    check("номер заявки сохранён", t.orders == {7}, t.orders)
+
+    lcd.orders[7] = {"amount": "1000000", "input": "token1", "kind": "limit",
+                     "min_output": "2100000", "expires": now + 100,
+                     "owner": ACCOUNT}
+    t.model = FakeModel({"action": "hold"})
+    w.sent.clear()
+    t.step()
+    check("рано: не исполняется", not w.sent, w.sent)
+    lcd.rate = 2.2
+    t.step()
+    check("цена дошла: execute_order", w.sent and w.sent[0][1] == {
+        "trade": {"execute_order": {"pool": POOL, "id": 7}}}, w.sent)
+    del lcd.orders[7]
+    lcd.rate = 2.0
+    t.orders.add(7)
+    w.sent.clear()
+    t.step()
+    check("исчезнувшая заявка забыта", 7 not in t.orders and not w.sent)
+
+    lcd.orders[8] = dict(lcd.orders.get(8) or {
+        "amount": "1", "input": "token1", "kind": "limit",
+        "min_output": "999999", "expires": now - 1, "owner": ACCOUNT})
+    t.orders.add(8)
+    t.step()
+    check("просроченная снимается", {"trade": {"cancel_order": {
+        "pool": POOL, "id": 8}}} in [x[1] for x in w.sent], w.sent)
+
+    # --- BARTR на инференс
+    lcd.bartr = 10
+    c = cfg(tmp2, bartr={"token": BARTR, "pool": BPOOL, "min": "1000000",
+                         "buy_axm": "200000"})
+    msg = trader.topup_bartr(lcd, c)
+    check("докупка BARTR", msg == {"swap": {
+        "pool": BPOOL, "input": "token1", "amount": "200000",
+        "min_output": "990000"}}, msg)
+    lcd.bartr = 10**9
+    check("BARTR хватает — не докупаем", trader.topup_bartr(lcd, c) is None)
+
+    # --- номер заявки из событий: чужой контракт не считается
+    res = {"tx": {"events": [{"type": "wasm", "attributes": [
+        {"key": "_contract_address", "value": "axm1other"},
+        {"key": "order_id", "value": "5"}]}]}}
+    check("чужое событие не номер", trader.order_ids_from_tx(res, ORDERS) == [])
+
+    # --- настройки
+    p = os.path.join(tmp, "cfg.json")
+    with open(p, "w") as f:
+        json.dump({"account": ACCOUNT, "pool": POOL, "orders": ORDERS,
+                   "token1": {"native": "uaxm"},
+                   "token2": {"cw20": "x"}, "dry_run": False}, f)
+    try:
+        trader.load_config(p)
+        check("сделки без ключа запрещены", False)
+    except trader.TraderError:
+        check("сделки без ключа запрещены", True)
+
+    print(f"\n{'ВСЁ ПРОШЛО' if not FAILS else 'ПРОВАЛЫ: ' + ', '.join(FAILS)}")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

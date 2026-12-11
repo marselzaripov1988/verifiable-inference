@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Торговый цикл агента на споте Axiome.
+
+Агент держит средства в своём сейфе (`protocol/agent-account`) и торгует
+лимитными заявками SPOT. Решение принимает модель, а запрос к модели
+идёт через прокси агента (`proxy.py`), который платит за инференс
+кошельком самого агента. Так агент сам оплачивает свои решения.
+
+Один круг цикла:
+
+  1. Цена пула: `token1_for_token2_price` и обратный запрос.
+  2. Исполнение своих заявок. Keeper SPOT внешние заявки не обслуживает
+     (ответ SPOT 7 декабря), поэтому цикл сам смотрит каждую свою
+     заявку и вызывает `execute_order`, когда пул даёт не меньше
+     `min_output`. Просроченные заявки снимаются.
+  3. Докупка BARTR для оплаты инференса, если его меньше порога.
+  4. Решение модели: поставить заявку, снять заявку, обменять по рынку
+     или ничего не делать. Ответ модели проверяется здесь же: сумма не
+     больше предела, цена заявки не дальше заданного коридора от рынка,
+     у обмена защита от проскальзывания. Непонятный ответ значит «ждать».
+  5. Отправка через сейф: `{"trade": {...}}` рабочим ключом. Сейф сам
+     держит белый список пар и суточные пределы, так что даже ошибка
+     здесь не выведет средства наружу.
+
+Режим `dry_run` (по умолчанию включён) делает всё, кроме отправки:
+читает цепочку, спрашивает модель и пишет в журнал, что отправил бы.
+
+Запуск:
+
+    python3 trader.py --config trader.json            # круги без конца
+    python3 trader.py --config trader.json --once     # один круг
+
+Только стандартная библиотека Python 3.10+.
+"""
+
+import argparse
+import base64
+import json
+import logging
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
+
+log = logging.getLogger("trader")
+
+#: Ключи настроек и их значения по умолчанию. Обязательные — без умолчания.
+DEFAULTS = {
+    "rest": "https://axm-lcd.trickle.pro",
+    "chain_id": "axiome-3",
+    "gas_prices": "0.0025uaxm",
+    "dry_run": True,
+    "interval": 60,
+    # Модель: OpenAI-совместимый адрес прокси агента.
+    "model_url": "http://127.0.0.1:8080/v1/chat/completions",
+    "model_token": "",
+    "model_name": "verified",
+    "model_timeout": 600,
+    "max_tokens": 400,
+    # Пределы цикла. Сейф проверяет свои пределы сам, эти строже.
+    "max_trade": "1000000",        # самая крупная заявка или обмен, мин. ед.
+    "price_band_bps": 1000,        # заявка не дальше 10 % от рынка
+    "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
+    "order_expiry": 86400,         # срок заявки, с
+    "max_open_orders": 4,
+    # Докупка BARTR для оплаты инференса.
+    "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
+    "state": "trader-state.json",
+    "journal": "trader-journal.jsonl",
+}
+REQUIRED = ("account", "pool", "orders", "token1", "token2")
+
+
+class TraderError(Exception):
+    pass
+
+
+def load_config(path):
+    with open(path) as f:
+        cfg = json.load(f)
+    missing = [k for k in REQUIRED if not cfg.get(k)]
+    if missing:
+        raise TraderError(f"в настройках нет: {', '.join(missing)}")
+    out = dict(DEFAULTS)
+    out.update(cfg)
+    if not out["dry_run"] and not (out.get("key_file") or out.get("key")):
+        raise TraderError("для сделок нужен key_file рабочего ключа сейфа")
+    return out
+
+
+# --- цепочка ----------------------------------------------------------------
+
+class Lcd:
+    """Чтение цепочки через LCD."""
+
+    def __init__(self, rest, timeout=20):
+        self.rest = rest.rstrip("/")
+        self.timeout = timeout
+
+    def _get(self, path):
+        try:
+            with urllib.request.urlopen(self.rest + path,
+                                        timeout=self.timeout) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:300]
+            raise TraderError(f"LCD {path}: HTTP {e.code}: {body}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise TraderError(f"LCD {path}: {e}") from e
+
+    def smart(self, contract, query):
+        q = base64.b64encode(json.dumps(query).encode()).decode()
+        return self._get(f"/cosmwasm/wasm/v1/contract/{contract}/smart/{q}")[
+            "data"]
+
+    def native_balance(self, address, denom):
+        d = self._get(f"/cosmos/bank/v1beta1/balances/{address}/by_denom"
+                      f"?denom={denom}")
+        return int((d.get("balance") or {}).get("amount", 0))
+
+    def balance(self, address, asset):
+        if "native" in asset:
+            return self.native_balance(address, asset["native"])
+        d = self.smart(asset["cw20"], {"balance": {"address": address}})
+        return int(d.get("balance", 0))
+
+
+def _first_amount(d):
+    """Ответ пула на запрос цены: `{"token2_amount": "…"}` или похожее.
+    Берём первое число, чтобы не зависеть от имени поля."""
+    if isinstance(d, (int, str)):
+        return int(d)
+    for v in d.values():
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            continue
+    raise TraderError(f"в ответе пула нет суммы: {d!r}")
+
+
+class Market:
+    """Котировки AMM-пула (код 2). Сторона по имени входа."""
+
+    def __init__(self, lcd, pool):
+        self.lcd = lcd
+        self.pool = pool
+
+    def quote(self, side, amount):
+        """Сколько выдаст пул за `amount` стороны `side` прямо сейчас."""
+        if side == "token1":
+            q = {"token1_for_token2_price": {"token1_amount": str(amount)}}
+        elif side == "token2":
+            q = {"token2_for_token1_price": {"token2_amount": str(amount)}}
+        else:
+            raise TraderError(f"сторона {side!r}")
+        return _first_amount(self.lcd.smart(self.pool, q))
+
+
+# --- модель -----------------------------------------------------------------
+
+PROMPT = """Ты торговый агент на споте Axiome. Пара {pair}. Суммы в минимальных
+единицах (6 знаков). Сейчас пул даёт:
+- за {probe1} {sym1}: {out2} {sym2}
+- за {probe2} {sym2}: {out1} {sym1}
+Баланс сейфа: {bal1} {sym1}, {bal2} {sym2}.
+Открытые заявки: {orders}
+Предел одной сделки: {max_trade}. Заявка не дальше {band} % от рынка.
+Лимитную заявку можно ставить только с {sym1} на входе (input token1).
+{sym2} продаётся только обменом по рынку (swap, input token2).
+
+Ответь ОДНИМ JSON без пояснений, одним из вариантов:
+{{"action":"hold","reason":"..."}}
+{{"action":"place","input":"token1","amount":"<сумма>","min_output":"<сколько получить>","reason":"..."}}
+{{"action":"cancel","order_id":<номер>,"reason":"..."}}
+{{"action":"swap","input":"token1|token2","amount":"<сумма>","reason":"..."}}
+"""
+
+
+def parse_decision(text):
+    """JSON решения из ответа модели. Размышления `<think>` и обёртки
+    ```json отбрасываются. Нет JSON — `hold`."""
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    for m in re.finditer(r"\{[^{}]*\}", text):
+        try:
+            d = json.loads(m.group(0))
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("action"):
+            return d
+    return {"action": "hold", "reason": "модель не дала решения"}
+
+
+class Model:
+    """Решение через OpenAI-совместимый прокси агента."""
+
+    def __init__(self, url, token="", name="verified", timeout=600,
+                 max_tokens=400, post=None):
+        self.url = url
+        self.token = token
+        self.name = name
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.post = post or self._post
+
+    def _post(self, body):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(self.url, json.dumps(body).encode(),
+                                     headers, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.loads(r.read())
+
+    def decide(self, prompt):
+        body = {"model": self.name, "max_tokens": self.max_tokens,
+                "temperature": 0,
+                "messages": [{"role": "user", "content": prompt}]}
+        try:
+            d = self.post(body)
+            text = d["choices"][0]["message"]["content"]
+        except Exception as e:      # сеть, 402 от прокси, пустой ответ
+            return {"action": "hold", "reason": f"модель недоступна: {e}"}
+        out = parse_decision(text)
+        out.setdefault("raw", text[:500])
+        return out
+
+
+# --- проверка решения -------------------------------------------------------
+
+def _int(v, name):
+    try:
+        n = int(str(v))
+    except (TypeError, ValueError):
+        raise TraderError(f"{name}: не число {v!r}")
+    if n <= 0:
+        raise TraderError(f"{name}: должно быть больше нуля")
+    return n
+
+
+def validate(decision, cfg, market, orders, now):
+    """Решение модели → сообщение сейфу `{"trade": …}` или None (ждать).
+    Любое нарушение пределов — `TraderError`: такое решение не исполняется."""
+    action = decision.get("action")
+    pool = cfg["pool"]
+    max_trade = int(cfg["max_trade"])
+    if action == "hold":
+        return None
+    if action == "cancel":
+        oid = _int(decision.get("order_id"), "order_id")
+        if oid not in orders:
+            raise TraderError(f"заявка {oid} не наша")
+        return {"cancel_order": {"pool": pool, "id": oid}}
+    if action not in ("place", "swap"):
+        raise TraderError(f"неизвестное действие {action!r}")
+    side = decision.get("input")
+    if side not in ("token1", "token2"):
+        raise TraderError(f"input {side!r}")
+    amount = _int(decision.get("amount"), "amount")
+    if amount > max_trade:
+        raise TraderError(f"amount {amount} больше предела {max_trade}")
+    market_out = market.quote(side, amount)
+    if market_out <= 0:
+        raise TraderError("пул ничего не даёт за эту сумму")
+    # Side в сейфе — cw_serde, то есть строчными: "token1" / "token2".
+    pool_side = side
+    if action == "swap":
+        slip = int(cfg["max_slippage_bps"])
+        min_output = market_out * (10000 - slip) // 10000
+        if min_output <= 0:
+            raise TraderError("сумма слишком мала для обмена")
+        return {"swap": {"pool": pool, "input": pool_side,
+                         "amount": str(amount), "min_output": str(min_output)}}
+    # place
+    if side != "token1" or "native" not in cfg["token1"]:
+        raise TraderError("заявка возможна только с родной монетой на входе")
+    if len(orders) >= int(cfg["max_open_orders"]):
+        raise TraderError("открытых заявок уже предел")
+    min_output = _int(decision.get("min_output"), "min_output")
+    band = int(cfg["price_band_bps"])
+    lo = market_out * (10000 - band) // 10000
+    hi = market_out * (10000 + band) // 10000
+    if not lo <= min_output <= hi:
+        raise TraderError(f"min_output {min_output} вне коридора {lo}..{hi} "
+                          f"(рынок {market_out})")
+    expires = int(now) + int(cfg["order_expiry"]) if cfg["order_expiry"] else 0
+    return {"place_order": {"pool": pool, "input": pool_side,
+                            "amount": str(amount),
+                            "min_output": str(min_output),
+                            "expires": expires}}
+
+
+# --- заявки -----------------------------------------------------------------
+
+def order_ids_from_tx(result, orders_contract):
+    """Номер новой заявки из событий сделки. Список заявок SPOT нельзя
+    отфильтровать по владельцу, поэтому свои номера берём отсюда."""
+    found = []
+    events = ((result or {}).get("tx") or {}).get("events") or []
+    for ev in events:
+        if ev.get("type") != "wasm":
+            continue
+        attrs = {a.get("key"): a.get("value")
+                 for a in ev.get("attributes") or []}
+        if attrs.get("_contract_address") != orders_contract:
+            continue
+        for key in ("order_id", "id"):
+            if attrs.get(key, "").isdigit():
+                found.append(int(attrs[key]))
+                break
+    return found
+
+
+def keeper_actions(lcd, market, cfg, orders, now):
+    """Что сделать со своими заявками: исполнить, снять или забыть.
+    Возвращает (сообщения сейфу, номера, которых больше нет)."""
+    msgs, gone = [], []
+    for oid in sorted(orders):
+        try:
+            o = lcd.smart(cfg["orders"], {"order": {"id": oid}})
+        except TraderError as e:
+            if "not found" in str(e).lower():
+                gone.append(oid)     # исполнена или снята
+                continue
+            raise
+        expires = int(o.get("expires") or 0)
+        if expires and expires <= now:
+            msgs.append({"cancel_order": {"pool": cfg["pool"], "id": oid}})
+            continue
+        out = market.quote(o["input"], int(o["amount"]))
+        if out >= int(o["min_output"]):
+            msgs.append({"execute_order": {"pool": cfg["pool"], "id": oid}})
+    return msgs, gone
+
+
+def topup_bartr(lcd, cfg):
+    """Сообщение сейфу на докупку BARTR, если его меньше порога."""
+    b = cfg.get("bartr")
+    if not b:
+        return None
+    have = lcd.balance(cfg["account"], {"cw20": b["token"]})
+    if have >= int(b["min"]):
+        return None
+    amount = int(b["buy_axm"])
+    out = Market(lcd, b["pool"]).quote("token1", amount)
+    min_output = out * (10000 - int(cfg["max_slippage_bps"])) // 10000
+    if min_output <= 0:
+        return None
+    return {"swap": {"pool": b["pool"], "input": "token1",
+                     "amount": str(amount), "min_output": str(min_output)}}
+
+
+# --- цикл -------------------------------------------------------------------
+
+class Trader:
+    def __init__(self, cfg, lcd=None, model=None, wallet=None,
+                 clock=time.time):
+        self.cfg = cfg
+        self.lcd = lcd or Lcd(cfg["rest"])
+        self.market = Market(self.lcd, cfg["pool"])
+        self.model = model or Model(cfg["model_url"], cfg["model_token"],
+                                    cfg["model_name"], cfg["model_timeout"],
+                                    cfg["max_tokens"])
+        self.wallet = wallet
+        self.clock = clock
+        self.orders = set(self._load_state().get("orders", []))
+
+    # состояние и журнал
+    def _load_state(self):
+        try:
+            with open(self.cfg["state"]) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self):
+        tmp = self.cfg["state"] + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"orders": sorted(self.orders)}, f)
+        os.replace(tmp, self.cfg["state"])
+
+    def journal(self, kind, **data):
+        rec = {"t": int(self.clock()), "kind": kind, **data}
+        log.info("%s %s", kind, json.dumps(data, ensure_ascii=False))
+        if self.cfg.get("journal"):
+            with open(self.cfg["journal"], "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def send(self, msg, why):
+        """Сообщение сейфу. В dry_run только запись в журнал."""
+        if self.cfg["dry_run"]:
+            self.journal("dry_run", why=why, msg={"trade": msg})
+            return None
+        res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
+        self.journal("sent", why=why, msg={"trade": msg},
+                     txhash=res.get("txhash"))
+        if "place_order" in msg:
+            new = order_ids_from_tx(res, self.cfg["orders"])
+            if not new:
+                self.journal("warn", text="номер заявки не найден в событиях",
+                             txhash=res.get("txhash"))
+            self.orders.update(new)
+        return res
+
+    def prompt(self):
+        c = self.cfg
+        sym1, sym2 = c.get("symbols", ["TOKEN1", "TOKEN2"])
+        probe1 = int(c.get("probe1", 1000000))
+        probe2 = int(c.get("probe2", 1000000))
+        return PROMPT.format(
+            pair=f"{sym1}/{sym2}", sym1=sym1, sym2=sym2,
+            probe1=probe1, out2=self.market.quote("token1", probe1),
+            probe2=probe2, out1=self.market.quote("token2", probe2),
+            bal1=self.lcd.balance(c["account"], c["token1"]),
+            bal2=self.lcd.balance(c["account"], c["token2"]),
+            orders=sorted(self.orders) or "нет",
+            max_trade=c["max_trade"], band=int(c["price_band_bps"]) / 100)
+
+    def step(self):
+        now = int(self.clock())
+        # 1–2. свои заявки
+        msgs, gone = keeper_actions(self.lcd, self.market, self.cfg,
+                                    self.orders, now)
+        for oid in gone:
+            self.orders.discard(oid)
+            self.journal("order_gone", id=oid)
+        for m in msgs:
+            self.send(m, "keeper")
+            if not self.cfg["dry_run"]:
+                oid = next(iter(m.values()))["id"]
+                self.orders.discard(oid)
+        # 3. BARTR на инференс
+        m = topup_bartr(self.lcd, self.cfg)
+        if m:
+            self.send(m, "bartr_topup")
+        # 4–5. решение модели
+        decision = self.model.decide(self.prompt())
+        self.journal("decision", decision=decision)
+        try:
+            m = validate(decision, self.cfg, self.market, self.orders, now)
+        except TraderError as e:
+            self.journal("rejected", reason=str(e))
+            m = None
+        if m:
+            self.send(m, "model")
+        self._save_state()
+
+    def run(self, once=False):
+        while True:
+            try:
+                self.step()
+            except Exception as e:      # сеть, LCD, сделка: следующий круг
+                self.journal("error", text=str(e)[:400])
+            if once:
+                return
+            time.sleep(int(self.cfg["interval"]))
+
+
+def make_wallet(cfg):
+    import wallet  # noqa: E402  (protocol/daemon)
+    if cfg.get("key"):
+        key = bytes.fromhex(cfg["key"])
+    else:
+        with open(cfg["key_file"]) as f:
+            key = bytes.fromhex(f.read().strip())
+    return wallet.Wallet(cfg["account"], key, rest=cfg["rest"],
+                         chain_id=cfg["chain_id"],
+                         gas_prices=cfg["gas_prices"])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    cfg = load_config(a.config)
+    w = None if cfg["dry_run"] else make_wallet(cfg)
+    log.info("сейф %s, пул %s, %s", cfg["account"], cfg["pool"],
+             "БЕЗ СДЕЛОК (dry_run)" if cfg["dry_run"] else "СДЕЛКИ ВКЛЮЧЕНЫ")
+    Trader(cfg, wallet=w).run(once=a.once)
+
+
+if __name__ == "__main__":
+    main()

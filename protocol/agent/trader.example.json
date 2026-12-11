@@ -1,0 +1,35 @@
+{
+  "_comment": "Пара AUSD/AXM. Адреса из снимка SPOT 7 декабря (axiome-1): перед запуском сверить на axiome-3. account — адрес сейфа агента, рабочий ключ сейфа в key_file.",
+  "rest": "https://axm-lcd.trickle.pro",
+  "chain_id": "axiome-3",
+  "dry_run": true,
+  "interval": 300,
+
+  "account": "axm1<адрес сейфа агента>",
+  "key_file": "/run/secrets/runtime.key",
+
+  "pool": "axm1gy4hevyszv5mggqzg44k2er8yed6dvm3k8kz8sd4u4npcl2segxstw5ge6",
+  "orders": "axm1akkyf6xxyz27wnqvrdhl3de97s4z2qergrl9027j6tu0kng7w5vseagkut",
+  "token1": {"native": "uaxm"},
+  "token2": {"cw20": "axm1y7h3zqplr0c9edj9w9rnkejfwjrxjrmetktjr9qrynaxrkchvg0q8v59lj"},
+  "symbols": ["AXM", "AUSD"],
+
+  "model_url": "http://127.0.0.1:8080/v1/chat/completions",
+  "model_token": "<API_TOKEN прокси агента>",
+
+  "max_trade": "1000000",
+  "price_band_bps": 1000,
+  "max_slippage_bps": 100,
+  "order_expiry": 86400,
+  "max_open_orders": 4,
+
+  "bartr": {
+    "token": "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz",
+    "pool": "axm1vxx9duyqfwzgf2896avp6lkfe60yd9e2467szgaxfu40w9lxdtfscrmakd",
+    "min": "1000000",
+    "buy_axm": "200000"
+  },
+
+  "state": "trader-state.json",
+  "journal": "trader-journal.jsonl"
+}
