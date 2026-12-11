@@ -163,11 +163,12 @@ class Market:
 
 # --- модель -----------------------------------------------------------------
 
-PROMPT = """Ты торговый агент на споте Axiome. Пара {pair}. Суммы в минимальных
-единицах (6 знаков). Сейчас пул даёт:
-- за {probe1} {sym1}: {out2} {sym2}
-- за {probe2} {sym2}: {out1} {sym1}
-Баланс сейфа: {bal1} {sym1}, {bal2} {sym2}.
+PROMPT = """Ты торговый агент на споте Axiome. Пара {pair}. В JSON суммы пиши
+в минимальных единицах: 1 {sym1} = 1000000, 1 {sym2} = 1000000.
+Сейчас пул даёт:
+- за {probe1_h} {sym1} ({probe1} мин. ед.): {out2_h} {sym2} ({out2} мин. ед.)
+- за {probe2_h} {sym2} ({probe2} мин. ед.): {out1_h} {sym1} ({out1} мин. ед.)
+Баланс сейфа: {bal1_h} {sym1} ({bal1}), {bal2_h} {sym2} ({bal2}).
 Открытые заявки: {orders}
 Предел одной сделки: {max_trade}. Заявка не дальше {band} % от рынка.
 Лимитную заявку можно ставить только с {sym1} на входе (input token1).
@@ -179,6 +180,12 @@ PROMPT = """Ты торговый агент на споте Axiome. Пара {p
 {{"action":"cancel","order_id":<номер>,"reason":"..."}}
 {{"action":"swap","input":"token1|token2","amount":"<сумма>","reason":"..."}}
 """
+
+
+def human(n, decimals=6):
+    """Минимальные единицы → целые: 651 → «0.000651»."""
+    q, r = divmod(int(n), 10 ** decimals)
+    return f"{q}.{r:0{decimals}d}".rstrip("0").rstrip(".")
 
 
 def parse_decision(text):
@@ -411,12 +418,16 @@ class Trader:
         sym1, sym2 = c.get("symbols", ["TOKEN1", "TOKEN2"])
         probe1 = int(c.get("probe1", 1000000))
         probe2 = int(c.get("probe2", 1000000))
+        out2 = self.market.quote("token1", probe1)
+        out1 = self.market.quote("token2", probe2)
+        bal1 = self.lcd.balance(c["account"], c["token1"])
+        bal2 = self.lcd.balance(c["account"], c["token2"])
         return PROMPT.format(
             pair=f"{sym1}/{sym2}", sym1=sym1, sym2=sym2,
-            probe1=probe1, out2=self.market.quote("token1", probe1),
-            probe2=probe2, out1=self.market.quote("token2", probe2),
-            bal1=self.lcd.balance(c["account"], c["token1"]),
-            bal2=self.lcd.balance(c["account"], c["token2"]),
+            probe1=probe1, probe1_h=human(probe1), out2=out2,
+            out2_h=human(out2), probe2=probe2, probe2_h=human(probe2),
+            out1=out1, out1_h=human(out1), bal1=bal1, bal1_h=human(bal1),
+            bal2=bal2, bal2_h=human(bal2),
             orders=sorted(self.orders) or "нет",
             max_trade=c["max_trade"], band=int(c["price_band_bps"]) / 100)
 

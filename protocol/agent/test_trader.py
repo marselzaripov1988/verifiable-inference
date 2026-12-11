@@ -148,7 +148,10 @@ def main():
     trader.Trader(c, lcd=lcd, model=model, wallet=w, clock=lambda: now).step()
     kinds = [r["kind"] for r in journal(c)]
     check("dry_run без отправки", not w.sent and "dry_run" in kinds, kinds)
-    check("в запросе модели цена пула", "2000000 TOK" in model.prompts[0])
+    check("в запросе модели цена пула", "2 TOK (2000000 мин. ед.)" in
+          model.prompts[0], model.prompts[0][:400])
+    check("целые единицы", trader.human(651) == "0.000651" and
+          trader.human(5000000) == "5" and trader.human(1500000) == "1.5")
 
     # --- со сделками: заявка, номер из событий, исполнение keeper'ом
     tmp2 = tempfile.mkdtemp()
