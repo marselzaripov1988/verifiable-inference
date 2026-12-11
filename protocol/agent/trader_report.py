@@ -52,15 +52,14 @@ def rounds(records):
     out, cur = [], None
     for r in records:
         k = r.get("kind")
-        if k == "market" or (k == "decision" and (cur is None or
-                                                  "decision" in cur)):
-            cur = {"t": r["t"], "events": []}
-            out.append(cur)
-        if cur is None:
+        # Новый круг: первый срез рынка после решения (у круга по срезу
+        # на каждую пару) или решение без среза в старом журнале.
+        if cur is None or ("decision" in cur and k in ("market",
+                                                       "decision")):
             cur = {"t": r["t"], "events": []}
             out.append(cur)
         if k == "market":
-            cur["market"] = r
+            cur.setdefault("markets", []).append(r)
         elif k == "decision":
             cur["decision"] = r.get("decision") or {}
         elif k == "rejected":
@@ -68,6 +67,17 @@ def rounds(records):
         else:
             cur["events"].append(r)
     return out
+
+
+def market_cells(r, sep):
+    """Цена и баланс по каждой паре круга."""
+    price, safe = [], []
+    for m in r.get("markets") or []:
+        name = m.get("pair") or "AXM/AUSD"
+        sym2 = name.split("/")[-1]
+        price.append(f"{name}: {human(m.get('out'))} {sym2}")
+        safe.append(f"{name}: {human(m.get('bal1'))} / {human(m.get('bal2'))}")
+    return sep.join(price), sep.join(safe)
 
 
 def describe(msg):
@@ -121,16 +131,15 @@ def to_md(rs, title):
            f"{s['sent']}, без отправки: {s['dry']}. Ответов модели с "
            f"подтверждением проверяющих: {s['verified']} из {s['jobs']}, "
            f"оплачено {human(s['paid'])} AXM.", "",
-           "| Время | Цена 1 AXM | Сейф | Решение модели | Проверка | Итог |",
+           "| Время | Цена 1 AXM | Сейф (AXM / токен) | Решение модели | Проверка | Итог |",
            "|---|---|---|---|---|---|"]
     for r in rs:
-        m = r.get("market") or {}
         d = r.get("decision") or {}
         v = d.get("verification") or {}
-        price = human(m["out"]) + " AUSD" if "out" in m else ""
-        safe = (f"{human(m.get('bal1'))} AXM / {human(m.get('bal2'))} AUSD"
-                if m else "")
+        price, safe = market_cells(r, "; ")
         dec = d.get("action", "")
+        if d.get("pair"):
+            dec += f" [{d['pair']}]"
         if d.get("reason"):
             dec += f": {d['reason']}"
         ver = (f"задание №{v['job_id']}, {v.get('verdict') or v.get('state')}"
@@ -169,9 +178,9 @@ def to_html(rs, title):
            ("Оплачено за инференс", f"{human(s['paid'])} AXM")]
     rows = []
     for r in rs:
-        m = r.get("market") or {}
         d = r.get("decision") or {}
         v = d.get("verification") or {}
+        price, safe = market_cells(r, "\n")
         res = []
         if r.get("rejected"):
             res.append(f'<span class="no">отвергнуто: {esc(r["rejected"])}'
@@ -192,13 +201,14 @@ def to_html(rs, title):
                    f'{"ok" if ok else "no"}">{esc(str(v.get("verdict") or v.get("state")))}'
                    f"</span><br>{human(v.get('paid') or 0)} AXM")
         dec = f"<b>{esc(d.get('action', ''))}</b>"
+        if d.get("pair"):
+            dec += f" {esc(d['pair'])}"
         if d.get("reason"):
             dec += f"<br>{esc(d['reason'])}"
         rows.append("<tr>" + "".join(f"<td>{c}</td>" for c in [
             esc(when(r["t"])),
-            esc(human(m["out"]) + " AUSD") if "out" in m else "",
-            esc(f"{human(m.get('bal1'))} AXM<br>{human(m.get('bal2'))} AUSD")
-            .replace("&lt;br&gt;", "<br>") if m else "",
+            esc(price).replace("\n", "<br>"),
+            esc(safe).replace("\n", "<br>"),
             dec, ver, "<br>".join(res)]) + "</tr>")
     first = when(rs[0]["t"]) if rs else ""
     last = when(rs[-1]["t"]) if rs else ""
@@ -210,7 +220,7 @@ def to_html(rs, title):
 платит за запрос, а проверяющие узлы подтверждают ответ. Решение исполняется,
 только если укладывается в пределы сейфа и цикла. Период: {esc(first)} — {esc(last)} МСК.</p>
 <div>{"".join(f'<div class="k"><b>{esc(str(v))}</b>{esc(k)}</div>' for k, v in kpi)}</div>
-<table><tr><th>Время, МСК</th><th>Цена 1 AXM</th><th>Сейф</th>
+<table><tr><th>Время, МСК</th><th>Цена 1 AXM</th><th>Сейф (AXM / токен)</th>
 <th>Решение модели</th><th>Проверка ответа</th><th>Итог</th></tr>
 {"".join(rows)}</table></body></html>
 """
