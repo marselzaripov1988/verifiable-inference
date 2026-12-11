@@ -53,7 +53,8 @@ log = logging.getLogger("trader")
 DEFAULTS = {
     "rest": "https://axm-lcd.trickle.pro",
     "chain_id": "axiome-3",
-    "gas_prices": "0.0025uaxm",
+    # Публичный LCD axiome-3 требует не меньше 0.05uaxm за газ.
+    "gas_prices": "0.05uaxm",
     "dry_run": True,
     "interval": 60,
     # Модель: OpenAI-совместимый адрес прокси агента.
