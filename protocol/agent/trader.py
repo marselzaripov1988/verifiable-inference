@@ -245,6 +245,13 @@ class Model:
             return {"action": "hold", "reason": f"модель недоступна: {e}"}
         out = parse_decision(text)
         out.setdefault("raw", text[:500])
+        # Что прокси сказал о задании: номер, вердикт проверяющих, кто
+        # считал, сколько заплачено. Это доказательство для журнала.
+        v = d.get("verification")
+        if isinstance(v, dict):
+            out["verification"] = {k: v.get(k) for k in (
+                "job_id", "state", "verdict", "verified", "executor",
+                "txhash", "paid", "denom")}
         return out
 
 
@@ -461,6 +468,14 @@ class Trader:
         if m:
             self.send(m, "bartr_topup")
         # 4–5. решение модели
+        probe = int(self.cfg.get("probe1", 1000000))
+        self.journal("market", probe=probe,
+                     out=self.market.quote("token1", probe),
+                     bal1=self.lcd.balance(self.cfg["account"],
+                                           self.cfg["token1"]),
+                     bal2=self.lcd.balance(self.cfg["account"],
+                                           self.cfg["token2"]),
+                     orders=sorted(self.orders))
         decision = self.model.decide(self.prompt())
         self.journal("decision", decision=decision)
         try:
