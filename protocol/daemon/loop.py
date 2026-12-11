@@ -66,6 +66,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 
 import chain
 import checker
@@ -172,7 +173,8 @@ def load_state(path):
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return {"from_id": int(d.get("from_id", 1))}
+        return {"from_id": int(d.get("from_id", 1)),
+                "unservable": [int(x) for x in d.get("unservable", [])]}
     except Exception:
         # Испорченный файл состояния — не повод стоять: отметка всего лишь
         # оптимизация, без неё петля верна, просто читает больше.
@@ -190,8 +192,12 @@ def save_state(path, state):
 
 # --- что делать в этом цикле ---------------------------------------------
 
+#: Сколько последних неподъёмных заданий помнить.
+UNSERVABLE_KEEP = 200
+
+
 def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
-         min_left=0, max_checks=1):
+         min_left=0, max_checks=1, unservable=()):
     """Решение по снимку цепочки. ЧИСТАЯ функция: ни сети, ни отправки.
 
     Так она проверяема целиком — а проверять тут есть что: порядок
@@ -210,8 +216,13 @@ def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
     5. взятие нового — последним, и только если своего нет.
     """
     acts = []
+    unservable = set(int(x) for x in unservable)
+    # Своё неподъёмное задание (модель отвергла запрос, HTTP 4xx) не
+    # занимает узел: его отберут по сроку, а узел тем временем берёт
+    # другие. Иначе одно слишком длинное задание держит узел весь вечер.
     busy = any(state_of(j) == "claimed" and j.get("executor") == me
-               for j in jobs.values())
+               and int(i) not in unservable
+               for i, j in jobs.items())
 
     # 1. сроки
     for job_id in sorted(jobs):
@@ -227,6 +238,11 @@ def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
         for job_id in sorted(jobs):
             job = jobs[job_id]
             if state_of(job) != "claimed" or job.get("executor") != me:
+                continue
+            if int(job_id) in unservable:
+                acts.append({"do": "skip", "job_id": job_id, "msg": None,
+                             "why": "модель отвергла запрос (HTTP 4xx), "
+                                    "ждём отбора по сроку"})
                 continue
             bad = executor.deadline_problems(job, params, now, min_left)
             if bad:
@@ -272,6 +288,8 @@ def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
     # 5. взятие нового
     if "executor" in roles and not busy:
         for job_id in sorted(jobs):
+            if int(job_id) in unservable:
+                continue
             if state_of(jobs[job_id]) == "open":
                 acts.append({"do": "claim_job", "job_id": job_id,
                              "msg": {"claim_job": {"job_id": int(job_id)}},
@@ -593,10 +611,19 @@ class Loop:
         prompt = delivery.prompt_text(raw, job)
         self.say(f"  {job_id}: запрос получен из {src}, сошёлся с цепочкой")
 
-        r = executor.run(self.base_url, self.model, int(job_id), prompt,
-                         self.max_tokens, path, params=params,
-                         dtype=self.dtype, record=record, job=job, now=now,
-                         min_left=self.min_left)
+        try:
+            r = executor.run(self.base_url, self.model, int(job_id), prompt,
+                             self.max_tokens, path, params=params,
+                             dtype=self.dtype, record=record, job=job,
+                             now=now, min_left=self.min_left)
+        except urllib.error.HTTPError as e:
+            if not 400 <= e.code < 500 or e.code in (408, 429):
+                raise
+            # Модель отвергла сам запрос (чаще всего длиннее окна). Повтор
+            # даст то же самое, поэтому задание запоминается как
+            # неподъёмное: узел его больше не берёт и не ждёт.
+            self.mark_unservable(job_id, f"HTTP {e.code}")
+            return None
         if r is None:
             return None
         # Длина ответа в токенах лежит в сообщении, а в связке её не было:
@@ -612,6 +639,15 @@ class Loop:
             except Exception as e:
                 self.say(f"  {job_id}: связку не дописали ({e})")
         return r["msg"]
+
+    def mark_unservable(self, job_id, why):
+        got = self.state.setdefault("unservable", [])
+        if int(job_id) not in got:
+            got.append(int(job_id))
+            del got[:-UNSERVABLE_KEEP]
+        self.say(f"  {job_id}: модель отвергла запрос ({why}) — задание "
+                 f"неподъёмно, больше не берём")
+        save_state(self.state_path, self.state)
 
     def do_check(self, job_id, job, params, now, record=None):
         """Достать связку, оценить ту же пару и собрать `submit_check`."""
@@ -732,7 +768,8 @@ class Loop:
                  f"время цепочки {now}")
 
         acts = plan(jobs, checks, me, params, now, roles,
-                    self.min_left, self.max_checks)
+                    self.min_left, self.max_checks,
+                    self.state.get("unservable", ()))
         sent, skipped, fatal = [], [], None
         for a in acts:
             job_id = a["job_id"]

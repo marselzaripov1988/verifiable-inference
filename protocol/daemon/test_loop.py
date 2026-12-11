@@ -441,6 +441,21 @@ def test_plan_poryadok():
     ok([a["do"] for a in acts] == ["release_job", "skip"],
        "своё просроченное не доделывается: инференс уже не оплатят")
 
+    # Неподъёмное своё задание (модель отвергла запрос) не держит узел:
+    # оно пропускается, а узел берёт следующее свободное.
+    jobs = {1: job("claimed", executor=ME, claimed_at=now - 10),
+            2: job("open")}
+    acts = loop.plan(jobs, {}, ME, p, now, unservable=[1])
+    ok([(a["do"], a["job_id"]) for a in acts] == [("skip", 1),
+                                                   ("claim_job", 2)],
+       f"неподъёмное своё пропущено, взято следующее (вышло "
+       f"{[(a['do'], a['job_id']) for a in acts]})")
+    # Отобранное по сроку неподъёмное задание снова открыто — не берём.
+    jobs = {1: job("open"), 2: job("open")}
+    acts = loop.plan(jobs, {}, ME, p, now, unservable=[1])
+    ok([(a["do"], a["job_id"]) for a in acts] == [("claim_job", 2)],
+       "неподъёмное открытое не берётся повторно")
+
     # Срок сбора проверок вышел, кворума нет — закрываем сроком.
     jobs = {1: job("answered", executor=HIM, answered_at=now - 10_000,
                    answer="a", logprobs_hash="b" * 64)}
