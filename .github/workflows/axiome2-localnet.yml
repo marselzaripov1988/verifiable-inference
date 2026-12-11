@@ -42,18 +42,19 @@ jobs:
       - name: сценарий генезиса Axiome
         run: git clone --depth 1 https://github.com/axiome-pro/axm-node "$RUNNER_TEMP/axm-node"
 
-      - name: собрать аккаунт агента и реестр имён
+      - name: собрать аккаунт агента, фабрику и реестр имён
         # Rust 1.81: начиная с 1.82 wasm собирается с reference-types,
         # которые узел отвергает.
         run: |
           set -eu
           rustup toolchain install 1.81.0 --profile minimal --target wasm32-unknown-unknown
           mkdir -p "$RUNNER_TEMP/wasm"
-          for c in agent-account name-service; do
+          for c in agent-account agent-factory name-service; do
             ( cd protocol/$c && RUSTFLAGS='-C link-arg=-s' cargo +1.81.0 build --release --target wasm32-unknown-unknown )
           done
           cp protocol/agent-account/target/wasm32-unknown-unknown/release/agent_account.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/name-service/target/wasm32-unknown-unknown/release/name_service.wasm "$RUNNER_TEMP/wasm/"
+          cp protocol/agent-factory/target/wasm32-unknown-unknown/release/agent_factory.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/contract/deploy/instantiate-test.json "$RUNNER_TEMP/wasm/"
           ls -la "$RUNNER_TEMP/wasm"
 

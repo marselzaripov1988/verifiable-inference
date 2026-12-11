@@ -10,6 +10,7 @@ fn setup(deps: DepsMut) {
         InstantiateMsg {
             registry: "registry".into(),
             daily_limit: Uint128::new(21_000),
+            owner: None,
         },
     )
     .unwrap();
@@ -206,6 +207,83 @@ fn runtime_pays_the_registry_with_fee_and_respects_the_daily_cap() {
         STATE.load(deps.as_ref().storage).unwrap().spent,
         Uint128::new(10_485)
     );
+}
+
+#[test]
+fn cw20_registry_is_paid_with_send_and_hook() {
+    let mut deps = mock_dependencies();
+    let env = mock_env();
+    setup(deps.as_mut());
+    grant(deps.as_mut(), &env);
+    deps.querier.update_wasm(|_| {
+        SystemResult::Ok(ContractResult::Ok(Binary::from(
+            br#"{"settlement":{"cw20":"bartr"},"verifier_fee_bps":485}"#.as_slice(),
+        )))
+    });
+    let res = execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), submit()).unwrap();
+    let CosmosMsg::Wasm(WasmMsg::Execute {
+        contract_addr,
+        msg,
+        funds,
+    }) = &res.messages[0].msg
+    else {
+        panic!("expected call to token");
+    };
+    assert_eq!(contract_addr, "bartr");
+    assert!(funds.is_empty());
+    let send: serde_json::Value = from_json(msg).unwrap();
+    assert_eq!(send["send"]["contract"], "registry");
+    assert_eq!(send["send"]["amount"], "10485");
+    let hook = Binary::from_base64(send["send"]["msg"].as_str().unwrap()).unwrap();
+    let hook: serde_json::Value = from_json(hook).unwrap();
+    assert_eq!(hook["submit_job"]["price"], "10000");
+    assert_eq!(hook["submit_job"]["prompt_uri"], "https://example.com");
+    // Тот же дневной предел, только в единицах токена.
+    execute(deps.as_mut(), env.clone(), mock_info("worker", &[]), submit()).unwrap();
+    assert_eq!(
+        execute(deps.as_mut(), env, mock_info("worker", &[]), submit()),
+        Err(bad("daily limit exceeded")),
+    );
+}
+
+#[test]
+fn foreign_native_denom_is_refused() {
+    let mut deps = mock_dependencies();
+    setup(deps.as_mut());
+    deps.querier.update_wasm(|_| {
+        SystemResult::Ok(ContractResult::Ok(Binary::from(
+            br#"{"settlement":{"native":"uother"},"verifier_fee_bps":485}"#.as_slice(),
+        )))
+    });
+    assert_eq!(
+        execute(deps.as_mut(), mock_env(), mock_info("alice", &[]), submit()),
+        Err(bad("registry must settle in uaxm or CW20")),
+    );
+}
+
+#[test]
+fn creator_can_name_another_owner() {
+    let mut deps = mock_dependencies();
+    instantiate(
+        deps.as_mut(),
+        mock_env(),
+        mock_info("factory", &[]),
+        InstantiateMsg {
+            registry: "registry".into(),
+            daily_limit: Uint128::new(1),
+            owner: Some("alice".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(STATE.load(deps.as_ref().storage).unwrap().owner, "alice");
+    assert_eq!(
+        execute(deps.as_mut(), mock_env(), mock_info("factory", &[]), withdraw()),
+        Err(bad("owner required")),
+    );
+    // Старое сообщение без поля owner по-прежнему принимается.
+    let legacy: InstantiateMsg =
+        from_json(br#"{"registry":"registry","daily_limit":"1"}"#.as_slice()).unwrap();
+    assert!(legacy.owner.is_none());
 }
 
 mod spot {

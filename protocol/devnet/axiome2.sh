@@ -18,7 +18,7 @@
 #
 # Нужны: axmd 2.3.0 и libwasmvm 2.3.7 в системе, jq, клон axm-node в
 # $AXM_NODE, wasm-файлы в $WASM_DIR (inference_registry.wasm,
-# agent_account.wasm, name_service.wasm).
+# agent_account.wasm, agent_factory.wasm, name_service.wasm).
 set -euo pipefail
 
 AXM_NODE=${AXM_NODE:?путь к клону axm-node}
@@ -115,6 +115,7 @@ store() {
 REG_CODE=$(store inference_registry.wasm); ok "реестр GPU (код 355 основной сети): code_id $REG_CODE"
 ACC_CODE=$(store agent_account.wasm);     ok "аккаунт агента: code_id $ACC_CODE"
 NAME_CODE=$(store name_service.wasm);     ok "реестр имён: code_id $NAME_CODE"
+FAC_CODE=$(store agent_factory.wasm);     ok "фабрика аккаунтов: code_id $FAC_CODE"
 
 say "3. реестр GPU"
 INIT=$(jq -c --arg a "$ALICE" '.admin=$a | .forfeit={"to_address":$a}' "$WASM_DIR/instantiate-test.json")
@@ -152,6 +153,24 @@ send wasm execute "$ACC" "{\"cancel_job\":{\"job_id\":$JOB}}" --from alice >/dev
 ok "владелец отменил задание, 1 048 500 uaxm вернулись в аккаунт"
 
 refused "чужой адрес ставит задание" wasm execute "$ACC" "{\"submit_job\":{\"prompt_hash\":\"$HASH\",\"prompt_uri\":\"https://example.org/p\",\"price\":\"1000000\"}}" --from bob
+
+say "4б. фабрика аккаунтов (создание через execute, как из Axiome Connect)"
+FAC=$(send wasm instantiate "$FAC_CODE" "{\"account_code_id\":$ACC_CODE,\"registry\":\"$REG\"}" --label agent-factory --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$FAC" ] && [ "$FAC" != "null" ] || fail "фабрика не создана"
+BACC=$(send wasm execute "$FAC" '{"create_account":{"daily_limit":"5000000"}}' --amount 2000000uaxm --from bob | attr instantiate _contract_address)
+[ -n "$BACC" ] && [ "$BACC" != "null" ] || fail "фабрика не создала аккаунт"
+[ "$(smart "$BACC" '{"owner_of":{"token_id":"1"}}' | jq -r .owner)" = "$BOB" ] || fail "владелец аккаунта из фабрики не bob"
+[ "$(balance "$BACC")" = "2000000" ] || fail "монеты не дошли до аккаунта: $(balance "$BACC")"
+ADM=$(axmd q wasm contract "$BACC" $Q | jq -r '.contract_info.admin // ""')
+[ -z "$ADM" ] || fail "у аккаунта есть администратор: $ADM"
+[ "$(smart "$FAC" "{\"creator_of\":{\"account\":\"$BACC\"}}" | jq -r .)" = "$BOB" ] || fail "фабрика не помнит аккаунт"
+[ "$(smart "$FAC" "{\"accounts_of\":{\"creator\":\"$BOB\"}}" | jq -r '.accounts[0]')" = "$BACC" ] || fail "нет в списке bob"
+ok "bob одним execute получил аккаунт $BACC с 2 AXM, без администратора"
+send wasm execute "$BACC" '{"withdraw":{"amount":"500000"}}' --from bob >/dev/null
+[ "$(balance "$BACC")" = "1500000" ] || fail "bob не вывел из своего аккаунта"
+refused "alice выводит из аккаунта bob" wasm execute "$BACC" '{"withdraw":{"amount":"1"}}' --from alice
+refused "не администратор меняет фабрику" wasm execute "$FAC" '{"update_config":{"registry":"'"$BOB"'"}}' --from bob
+ok "фабрика: владелец распоряжается, чужие и смена настроек отклонены"
 
 say "5. политика торговли"
 CW20=$REG  # адрес любого контракта: здесь проверяется только хранение
