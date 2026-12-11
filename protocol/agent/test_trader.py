@@ -160,7 +160,7 @@ def main():
     t.step()
     check("заявка ушла в сейф", w.sent and w.sent[-1][0] == ACCOUNT
           and "place_order" in w.sent[-1][1]["trade"], w.sent)
-    check("номер заявки сохранён", t.orders == {7}, t.orders)
+    check("номер заявки сохранён", t.orders == {POOL: {7}}, t.orders)
 
     lcd.orders[7] = {"amount": "1000000", "input": "token1", "kind": "limit",
                      "min_output": "2100000", "expires": now + 100,
@@ -175,18 +175,88 @@ def main():
         "trade": {"execute_order": {"pool": POOL, "id": 7}}}, w.sent)
     del lcd.orders[7]
     lcd.rate = 2.0
-    t.orders.add(7)
+    t.orders[POOL].add(7)
     w.sent.clear()
     t.step()
-    check("исчезнувшая заявка забыта", 7 not in t.orders and not w.sent)
+    check("исчезнувшая заявка забыта", 7 not in t.orders[POOL] and not w.sent)
 
     lcd.orders[8] = dict(lcd.orders.get(8) or {
         "amount": "1", "input": "token1", "kind": "limit",
         "min_output": "999999", "expires": now - 1, "owner": ACCOUNT})
-    t.orders.add(8)
+    t.orders[POOL].add(8)
     t.step()
     check("просроченная снимается", {"trade": {"cancel_order": {
         "pool": POOL, "id": 8}}} in [x[1] for x in w.sent], w.sent)
+
+    # --- несколько пар: одно решение модели, своя пара в ответе
+    POOL2, ORDERS2 = "axm1pool2", "axm1orders2"
+    tmp3 = tempfile.mkdtemp()
+    c = cfg(tmp3, dry_run=False, pairs=[
+        {"name": "AXM/TOK", "pool": POOL, "orders": ORDERS,
+         "token1": {"native": "uaxm"}, "token2": {"cw20": "axm1tok"},
+         "symbols": ["AXM", "TOK"]},
+        {"name": "AXM/BSC", "pool": POOL2, "orders": ORDERS2,
+         "token1": {"native": "uaxm"}, "token2": {"cw20": "axm1bsc"},
+         "symbols": ["AXM", "BSC"]}])
+    for k in ("pool", "orders", "token1", "token2", "symbols"):
+        c.pop(k)
+    w2 = FakeWallet(new_id=3)
+    model2 = FakeModel({"action": "swap", "pair": "AXM/BSC",
+                        "input": "token1", "amount": "1000000"})
+    t2 = trader.Trader(c, lcd=lcd, model=model2, wallet=w2,
+                       clock=lambda: now)
+    t2.step()
+    pr = model2.prompts[0]
+    check("в запросе обе пары", "Пара AXM/TOK" in pr and "Пара AXM/BSC" in pr,
+          pr[:300])
+    check("решение ушло в свою пару", w2.sent and
+          w2.sent[-1][1]["trade"]["swap"]["pool"] == POOL2, w2.sent)
+    model2.decision = {"action": "swap", "pair": "AXM/ETH",
+                       "input": "token1", "amount": "1000"}
+    w2.sent.clear()
+    t2.step()
+    check("чужая пара отвергнута", not w2.sent and any(
+        r["kind"] == "rejected" for r in journal(c)))
+    model2.decision = {"action": "swap", "input": "token1", "amount": "1000"}
+    w2.sent.clear()
+    t2.step()
+    check("без имени пары при двух парах — отказ", not w2.sent)
+    with open(c["state"], "w") as f:
+        json.dump({"orders": [5]}, f)
+    c1 = cfg(tmp3)
+    c1["state"] = c["state"]
+    t3 = trader.Trader(c1, lcd=lcd, model=model2, wallet=w2,
+                       clock=lambda: now)
+    check("старое состояние одной пары читается", t3.orders == {POOL: {5}},
+          t3.orders)
+
+    # --- очередь пар: по одной за круг, все по кругу
+    c["pairs_per_round"] = 1
+    t4 = trader.Trader(c, lcd=lcd, model=FakeModel({"action": "hold"}),
+                       wallet=w2, clock=lambda: now)
+    t4.orders = {POOL: set(), POOL2: set()}
+    seen = []
+    for _ in range(2):
+        t4.step()
+        seen.append([n for n in ("Пара AXM/TOK", "Пара AXM/BSC")
+                     if n in t4.model.prompts[-1]])
+    check("пары по очереди", seen == [["Пара AXM/TOK"], ["Пара AXM/BSC"]],
+          seen)
+    t4.orders[POOL2].add(9)
+    lcd.orders[9] = {"amount": "1", "input": "token1", "kind": "limit",
+                     "min_output": "999999", "expires": now + 999,
+                     "owner": ACCOUNT}
+    t4.cursor = 0
+    t4.step()
+    check("пара с заявкой видна всегда", "Пара AXM/BSC" in
+          t4.model.prompts[-1] and "Пара AXM/TOK" in t4.model.prompts[-1])
+    t4.model = FakeModel({"action": "swap", "pair": "AXM/TOK",
+                          "input": "token1", "amount": "1000"})
+    t4.cursor = 1
+    t4.orders[POOL2].clear()
+    w2.sent.clear()
+    t4.step()
+    check("решение по непоказанной паре отвергнуто", not w2.sent, w2.sent)
 
     # --- BARTR на инференс
     lcd.bartr = 10

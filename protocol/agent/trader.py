@@ -69,22 +69,47 @@ DEFAULTS = {
     "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
     "order_expiry": 86400,         # срок заявки, с
     "max_open_orders": 4,
+    # Сколько пар показывать модели за круг (0 — все). Запрос к прокси
+    # ограничен по длине, поэтому при многих парах они идут по очереди.
+    "pairs_per_round": 0,
     # Докупка BARTR для оплаты инференса.
     "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
     "state": "trader-state.json",
     "journal": "trader-journal.jsonl",
 }
-REQUIRED = ("account", "pool", "orders", "token1", "token2")
+REQUIRED = ("account",)
+PAIR_KEYS = ("pool", "orders", "token1", "token2")
 
 
 class TraderError(Exception):
     pass
 
 
+def pair_configs(cfg):
+    """Пары цикла. В настройках либо список `pairs`, либо одна пара прямо
+    в корне (как раньше). Каждая пара — общие настройки плюс свои поля:
+    `name`, `pool`, `orders`, `token1`, `token2`, `symbols`, при желании
+    свои `max_trade`, `max_open_orders` и т.п."""
+    out = []
+    for p in cfg.get("pairs") or [{}]:
+        c = {k: v for k, v in cfg.items() if k != "pairs"}
+        c.update(p)
+        sym = c.get("symbols") or ["TOKEN1", "TOKEN2"]
+        c.setdefault("name", f"{sym[0]}/{sym[1]}")
+        out.append(c)
+    names = [c["name"] for c in out]
+    if len(set(names)) != len(names):
+        raise TraderError(f"имена пар повторяются: {names}")
+    return out
+
+
 def load_config(path):
     with open(path) as f:
         cfg = json.load(f)
     missing = [k for k in REQUIRED if not cfg.get(k)]
+    for i, p in enumerate(cfg.get("pairs") or [cfg]):
+        missing += [f"pairs[{i}].{k}" if "pairs" in cfg else k
+                    for k in PAIR_KEYS if not p.get(k)]
     if missing:
         raise TraderError(f"в настройках нет: {', '.join(missing)}")
     out = dict(DEFAULTS)
@@ -164,24 +189,32 @@ class Market:
 
 # --- модель -----------------------------------------------------------------
 
-PROMPT = """Ты торговый агент на споте Axiome. Пара {pair}. В JSON суммы пиши
-в минимальных единицах: 1 {sym1} = 1000000, 1 {sym2} = 1000000.
-Сейчас пул даёт:
+PROMPT_HEAD = """Ты торговый агент на споте Axiome. Суммы в JSON пиши в
+минимальных единицах: 1 токен = 1000000.
+"""
+
+PROMPT_PAIR = """
+Пара {pair}. Сейчас пул даёт:
 - за {probe1_h} {sym1} ({probe1} мин. ед.): {out2_h} {sym2} ({out2} мин. ед.)
 - за {probe2_h} {sym2} ({probe2} мин. ед.): {out1_h} {sym1} ({out1} мин. ед.)
 Баланс сейфа: {bal1_h} {sym1} ({bal1}), {bal2_h} {sym2} ({bal2}).
 Открытые заявки: {orders}
-amount в ответе — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже если на
-балансе больше: крупнее предела решение отвергается целиком.
-min_output заявки — не дальше {band} % от того, что пул даёт за этот amount.
+amount — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже если на балансе
+больше: крупнее предела решение отвергается целиком.
 Лимитную заявку можно ставить только с {sym1} на входе (input token1).
 {sym2} продаётся только обменом по рынку (swap, input token2).
+"""
 
-Ответь ОДНИМ JSON без пояснений, одним из вариантов:
+PROMPT_TAIL = """
+min_output заявки — не дальше {band} % от того, что пул даёт за этот amount.
+Пределы по {sym1} общие для всех пар. За круг — одно действие в одной паре.
+
+Ответь ОДНИМ JSON без пояснений, одним из вариантов ("pair" — имя пары
+из списка выше: {names}):
 {{"action":"hold","reason":"..."}}
-{{"action":"place","input":"token1","amount":"<сумма>","min_output":"<сколько получить>","reason":"..."}}
-{{"action":"cancel","order_id":<номер>,"reason":"..."}}
-{{"action":"swap","input":"token1|token2","amount":"<сумма>","reason":"..."}}
+{{"action":"place","pair":"...","input":"token1","amount":"<сумма>","min_output":"<сколько получить>","reason":"..."}}
+{{"action":"cancel","pair":"...","order_id":<номер>,"reason":"..."}}
+{{"action":"swap","pair":"...","input":"token1|token2","amount":"<сумма>","reason":"..."}}
 """
 
 
@@ -386,13 +419,23 @@ class Trader:
                  clock=time.time):
         self.cfg = cfg
         self.lcd = lcd or Lcd(cfg["rest"])
-        self.market = Market(self.lcd, cfg["pool"])
+        self.pairs = pair_configs(cfg)
+        self.markets = {p["name"]: Market(self.lcd, p["pool"])
+                        for p in self.pairs}
         self.model = model or Model(cfg["model_url"], cfg["model_token"],
                                     cfg["model_name"], cfg["model_timeout"],
                                     cfg["max_tokens"])
         self.wallet = wallet
         self.clock = clock
-        self.orders = set(self._load_state().get("orders", []))
+        state = self._load_state()
+        self.cursor = int(state.get("cursor", 0))
+        saved = state.get("orders", [])
+        if isinstance(saved, list):
+            # Состояние одной пары из прежней версии.
+            saved = {self.pairs[0]["pool"]: saved}
+        #: pool → номера своих заявок.
+        self.orders = {p["pool"]: set(saved.get(p["pool"], []))
+                       for p in self.pairs}
 
     # состояние и журнал
     def _load_state(self):
@@ -405,7 +448,9 @@ class Trader:
     def _save_state(self):
         tmp = self.cfg["state"] + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"orders": sorted(self.orders)}, f)
+            json.dump({"orders": {k: sorted(v)
+                                  for k, v in self.orders.items()},
+                       "cursor": self.cursor}, f)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -415,76 +460,125 @@ class Trader:
             with open(self.cfg["journal"], "a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    def send(self, msg, why):
+    def send(self, msg, why, pair=None):
         """Сообщение сейфу. В dry_run только запись в журнал."""
+        name = pair["name"] if pair else None
         if self.cfg["dry_run"]:
-            self.journal("dry_run", why=why, msg={"trade": msg})
+            self.journal("dry_run", why=why, pair=name, msg={"trade": msg})
             return None
         res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
-        self.journal("sent", why=why, msg={"trade": msg},
+        self.journal("sent", why=why, pair=name, msg={"trade": msg},
                      txhash=res.get("txhash"))
-        if "place_order" in msg:
-            new = order_ids_from_tx(res, self.cfg["orders"])
+        if "place_order" in msg and pair:
+            new = order_ids_from_tx(res, pair["orders"])
             if not new:
                 self.journal("warn", text="номер заявки не найден в событиях",
                              txhash=res.get("txhash"))
-            self.orders.update(new)
+            self.orders[pair["pool"]].update(new)
         return res
 
-    def prompt(self):
-        c = self.cfg
-        sym1, sym2 = c.get("symbols", ["TOKEN1", "TOKEN2"])
-        probe1 = int(c.get("probe1", 1000000))
-        probe2 = int(c.get("probe2", 1000000))
-        out2 = self.market.quote("token1", probe1)
-        out1 = self.market.quote("token2", probe2)
-        bal1 = self.lcd.balance(c["account"], c["token1"])
-        bal2 = self.lcd.balance(c["account"], c["token2"])
-        return PROMPT.format(
-            pair=f"{sym1}/{sym2}", sym1=sym1, sym2=sym2,
-            probe1=probe1, probe1_h=human(probe1), out2=out2,
-            out2_h=human(out2), probe2=probe2, probe2_h=human(probe2),
-            out1=out1, out1_h=human(out1), bal1=bal1, bal1_h=human(bal1),
-            bal2=bal2, bal2_h=human(bal2),
-            orders=sorted(self.orders) or "нет",
-            max_trade=c["max_trade"], max_trade_h=human(c["max_trade"]),
-            band=int(c["price_band_bps"]) / 100)
+    def snapshot(self, p):
+        """Рынок и баланс пары: для запроса модели и для журнала."""
+        probe1 = int(p.get("probe1", 1000000))
+        probe2 = int(p.get("probe2", 1000000))
+        m = self.markets[p["name"]]
+        return {"probe1": probe1, "probe2": probe2,
+                "out2": m.quote("token1", probe1),
+                "out1": m.quote("token2", probe2),
+                "bal1": self.lcd.balance(p["account"], p["token1"]),
+                "bal2": self.lcd.balance(p["account"], p["token2"])}
+
+    def shown(self):
+        """Пары этого круга: все или очередное окно по `pairs_per_round`.
+        Пары со своими открытыми заявками показываются всегда: модели
+        нужно видеть, что снимать."""
+        n = int(self.cfg.get("pairs_per_round") or 0)
+        if not n or n >= len(self.pairs):
+            return list(self.pairs)
+        k = len(self.pairs)
+        window = [self.pairs[(self.cursor + i) % k] for i in range(n)]
+        busy = [p for p in self.pairs
+                if self.orders[p["pool"]] and p not in window]
+        return busy + window
+
+    def prompt(self, snaps=None, pairs=None):
+        pairs = pairs or self.pairs
+        snaps = snaps or {p["name"]: self.snapshot(p) for p in pairs}
+        parts = [PROMPT_HEAD]
+        for p in pairs:
+            sym1, sym2 = p.get("symbols") or ["TOKEN1", "TOKEN2"]
+            x = snaps[p["name"]]
+            parts.append(PROMPT_PAIR.format(
+                pair=p["name"], sym1=sym1, sym2=sym2,
+                probe1=x["probe1"], probe1_h=human(x["probe1"]),
+                out2=x["out2"], out2_h=human(x["out2"]),
+                probe2=x["probe2"], probe2_h=human(x["probe2"]),
+                out1=x["out1"], out1_h=human(x["out1"]),
+                bal1=x["bal1"], bal1_h=human(x["bal1"]),
+                bal2=x["bal2"], bal2_h=human(x["bal2"]),
+                orders=sorted(self.orders[p["pool"]]) or "нет",
+                max_trade=p["max_trade"], max_trade_h=human(p["max_trade"])))
+        sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
+        parts.append(PROMPT_TAIL.format(
+            band=int(self.cfg["price_band_bps"]) / 100, sym1=sym1,
+            names=", ".join(p["name"] for p in pairs)))
+        return "".join(parts)
+
+    def pair_for(self, decision, pairs=None):
+        """Пара решения — только из показанных модели. Без поля `pair` —
+        если показана одна пара."""
+        pairs = pairs or self.pairs
+        name = decision.get("pair")
+        if name is None and len(pairs) == 1:
+            return pairs[0]
+        for p in pairs:
+            if p["name"] == name:
+                return p
+        raise TraderError(f"пара {name!r} не из списка")
 
     def step(self):
         now = int(self.clock())
-        # 1–2. свои заявки
-        msgs, gone = keeper_actions(self.lcd, self.market, self.cfg,
-                                    self.orders, now)
-        for oid in gone:
-            self.orders.discard(oid)
-            self.journal("order_gone", id=oid)
-        for m in msgs:
-            self.send(m, "keeper")
-            if not self.cfg["dry_run"]:
-                oid = next(iter(m.values()))["id"]
-                self.orders.discard(oid)
+        # 1–2. свои заявки в каждой паре
+        for p in self.pairs:
+            own = self.orders[p["pool"]]
+            msgs, gone = keeper_actions(self.lcd, self.markets[p["name"]], p,
+                                        own, now)
+            for oid in gone:
+                own.discard(oid)
+                self.journal("order_gone", pair=p["name"], id=oid)
+            for m in msgs:
+                self.send(m, "keeper", p)
+                if not self.cfg["dry_run"]:
+                    own.discard(next(iter(m.values()))["id"])
         # 3. BARTR на инференс
         m = topup_bartr(self.lcd, self.cfg)
         if m:
             self.send(m, "bartr_topup")
-        # 4–5. решение модели
-        probe = int(self.cfg.get("probe1", 1000000))
-        self.journal("market", probe=probe,
-                     out=self.market.quote("token1", probe),
-                     bal1=self.lcd.balance(self.cfg["account"],
-                                           self.cfg["token1"]),
-                     bal2=self.lcd.balance(self.cfg["account"],
-                                           self.cfg["token2"]),
-                     orders=sorted(self.orders))
-        decision = self.model.decide(self.prompt())
+        # 4–5. одно решение модели на все пары
+        snaps = {}
+        shown = self.shown()
+        if int(self.cfg.get("pairs_per_round") or 0):
+            self.cursor = (self.cursor + int(self.cfg["pairs_per_round"])) \
+                % len(self.pairs)
+        for p in shown:
+            x = self.snapshot(p)
+            snaps[p["name"]] = x
+            self.journal("market", pair=p["name"], probe=x["probe1"],
+                         out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
+                         orders=sorted(self.orders[p["pool"]]))
+        decision = self.model.decide(self.prompt(snaps, shown))
         self.journal("decision", decision=decision)
+        m = pair = None
         try:
-            m = validate(decision, self.cfg, self.market, self.orders, now)
+            if decision.get("action") != "hold":
+                pair = self.pair_for(decision, shown)
+                m = validate(decision, pair, self.markets[pair["name"]],
+                             self.orders[pair["pool"]], now)
         except TraderError as e:
             self.journal("rejected", reason=str(e))
             m = None
         if m:
-            self.send(m, "model")
+            self.send(m, "model", pair)
         self._save_state()
 
     def run(self, once=False):
@@ -519,7 +613,8 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config(a.config)
     w = None if cfg["dry_run"] else make_wallet(cfg)
-    log.info("сейф %s, пул %s, %s", cfg["account"], cfg["pool"],
+    log.info("сейф %s, пары %s, %s", cfg["account"],
+             ", ".join(p["name"] for p in pair_configs(cfg)),
              "БЕЗ СДЕЛОК (dry_run)" if cfg["dry_run"] else "СДЕЛКИ ВКЛЮЧЕНЫ")
     Trader(cfg, wallet=w).run(once=a.once)
 
