@@ -69,6 +69,9 @@ DEFAULTS = {
     "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
     "order_expiry": 86400,         # срок заявки, с
     "max_open_orders": 4,
+    # Сколько пар показывать модели за круг (0 — все). Запрос к прокси
+    # ограничен по длине, поэтому при многих парах они идут по очереди.
+    "pairs_per_round": 0,
     # Докупка BARTR для оплаты инференса.
     "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
     "state": "trader-state.json",
@@ -424,7 +427,9 @@ class Trader:
                                     cfg["max_tokens"])
         self.wallet = wallet
         self.clock = clock
-        saved = self._load_state().get("orders", [])
+        state = self._load_state()
+        self.cursor = int(state.get("cursor", 0))
+        saved = state.get("orders", [])
         if isinstance(saved, list):
             # Состояние одной пары из прежней версии.
             saved = {self.pairs[0]["pool"]: saved}
@@ -444,7 +449,8 @@ class Trader:
         tmp = self.cfg["state"] + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"orders": {k: sorted(v)
-                                  for k, v in self.orders.items()}}, f)
+                                  for k, v in self.orders.items()},
+                       "cursor": self.cursor}, f)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -482,10 +488,24 @@ class Trader:
                 "bal1": self.lcd.balance(p["account"], p["token1"]),
                 "bal2": self.lcd.balance(p["account"], p["token2"])}
 
-    def prompt(self, snaps=None):
-        snaps = snaps or {p["name"]: self.snapshot(p) for p in self.pairs}
+    def shown(self):
+        """Пары этого круга: все или очередное окно по `pairs_per_round`.
+        Пары со своими открытыми заявками показываются всегда: модели
+        нужно видеть, что снимать."""
+        n = int(self.cfg.get("pairs_per_round") or 0)
+        if not n or n >= len(self.pairs):
+            return list(self.pairs)
+        k = len(self.pairs)
+        window = [self.pairs[(self.cursor + i) % k] for i in range(n)]
+        busy = [p for p in self.pairs
+                if self.orders[p["pool"]] and p not in window]
+        return busy + window
+
+    def prompt(self, snaps=None, pairs=None):
+        pairs = pairs or self.pairs
+        snaps = snaps or {p["name"]: self.snapshot(p) for p in pairs}
         parts = [PROMPT_HEAD]
-        for p in self.pairs:
+        for p in pairs:
             sym1, sym2 = p.get("symbols") or ["TOKEN1", "TOKEN2"]
             x = snaps[p["name"]]
             parts.append(PROMPT_PAIR.format(
@@ -501,15 +521,17 @@ class Trader:
         sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
         parts.append(PROMPT_TAIL.format(
             band=int(self.cfg["price_band_bps"]) / 100, sym1=sym1,
-            names=", ".join(p["name"] for p in self.pairs)))
+            names=", ".join(p["name"] for p in pairs)))
         return "".join(parts)
 
-    def pair_for(self, decision):
-        """Пара решения. Без поля `pair` — единственная пара цикла."""
+    def pair_for(self, decision, pairs=None):
+        """Пара решения — только из показанных модели. Без поля `pair` —
+        если показана одна пара."""
+        pairs = pairs or self.pairs
         name = decision.get("pair")
-        if name is None and len(self.pairs) == 1:
-            return self.pairs[0]
-        for p in self.pairs:
+        if name is None and len(pairs) == 1:
+            return pairs[0]
+        for p in pairs:
             if p["name"] == name:
                 return p
         raise TraderError(f"пара {name!r} не из списка")
@@ -534,18 +556,22 @@ class Trader:
             self.send(m, "bartr_topup")
         # 4–5. одно решение модели на все пары
         snaps = {}
-        for p in self.pairs:
+        shown = self.shown()
+        if int(self.cfg.get("pairs_per_round") or 0):
+            self.cursor = (self.cursor + int(self.cfg["pairs_per_round"])) \
+                % len(self.pairs)
+        for p in shown:
             x = self.snapshot(p)
             snaps[p["name"]] = x
             self.journal("market", pair=p["name"], probe=x["probe1"],
                          out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
                          orders=sorted(self.orders[p["pool"]]))
-        decision = self.model.decide(self.prompt(snaps))
+        decision = self.model.decide(self.prompt(snaps, shown))
         self.journal("decision", decision=decision)
         m = pair = None
         try:
             if decision.get("action") != "hold":
-                pair = self.pair_for(decision)
+                pair = self.pair_for(decision, shown)
                 m = validate(decision, pair, self.markets[pair["name"]],
                              self.orders[pair["pool"]], now)
         except TraderError as e:

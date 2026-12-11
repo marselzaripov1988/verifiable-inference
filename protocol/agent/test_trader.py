@@ -230,6 +230,34 @@ def main():
     check("старое состояние одной пары читается", t3.orders == {POOL: {5}},
           t3.orders)
 
+    # --- очередь пар: по одной за круг, все по кругу
+    c["pairs_per_round"] = 1
+    t4 = trader.Trader(c, lcd=lcd, model=FakeModel({"action": "hold"}),
+                       wallet=w2, clock=lambda: now)
+    t4.orders = {POOL: set(), POOL2: set()}
+    seen = []
+    for _ in range(2):
+        t4.step()
+        seen.append([n for n in ("Пара AXM/TOK", "Пара AXM/BSC")
+                     if n in t4.model.prompts[-1]])
+    check("пары по очереди", seen == [["Пара AXM/TOK"], ["Пара AXM/BSC"]],
+          seen)
+    t4.orders[POOL2].add(9)
+    lcd.orders[9] = {"amount": "1", "input": "token1", "kind": "limit",
+                     "min_output": "999999", "expires": now + 999,
+                     "owner": ACCOUNT}
+    t4.cursor = 0
+    t4.step()
+    check("пара с заявкой видна всегда", "Пара AXM/BSC" in
+          t4.model.prompts[-1] and "Пара AXM/TOK" in t4.model.prompts[-1])
+    t4.model = FakeModel({"action": "swap", "pair": "AXM/TOK",
+                          "input": "token1", "amount": "1000"})
+    t4.cursor = 1
+    t4.orders[POOL2].clear()
+    w2.sent.clear()
+    t4.step()
+    check("решение по непоказанной паре отвергнуто", not w2.sent, w2.sent)
+
     # --- BARTR на инференс
     lcd.bartr = 10
     c = cfg(tmp2, bartr={"token": BARTR, "pool": BPOOL, "min": "1000000",
