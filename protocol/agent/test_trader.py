@@ -258,6 +258,22 @@ def main():
     t4.step()
     check("решение по непоказанной паре отвергнуто", not w2.sent, w2.sent)
 
+    # --- длинный запрос урезается до предела, а не уходит в модель
+    c["pairs_per_round"] = 0
+    c["max_prompt_chars"] = 1200
+    t5 = trader.Trader(c, lcd=lcd, model=FakeModel({"action": "hold"}),
+                       wallet=w2, clock=lambda: now)
+    t5.orders = {POOL: set(), POOL2: set()}
+    t5.step()
+    pr = t5.model.prompts[-1]
+    check("запрос урезан до предела", len(pr) <= 1200 and
+          pr.count("Пара AXM/") == 1, (len(pr), pr.count("Пара AXM/")))
+    c["max_prompt_chars"] = 100
+    t5.model.prompts.clear()
+    t5.step()
+    check("слишком длинный запрос не задаётся", not t5.model.prompts)
+    c["max_prompt_chars"] = 3500
+
     # --- BARTR на инференс
     lcd.bartr = 10
     c = cfg(tmp2, bartr={"token": BARTR, "pool": BPOOL, "min": "1000000",

@@ -72,6 +72,10 @@ DEFAULTS = {
     # Сколько пар показывать модели за круг (0 — все). Запрос к прокси
     # ограничен по длине, поэтому при многих парах они идут по очереди.
     "pairs_per_round": 0,
+    # Предел длины запроса к модели, символов. У модели на узлах окно 4096
+    # токенов, из них до 2048 на ответ; русский текст — около 2,5 символа
+    # на токен. Длиннее — узел получает 400 и задание пропадает оплаченным.
+    "max_prompt_chars": 3500,
     # Докупка BARTR для оплаты инференса.
     "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
     "state": "trader-state.json",
@@ -566,7 +570,19 @@ class Trader:
             self.journal("market", pair=p["name"], probe=x["probe1"],
                          out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
                          orders=sorted(self.orders[p["pool"]]))
-        decision = self.model.decide(self.prompt(snaps, shown))
+        text = self.prompt(snaps, shown)
+        limit = int(self.cfg.get("max_prompt_chars") or 0)
+        while limit and len(text) > limit and len(shown) > 1:
+            # Не влезает в окно модели: убираем пары с конца окна (пары
+            # со своими заявками стоят первыми и остаются).
+            shown = shown[:-1]
+            text = self.prompt(snaps, shown)
+        if limit and len(text) > limit:
+            self.journal("rejected", reason=f"запрос {len(text)} символов "
+                         f"длиннее предела {limit}: вопрос модели не задан")
+            self._save_state()
+            return
+        decision = self.model.decide(text)
         self.journal("decision", decision=decision)
         m = pair = None
         try:
