@@ -69,7 +69,10 @@ DEFAULTS = {
     "price_band_bps": 1000,        # заявка не дальше 10 % от рынка
     "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
     "order_expiry": 86400,         # срок заявки, с
-    "max_open_orders": 4,
+    # Открытых своих заявок в одной паре. 1 — новая заявка в паре только
+    # после исполнения или снятия прежней: иначе модель раз за разом ставит
+    # ту же заявку и выбирает весь дневной предел сейфа за несколько кругов.
+    "max_open_orders": 1,
     # Сколько пар показывать модели за круг (0 — все). Запрос к прокси
     # ограничен по длине, поэтому при многих парах они идут по очереди.
     "pairs_per_round": 0,
@@ -579,6 +582,17 @@ class Trader:
                 if self.orders[p["pool"]] and p not in window]
         return busy + window
 
+    def orders_text(self, p):
+        own = sorted(self.orders[p["pool"]])
+        if not own:
+            return "нет"
+        text = ", ".join(f"№{o}" for o in own)
+        if len(own) >= int(p.get("max_open_orders",
+                                 self.cfg["max_open_orders"])):
+            text += (" — это предел: новую заявку в этой паре не ставь "
+                     "(можно cancel или действие в другой паре)")
+        return text
+
     def prompt(self, snaps=None, pairs=None):
         pairs = pairs or self.pairs
         snaps = snaps or {p["name"]: self.snapshot(p) for p in pairs}
@@ -594,7 +608,7 @@ class Trader:
                 out1=x["out1"], out1_h=human(x["out1"]),
                 bal1=x["bal1"], bal1_h=human(x["bal1"]),
                 bal2=x["bal2"], bal2_h=human(x["bal2"]),
-                orders=sorted(self.orders[p["pool"]]) or "нет",
+                orders=self.orders_text(p),
                 max_trade=p["max_trade"], max_trade_h=human(p["max_trade"])))
         sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
         parts.append(PROMPT_TAIL.format(
