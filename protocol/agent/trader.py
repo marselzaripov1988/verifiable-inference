@@ -43,6 +43,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal, InvalidOperation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
@@ -210,15 +211,19 @@ amount — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже есл
 """
 
 PROMPT_TAIL = """
-min_output заявки — не дальше {band} % от того, что пул даёт за этот amount.
 Пределы по {sym1} общие для всех пар. За круг — одно действие в одной паре.
+Суммы считает программа. Ты называешь только:
+- "size" — сколько отдать, в ЦЕЛЫХ токенах на входе (например "0.5");
+  больше {max_size} {sym1} программа урежет до {max_size};
+- "price_pct" — для заявки: на сколько процентов дороже рынка продать,
+  от 0 до {band_pct} (например "2" — на 2 % выше текущей цены пула).
 
 Ответь ОДНИМ JSON без пояснений, одним из вариантов ("pair" — имя пары
 из списка выше: {names}):
 {{"action":"hold","reason":"..."}}
-{{"action":"place","pair":"...","input":"token1","amount":"<сумма>","min_output":"<сколько получить>","reason":"..."}}
+{{"action":"place","pair":"...","input":"token1","size":"0.5","price_pct":"2","reason":"..."}}
 {{"action":"cancel","pair":"...","order_id":<номер>,"reason":"..."}}
-{{"action":"swap","pair":"...","input":"token1|token2","amount":"<сумма>","reason":"..."}}
+{{"action":"swap","pair":"...","input":"token1|token2","size":"0.5","reason":"..."}}
 """
 
 
@@ -304,6 +309,21 @@ def _int(v, name):
     return n
 
 
+def _amount(decision, decimals=6):
+    """Размер сделки в минимальных единицах. `size` — целые токены (новый
+    формат ответа), `amount` — сразу минимальные единицы (прежний)."""
+    if decision.get("size") is not None:
+        try:
+            v = Decimal(str(decision["size"]).replace(",", ".").strip())
+        except InvalidOperation:
+            raise TraderError(f"size: не число {decision['size']!r}")
+        n = int(v * (10 ** decimals))
+        if n <= 0:
+            raise TraderError("size: должно быть больше нуля")
+        return n
+    return _int(decision.get("amount"), "amount")
+
+
 def validate(decision, cfg, market, orders, now):
     """Решение модели → сообщение сейфу `{"trade": …}` или None (ждать).
     Любое нарушение пределов — `TraderError`: такое решение не исполняется."""
@@ -322,9 +342,15 @@ def validate(decision, cfg, market, orders, now):
     side = decision.get("input")
     if side not in ("token1", "token2"):
         raise TraderError(f"input {side!r}")
-    amount = _int(decision.get("amount"), "amount")
-    if amount > max_trade:
-        raise TraderError(f"amount {amount} больше предела {max_trade}")
+    amount = _amount(decision)
+    # Предел — в токене1; для токена2 — сколько пул даёт за предел токена1.
+    limit = max_trade if side == "token1" else \
+        market.quote("token1", max_trade)
+    if amount > limit:
+        # Модель (8B) путается в числах и ставит весь баланс. Решение
+        # «что и куда» оставляем ей, а размер урезаем до предела.
+        decision["adjusted"] = f"amount {amount} урезан до предела {limit}"
+        amount = limit
     market_out = market.quote(side, amount)
     if market_out <= 0:
         raise TraderError("пул ничего не даёт за эту сумму")
@@ -342,10 +368,23 @@ def validate(decision, cfg, market, orders, now):
         raise TraderError("заявка возможна только с родной монетой на входе")
     if len(orders) >= int(cfg["max_open_orders"]):
         raise TraderError("открытых заявок уже предел")
-    min_output = _int(decision.get("min_output"), "min_output")
     band = int(cfg["price_band_bps"])
     lo = market_out * (10000 - band) // 10000
     hi = market_out * (10000 + band) // 10000
+    if decision.get("price_pct") is not None:
+        # Цену считает программа от рынка: модель называет только наценку.
+        try:
+            bps = int(round(float(str(decision["price_pct"])
+                                  .replace(",", ".").strip("% ")) * 100))
+        except ValueError:
+            raise TraderError(f"price_pct: не число "
+                              f"{decision['price_pct']!r}")
+        bps = max(-band, min(band, bps))
+        min_output = market_out * (10000 + bps) // 10000
+    else:
+        min_output = _int(decision.get("min_output"), "min_output")
+    if min_output <= 0:
+        raise TraderError("сумма слишком мала для заявки")
     if not lo <= min_output <= hi:
         raise TraderError(f"min_output {min_output} вне коридора {lo}..{hi} "
                           f"(рынок {market_out})")
@@ -524,7 +563,8 @@ class Trader:
                 max_trade=p["max_trade"], max_trade_h=human(p["max_trade"])))
         sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
         parts.append(PROMPT_TAIL.format(
-            band=int(self.cfg["price_band_bps"]) / 100, sym1=sym1,
+            band_pct=f'{int(self.cfg["price_band_bps"]) / 100:g}', sym1=sym1,
+            max_size=human(self.cfg["max_trade"]),
             names=", ".join(p["name"] for p in pairs)))
         return "".join(parts)
 
@@ -593,6 +633,8 @@ class Trader:
         except TraderError as e:
             self.journal("rejected", reason=str(e))
             m = None
+        if m and decision.get("adjusted"):
+            self.journal("adjusted", reason=decision["adjusted"])
         if m:
             self.send(m, "model", pair)
         self._save_state()
