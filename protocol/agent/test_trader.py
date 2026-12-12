@@ -113,7 +113,7 @@ def main():
                          c, m, set(), now)
     check("заявка в коридоре", ok == {"place_order": {
         "pool": POOL, "input": "token1", "amount": "1000000",
-        "min_output": "2100000", "expires": now + 86400}}, ok)
+        "min_output": "2100000", "expires": 0}}, ok)
 
     def rejected(dec, orders=()):
         try:
@@ -290,6 +290,17 @@ def main():
     t5.step()
     check("слишком длинный запрос не задаётся", not t5.model.prompts)
     c["max_prompt_chars"] = 3500
+
+    # --- срок заявки ведёт цикл: старше order_expiry — снятие
+    lcd.orders[21] = {"amount": "1", "input": "token1", "kind": "limit",
+                      "min_output": "999999", "expires": 0, "owner": ACCOUNT}
+    mk = trader.Market(lcd, POOL)
+    cc = cfg(tmp, order_expiry=3600)
+    msgs, _ = trader.keeper_actions(lcd, mk, cc, {21}, now, {21: now - 100})
+    check("свежая заявка без срока не снимается", msgs == [], msgs)
+    msgs, _ = trader.keeper_actions(lcd, mk, cc, {21}, now, {21: now - 4000})
+    check("заявка старше order_expiry снимается", msgs == [{"cancel_order": {
+        "pool": POOL, "id": 21}}], msgs)
 
     # --- BARTR на инференс
     lcd.bartr = 10

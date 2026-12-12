@@ -388,7 +388,10 @@ def validate(decision, cfg, market, orders, now):
     if not lo <= min_output <= hi:
         raise TraderError(f"min_output {min_output} вне коридора {lo}..{hi} "
                           f"(рынок {market_out})")
-    expires = int(now) + int(cfg["order_expiry"]) if cfg["order_expiry"] else 0
+    # Срок в заявку не пишем: хранилище SPOT отвергает наш срок («invalid
+    # amount, minimum or expiry», 12 декабря), а `expires: 0` у него
+    # поддержан. Просроченные заявки снимает сам цикл (`keeper_actions`).
+    expires = 0
     return {"place_order": {"pool": pool, "input": pool_side,
                             "amount": str(amount),
                             "min_output": str(min_output),
@@ -416,9 +419,12 @@ def order_ids_from_tx(result, orders_contract):
     return found
 
 
-def keeper_actions(lcd, market, cfg, orders, now):
+def keeper_actions(lcd, market, cfg, orders, now, placed=None):
     """Что сделать со своими заявками: исполнить, снять или забыть.
-    Возвращает (сообщения сейфу, номера, которых больше нет)."""
+    `placed` — {номер: когда поставлена}: по нему цикл снимает заявки
+    старше `order_expiry`. Возвращает (сообщения сейфу, ушедшие номера)."""
+    placed = placed or {}
+    ttl = int(cfg.get("order_expiry") or 0)
     msgs, gone = [], []
     for oid in sorted(orders):
         try:
@@ -429,7 +435,8 @@ def keeper_actions(lcd, market, cfg, orders, now):
                 continue
             raise
         expires = int(o.get("expires") or 0)
-        if expires and expires <= now:
+        at = placed.get(oid)
+        if (expires and expires <= now) or (ttl and at and now - at >= ttl):
             msgs.append({"cancel_order": {"pool": cfg["pool"], "id": oid}})
             continue
         out = market.quote(o["input"], int(o["amount"]))
@@ -472,6 +479,9 @@ class Trader:
         self.clock = clock
         state = self._load_state()
         self.cursor = int(state.get("cursor", 0))
+        #: номер заявки → когда поставлена (для снятия по сроку).
+        self.placed = {int(k): int(v)
+                       for k, v in (state.get("placed") or {}).items()}
         saved = state.get("orders", [])
         if isinstance(saved, list):
             # Состояние одной пары из прежней версии.
@@ -493,7 +503,10 @@ class Trader:
         with open(tmp, "w") as f:
             json.dump({"orders": {k: sorted(v)
                                   for k, v in self.orders.items()},
-                       "cursor": self.cursor}, f)
+                       "cursor": self.cursor,
+                       "placed": {str(k): v for k, v in self.placed.items()
+                                  if any(k in o for o in
+                                         self.orders.values())}}, f)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -518,6 +531,8 @@ class Trader:
                 self.journal("warn", text="номер заявки не найден в событиях",
                              txhash=res.get("txhash"))
             self.orders[pair["pool"]].update(new)
+            for oid in new:
+                self.placed[oid] = int(self.clock())
         return res
 
     def snapshot(self, p):
@@ -586,7 +601,7 @@ class Trader:
         for p in self.pairs:
             own = self.orders[p["pool"]]
             msgs, gone = keeper_actions(self.lcd, self.markets[p["name"]], p,
-                                        own, now)
+                                        own, now, self.placed)
             for oid in gone:
                 own.discard(oid)
                 self.journal("order_gone", pair=p["name"], id=oid)
