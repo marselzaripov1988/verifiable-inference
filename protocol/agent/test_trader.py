@@ -185,6 +185,14 @@ def main():
     check("заявка ушла в сейф", w.sent and w.sent[-1][0] == ACCOUNT
           and "place_order" in w.sent[-1][1]["trade"], w.sent)
     check("номер заявки сохранён", t.orders == {POOL: {7}}, t.orders)
+    check("в запросе: в паре уже предел заявок",
+          "№7 — это предел" in t.prompt(), t.prompt()[-900:])
+    try:
+        trader.validate({"action": "place", "input": "token1", "size": "1",
+                         "price_pct": "2"}, c, m, {7}, now)
+        check("вторая заявка в паре отвергнута", False)
+    except trader.TraderError:
+        check("вторая заявка в паре отвергнута", True)
     j = journal(c)
     check("в журнале сумма заявки", any(
         r["kind"] == "placed" and r["id"] == 7 and r["amount"] == "1000000"
