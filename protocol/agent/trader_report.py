@@ -122,9 +122,84 @@ def summary(rs):
     return s
 
 
-def to_md(rs, title):
+def pnl(records):
+    """Итог торговли за период журнала, в uaxm.
+
+    Сейф оценивается в AXM: AXM на счёте, плюс AXM в своих открытых
+    заявках, плюс токены пар по цене пула на КОНЕЦ периода — и на начало,
+    и на конец. Так движение цены за час не выдаётся за прибыль: считается
+    только то, что изменили сделки. Расходы — сколько потерял кошелёк
+    агента (оплата модели и газ); если его баланса в журнале нет — сумма
+    оплат модели и комиссий сделок из журнала. Нет срезов рынка — `None`.
+    """
+    placed = {}
+    first, last = {}, {}
+    bal1 = []
+    wallet = []
+    paid = fees = tail = 0
+    for r in records:
+        k = r.get("kind")
+        if k == "placed" and r.get("input") == "token1":
+            placed[str(r.get("id"))] = int(r.get("amount") or 0)
+        elif k == "market":
+            name = r.get("pair") or "AXM/AUSD"
+            first.setdefault(name, r)
+            last[name] = r
+            bal1.append(int(r.get("bal1") or 0))
+        elif k == "wallet":
+            wallet.append(int(r.get("bal") or 0))
+            tail = 0
+        elif k == "sent":
+            fees += int(r.get("fee") or 0)
+        elif k == "decision":
+            v = (r.get("decision") or {}).get("verification") or {}
+            paid += int(v.get("paid") or 0)
+            tail += int(v.get("paid") or 0)
+    if not bal1:
+        return None
+
+    def locked(m):
+        return sum(placed.get(str(o), 0) for o in m.get("orders") or [])
+
+    def worth(n, name):
+        # Токен по цене конца: probe uaxm дают out токена.
+        m = last[name]
+        probe, out = int(m.get("probe") or 0), int(m.get("out") or 0)
+        return int(n) * probe // out if out else 0
+
+    start = bal1[0] + sum(locked(m) + worth(m.get("bal2") or 0, n)
+                          for n, m in first.items())
+    end = bal1[-1] + sum(locked(m) + worth(m.get("bal2") or 0, n)
+                         for n, m in last.items())
+    if len(wallet) >= 2:
+        # Вопрос модели после последнего среза кошелька ещё не виден в
+        # балансе: добавляем его оплату.
+        cost = wallet[0] - wallet[-1] + tail
+        how = "по балансу кошелька агента"
+    else:
+        cost, how = paid + fees, "оплата модели и комиссии сделок из журнала"
+    return {"start": start, "end": end, "trade": end - start,
+            "cost": cost, "cost_how": how, "net": end - start - cost,
+            "paid": paid, "fees": fees}
+
+
+def signed(n):
+    return ("+" if n > 0 else "−" if n < 0 else "") + human(abs(n))
+
+
+def pnl_text(p):
+    if not p:
+        return "Итог: в журнале нет срезов рынка, считать не из чего."
+    return (f"Итог периода: сейф {human(p['start'])} → {human(p['end'])} AXM "
+            f"(сделки {signed(p['trade'])} AXM), расходы агента "
+            f"{human(p['cost'])} AXM ({p['cost_how']}), "
+            f"чистый результат {signed(p['net'])} AXM. Токены оценены по "
+            "цене пула на конец периода.")
+
+
+def to_md(rs, title, p=None):
     s = summary(rs)
-    out = [f"# {title}", "",
+    out = [f"# {title}", "", pnl_text(p), "",
            f"Кругов: {s['rounds']}. Решения модели: ждать {s['hold']}, "
            f"заявка {s['place']}, обмен {s['swap']}, снятие {s['cancel']}. "
            f"Отвергнуто пределами: {s['rejected']}. Сделок в цепочке: "
@@ -169,10 +244,13 @@ margin:0 16px 12px 0}.k b{display:block;font-size:22px}.ok{color:#1a7f37}
 .no{color:#b42318}code{font-size:12px;word-break:break-all}"""
 
 
-def to_html(rs, title):
+def to_html(rs, title, p=None):
     s = summary(rs)
     esc = html.escape
-    kpi = [("Кругов", s["rounds"]), ("Сделок в цепочке", s["sent"]),
+    kpi = ([("Чистый результат", f"{signed(p['net'])} AXM"),
+            ("Сделки", f"{signed(p['trade'])} AXM"),
+            ("Расходы агента", f"{human(p['cost'])} AXM")] if p else []) + [
+           ("Кругов", s["rounds"]), ("Сделок в цепочке", s["sent"]),
            ("Отвергнуто пределами", s["rejected"]),
            ("Ответов подтверждено", f"{s['verified']} из {s['jobs']}"),
            ("Оплачено за инференс", f"{human(s['paid'])} AXM")]
@@ -219,6 +297,7 @@ def to_html(rs, title):
 решение принимает модель через реестр проверяемого инференса: агент сам
 платит за запрос, а проверяющие узлы подтверждают ответ. Решение исполняется,
 только если укладывается в пределы сейфа и цикла. Период: {esc(first)} — {esc(last)} МСК.</p>
+<p>{esc(pnl_text(p))}</p>
 <div>{"".join(f'<div class="k"><b>{esc(str(v))}</b>{esc(k)}</div>' for k, v in kpi)}</div>
 <table><tr><th>Время, МСК</th><th>Цена 1 AXM</th><th>Сейф (AXM / токен)</th>
 <th>Решение модели</th><th>Проверка ответа</th><th>Итог</th></tr>
@@ -233,8 +312,11 @@ def main():
     ap.add_argument("--md", action="store_true")
     ap.add_argument("--title", default="Торги ИИ-агента на споте Axiome")
     a = ap.parse_args()
-    rs = rounds(load(a.journal))
-    text = to_md(rs, a.title) if a.md else to_html(rs, a.title)
+    records = load(a.journal)
+    rs = rounds([r for r in records if r.get("kind") not in ("wallet",
+                                                              "placed")])
+    p = pnl(records)
+    text = to_md(rs, a.title, p) if a.md else to_html(rs, a.title, p)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             f.write(text)
