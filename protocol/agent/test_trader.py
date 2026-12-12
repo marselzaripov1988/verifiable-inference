@@ -48,6 +48,9 @@ class FakeLcd:
             return {"balance": str(self.bartr)}
         raise AssertionError(q)
 
+    def native_balance(self, address, denom):
+        return 14_000_000
+
     def balance(self, address, asset):
         if "cw20" in asset and asset["cw20"] == BARTR:
             return self.bartr
@@ -69,13 +72,17 @@ class FakeWallet:
         self.sent = []
         self.new_id = new_id
 
+    def address(self):
+        return "axm1agent"
+
     def send(self, msg, funds=None, contract=None):
         self.sent.append((contract, msg))
         ev = [{"type": "wasm", "attributes": [
             {"key": "_contract_address", "value": ORDERS},
             {"key": "action", "value": "place_native"},
             {"key": "order_id", "value": str(self.new_id)}]}]
-        return {"txhash": "AB", "tx": {"events": ev}}
+        return {"txhash": "AB", "tx": {"events": ev, "tx": {"auth_info": {
+            "fee": {"amount": [{"denom": "uaxm", "amount": "9100"}]}}}}}
 
 
 def cfg(tmp, **kw):
@@ -178,6 +185,14 @@ def main():
     check("заявка ушла в сейф", w.sent and w.sent[-1][0] == ACCOUNT
           and "place_order" in w.sent[-1][1]["trade"], w.sent)
     check("номер заявки сохранён", t.orders == {POOL: {7}}, t.orders)
+    j = journal(c)
+    check("в журнале сумма заявки", any(
+        r["kind"] == "placed" and r["id"] == 7 and r["amount"] == "1000000"
+        for r in j), j)
+    check("в журнале комиссия сделки", any(
+        r["kind"] == "sent" and r.get("fee") == 9100 for r in j), j)
+    check("в журнале баланс кошелька агента", any(
+        r["kind"] == "wallet" and r["bal"] == 14_000_000 for r in j), j)
 
     lcd.orders[7] = {"amount": "1000000", "input": "token1", "kind": "limit",
                      "min_output": "2100000", "expires": now + 100,
@@ -318,6 +333,31 @@ def main():
         {"key": "_contract_address", "value": "axm1other"},
         {"key": "order_id", "value": "5"}]}]}}
     check("чужое событие не номер", trader.order_ids_from_tx(res, ORDERS) == [])
+
+    # --- итог торговли в отчёте
+    import trader_report as rep
+    recs = [
+        {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
+         "out": 2000000, "bal1": 5000000, "bal2": 0, "orders": []},
+        {"kind": "wallet", "bal": 14000000},
+        {"kind": "decision", "decision": {"verification": {"paid": 10485}}},
+        {"kind": "placed", "id": 3, "input": "token1", "amount": "1000000"},
+        {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
+         "out": 2000000, "bal1": 4000000, "bal2": 0, "orders": [3]},
+        # заявка исполнилась: 1 AXM → 2.1 TOK; цена в конце 1 AXM = 2 TOK
+        {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
+         "out": 2000000, "bal1": 4000000, "bal2": 2100000, "orders": []},
+        {"kind": "wallet", "bal": 13960000},
+    ]
+    r = rep.pnl(recs)
+    check("итог: заявка в сейфе не убыток, исполнение +0.05",
+          r["start"] == 5000000 and r["end"] == 5050000
+          and r["trade"] == 50000, r)
+    check("итог: расходы по кошельку", r["cost"] == 40000
+          and r["net"] == 10000, r)
+    r2 = rep.pnl([x for x in recs if x["kind"] != "wallet"])
+    check("итог без кошелька: оплата модели", r2["cost"] == 10485, r2)
+    check("итог без рынка — нет", rep.pnl([]) is None)
 
     # --- настройки
     p = os.path.join(tmp, "cfg.json")

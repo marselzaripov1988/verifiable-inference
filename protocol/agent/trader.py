@@ -419,6 +419,16 @@ def order_ids_from_tx(result, orders_contract):
     return found
 
 
+def tx_fee(res):
+    """Комиссия сделки в uaxm из ответа цепочки (0, если её там нет)."""
+    try:
+        coins = res["tx"]["tx"]["auth_info"]["fee"]["amount"]
+    except (KeyError, TypeError):
+        return 0
+    return sum(int(c.get("amount", 0)) for c in coins
+               if c.get("denom") == "uaxm")
+
+
 def keeper_actions(lcd, market, cfg, orders, now, placed=None):
     """Что сделать со своими заявками: исполнить, снять или забыть.
     `placed` — {номер: когда поставлена}: по нему цикл снимает заявки
@@ -524,7 +534,7 @@ class Trader:
             return None
         res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
         self.journal("sent", why=why, pair=name, msg={"trade": msg},
-                     txhash=res.get("txhash"))
+                     txhash=res.get("txhash"), fee=tx_fee(res))
         if "place_order" in msg and pair:
             new = order_ids_from_tx(res, pair["orders"])
             if not new:
@@ -533,7 +543,17 @@ class Trader:
             self.orders[pair["pool"]].update(new)
             for oid in new:
                 self.placed[oid] = int(self.clock())
+                # Сколько лежит в заявке: отчёт считает это частью сейфа.
+                self.journal("placed", pair=name, id=oid,
+                             input=msg["place_order"]["input"],
+                             amount=msg["place_order"]["amount"])
         return res
+
+    def wallet_address(self):
+        if self.cfg.get("wallet_address"):
+            return self.cfg["wallet_address"]
+        addr = getattr(self.wallet, "address", None)
+        return addr() if callable(addr) else addr
 
     def snapshot(self, p):
         """Рынок и баланс пары: для запроса модели и для журнала."""
@@ -625,6 +645,15 @@ class Trader:
             self.journal("market", pair=p["name"], probe=x["probe1"],
                          out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
                          orders=sorted(self.orders[p["pool"]]))
+        # Кошелёк агента платит за модель и газ: по нему отчёт считает
+        # расходы.
+        addr = self.wallet_address()
+        if addr:
+            try:
+                self.journal("wallet", address=addr,
+                             bal=self.lcd.native_balance(addr, "uaxm"))
+            except Exception as e:  # noqa: BLE001 — отчёт, не торговля
+                log.warning("баланс кошелька: %s", e)
         text = self.prompt(snaps, shown)
         limit = int(self.cfg.get("max_prompt_chars") or 0)
         while limit and len(text) > limit and len(shown) > 1:
