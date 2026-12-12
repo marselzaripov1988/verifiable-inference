@@ -125,7 +125,7 @@ def main():
     check("цена вне коридора отвергнута", rejected(
         {"action": "place", "input": "token1", "amount": "1000000",
          "min_output": "100"}))
-    check("сумма больше предела отвергнута", rejected(
+    check("крупная сумма урезана, но цена вне коридора — отказ", rejected(
         {"action": "place", "input": "token1", "amount": "5000000",
          "min_output": "10000000"}))
     check("заявка с CW20 на входе отвергнута", rejected(
@@ -136,6 +136,23 @@ def main():
     check("лишняя заявка сверх предела", rejected(
         {"action": "place", "input": "token1", "amount": "100",
          "min_output": "200"}, orders=[1, 2, 3, 4]))
+    # Новый формат: размер в целых токенах, цена — наценка в процентах.
+    d = {"action": "place", "input": "token1", "size": "0.5",
+         "price_pct": "3"}
+    ok2 = trader.validate(d, c, m, set(), now)
+    check("size и price_pct считаются кодом", ok2["place_order"]["amount"]
+          == "500000" and ok2["place_order"]["min_output"] == "1030000", ok2)
+    d = {"action": "place", "input": "token1", "size": "5",
+         "price_pct": "50"}
+    ok3 = trader.validate(d, c, m, set(), now)
+    check("крупный размер урезан до предела, наценка — до коридора",
+          ok3["place_order"]["amount"] == "1000000" and
+          ok3["place_order"]["min_output"] == "2200000" and
+          "adjusted" in d, (ok3, d))
+    d = {"action": "swap", "input": "token2", "size": "100"}
+    ok4 = trader.validate(d, c, m, set(), now)
+    check("обмен токена2 урезан до эквивалента предела",
+          ok4["swap"]["amount"] == "2000000", ok4)
     sw = trader.validate({"action": "swap", "input": "token2",
                           "amount": "1000000"}, c, m, set(), now)
     check("обмен с защитой 1 %", sw["swap"]["min_output"] == "495000", sw)
@@ -260,13 +277,13 @@ def main():
 
     # --- длинный запрос урезается до предела, а не уходит в модель
     c["pairs_per_round"] = 0
-    c["max_prompt_chars"] = 1200
+    c["max_prompt_chars"] = 1700
     t5 = trader.Trader(c, lcd=lcd, model=FakeModel({"action": "hold"}),
                        wallet=w2, clock=lambda: now)
     t5.orders = {POOL: set(), POOL2: set()}
     t5.step()
     pr = t5.model.prompts[-1]
-    check("запрос урезан до предела", len(pr) <= 1200 and
+    check("запрос урезан до предела", len(pr) <= 1700 and
           pr.count("Пара AXM/") == 1, (len(pr), pr.count("Пара AXM/")))
     c["max_prompt_chars"] = 100
     t5.model.prompts.clear()
