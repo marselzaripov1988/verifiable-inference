@@ -82,6 +82,16 @@ DEFAULTS = {
     "max_prompt_chars": 3500,
     # Докупка BARTR для оплаты инференса.
     "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
+    # Часы, когда спрашивать модель, по UTC: "15:55-16:55". Вне окна цикл
+    # не платит за инференс, а только исполняет и снимает свои заявки и
+    # записывает цены — так заявка исполняется, когда бы цена ни дошла.
+    # None — модель спрашивается всегда.
+    "model_hours": None,
+    "keeper_interval": 300,        # круг вне окна модели, с
+    # Не спрашивать модель (и не платить), если ни одна показанная пара не
+    # сдвинулась хотя бы на столько с прошлого вопроса о ней. 0 — всегда.
+    "min_move_bps": 10,
+    "price_every": 600,            # как часто записывать цену в историю, с
     "state": "trader-state.json",
     "journal": "trader-journal.jsonl",
 }
@@ -91,6 +101,35 @@ PAIR_KEYS = ("pool", "orders", "token1", "token2")
 
 class TraderError(Exception):
     pass
+
+
+def in_hours(spec, now):
+    """`now` (unix, UTC) внутри окна "ЧЧ:ММ-ЧЧ:ММ"; окно может переходить
+    через полночь. Пустое окно — всегда."""
+    if not spec:
+        return True
+    try:
+        a, b = [int(x[:2]) * 60 + int(x[3:5]) for x in spec.split("-")]
+    except (ValueError, IndexError) as e:
+        raise TraderError(f"model_hours {spec!r}: нужно ЧЧ:ММ-ЧЧ:ММ") from e
+    m = int(now) // 60 % 1440
+    return a <= m < b if a <= b else (m >= a or m < b)
+
+
+def price_change(hist, now, out):
+    """Сдвиг цены по истории [[t, out2], ...]: (часов назад, процент,
+    сколько раз цена менялась). Берётся запись не моложе 18 ч (ближайшая к
+    суткам), иначе самая старая, если ей хотя бы час. Нет — `None`."""
+    if not hist or not out:
+        return None
+    old = [h for h in hist if now - h[0] >= 18 * 3600]
+    base = old[-1] if old else hist[0]
+    if now - base[0] < 3600 or not base[1]:
+        return None
+    since = [h[1] for h in hist if h[0] >= base[0]] + [out]
+    moves = sum(1 for x, y in zip(since, since[1:]) if x != y)
+    pct = (int(out) - int(base[1])) * 100 / int(base[1])
+    return (now - base[0]) // 3600, pct, moves
 
 
 def pair_configs(cfg):
@@ -206,7 +245,7 @@ PROMPT_PAIR = """
 - за {probe1_h} {sym1} ({probe1} мин. ед.): {out2_h} {sym2} ({out2} мин. ед.)
 - за {probe2_h} {sym2} ({probe2} мин. ед.): {out1_h} {sym1} ({out1} мин. ед.)
 Баланс сейфа: {bal1_h} {sym1} ({bal1}), {bal2_h} {sym2} ({bal2}).
-Открытые заявки: {orders}
+{change}Открытые заявки: {orders}
 amount — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже если на балансе
 больше: крупнее предела решение отвергается целиком.
 Лимитную заявку можно ставить только с {sym1} на входе (input token1).
@@ -492,6 +531,10 @@ class Trader:
         self.clock = clock
         state = self._load_state()
         self.cursor = int(state.get("cursor", 0))
+        #: пара → [[t, out2], ...] за двое суток: сдвиг цены для модели.
+        self.prices = state.get("prices") or {}
+        #: пара → out2, когда о ней последний раз спрашивали модель.
+        self.asked = state.get("asked") or {}
         #: номер заявки → когда поставлена (для снятия по сроку).
         self.placed = {int(k): int(v)
                        for k, v in (state.get("placed") or {}).items()}
@@ -517,6 +560,8 @@ class Trader:
             json.dump({"orders": {k: sorted(v)
                                   for k, v in self.orders.items()},
                        "cursor": self.cursor,
+                       "prices": self.prices,
+                       "asked": self.asked,
                        "placed": {str(k): v for k, v in self.placed.items()
                                   if any(k in o for o in
                                          self.orders.values())}}, f)
@@ -582,6 +627,24 @@ class Trader:
                 if self.orders[p["pool"]] and p not in window]
         return busy + window
 
+    def record_price(self, p, out, now):
+        hist = self.prices.setdefault(p["name"], [])
+        if hist and now - hist[-1][0] < int(self.cfg.get("price_every") or 0):
+            return
+        hist.append([int(now), int(out)])
+        while hist and now - hist[0][0] > 48 * 3600:
+            hist.pop(0)
+
+    def change_text(self, p, out):
+        c = price_change(self.prices.get(p["name"]), int(self.clock()), out)
+        if not c:
+            return ""
+        h, pct, moves = c
+        if not moves:
+            return f"За {h} ч цена не менялась ни разу: в пуле нет сделок.\n"
+        return (f"За {h} ч цена изменилась на {pct:+.2f} %, "
+                f"менялась {moves} раз.\n")
+
     def orders_text(self, p):
         own = sorted(self.orders[p["pool"]])
         if not own:
@@ -609,6 +672,7 @@ class Trader:
                 bal1=x["bal1"], bal1_h=human(x["bal1"]),
                 bal2=x["bal2"], bal2_h=human(x["bal2"]),
                 orders=self.orders_text(p),
+                change=self.change_text(p, x["out2"]),
                 max_trade=p["max_trade"], max_trade_h=human(p["max_trade"])))
         sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
         parts.append(PROMPT_TAIL.format(
@@ -631,18 +695,32 @@ class Trader:
 
     def step(self):
         now = int(self.clock())
+        acted = False
         # 1–2. свои заявки в каждой паре
         for p in self.pairs:
             own = self.orders[p["pool"]]
             msgs, gone = keeper_actions(self.lcd, self.markets[p["name"]], p,
                                         own, now, self.placed)
             for oid in gone:
+                acted = True
                 own.discard(oid)
                 self.journal("order_gone", pair=p["name"], id=oid)
             for m in msgs:
+                acted = True
                 self.send(m, "keeper", p)
                 if not self.cfg["dry_run"]:
                     own.discard(next(iter(m.values()))["id"])
+        if not in_hours(self.cfg.get("model_hours"), now):
+            # Вне окна модели: только свои заявки (выше) и история цен.
+            for p in self.pairs:
+                try:
+                    self.record_price(
+                        p, self.markets[p["name"]].quote(
+                            "token1", int(p.get("probe1", 1000000))), now)
+                except Exception as e:  # noqa: BLE001 — цена подождёт
+                    log.warning("цена %s: %s", p["name"], e)
+            self._save_state()
+            return
         # 3. BARTR на инференс
         m = topup_bartr(self.lcd, self.cfg)
         if m:
@@ -656,6 +734,7 @@ class Trader:
         for p in shown:
             x = self.snapshot(p)
             snaps[p["name"]] = x
+            self.record_price(p, x["out2"], now)
             self.journal("market", pair=p["name"], probe=x["probe1"],
                          out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
                          orders=sorted(self.orders[p["pool"]]))
@@ -680,6 +759,20 @@ class Trader:
                          f"длиннее предела {limit}: вопрос модели не задан")
             self._save_state()
             return
+        bps = int(self.cfg.get("min_move_bps") or 0)
+        if bps and not acted and all(
+                self.asked.get(p["name"]) and abs(
+                    snaps[p["name"]]["out2"] - self.asked[p["name"]]
+                ) * 10000 < bps * self.asked[p["name"]]
+                for p in shown):
+            # Цены те же, что при прошлом вопросе: ответ был бы тем же, а
+            # вопрос стоит денег.
+            self.journal("skip", reason="цены показанных пар не сдвинулись "
+                         f"на {bps / 100:g} % с прошлого вопроса модели")
+            self._save_state()
+            return
+        for p in shown:
+            self.asked[p["name"]] = snaps[p["name"]]["out2"]
         decision = self.model.decide(text)
         self.journal("decision", decision=decision)
         m = pair = None
@@ -705,7 +798,9 @@ class Trader:
                 self.journal("error", text=str(e)[:400])
             if once:
                 return
-            time.sleep(int(self.cfg["interval"]))
+            inside = in_hours(self.cfg.get("model_hours"), self.clock())
+            time.sleep(int(self.cfg["interval"] if inside
+                           else self.cfg.get("keeper_interval") or 300))
 
 
 def make_wallet(cfg):
