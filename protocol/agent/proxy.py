@@ -112,6 +112,11 @@ class Config:
         self.node = env.get("NODE", "https://api-chain.axiomechain.org")
         self.chain_id = env.get("CHAIN_ID", "axiome-3")
         self.gas_prices = env.get("GAS_PRICES", "0.0025uaxm")
+        #: Сколько ждать, пока оплата задания попадёт в блок, с. В декабре
+        #: 2026 axiome-3 включал сделки в блок за 2–5 минут, а 90 с
+        #: хватало не всегда: прокси отвечал 502, хотя оплата позже
+        #: проходила и задание висело без вопроса.
+        self.tx_wait = int(env.get("TX_WAIT", "600"))
         self.home = env.get("AXMD_HOME") or None
         self.keyring = env.get("KEYRING_BACKEND", "test")
         #: Цена задания узлу, uaxm. Доля проверяющих — сверху, по цепочке.
@@ -731,10 +736,11 @@ def make_sender(cfg, key):
         return wallet.Wallet(cfg.contract, key, rest=cfg.rest,
                              chain_id=cfg.chain_id,
                              gas_prices=cfg.gas_prices,
-                             hrp=cfg.contract.split("1", 1)[0])
+                             hrp=cfg.contract.split("1", 1)[0],
+                             wait=cfg.tx_wait)
     return tx.Axmd(cfg.contract, cfg.key, chain_id=cfg.chain_id,
                    node=cfg.node, home=cfg.home, keyring=cfg.keyring,
-                   gas_prices=cfg.gas_prices)
+                   gas_prices=cfg.gas_prices, wait=cfg.tx_wait)
 
 
 def main(server_factory=None, prompt_server_factory=http.server.ThreadingHTTPServer):
