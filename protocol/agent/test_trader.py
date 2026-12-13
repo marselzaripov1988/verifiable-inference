@@ -91,7 +91,7 @@ def cfg(tmp, **kw):
              token1={"native": "uaxm"}, token2={"cw20": "axm1tok"},
              symbols=["AXM", "TOK"],
              state=os.path.join(tmp, "s.json"),
-             journal=os.path.join(tmp, "j.jsonl"))
+             journal=os.path.join(tmp, "j.jsonl"), min_move_bps=0)
     c.update(kw)
     return c
 
@@ -341,6 +341,55 @@ def main():
         {"key": "_contract_address", "value": "axm1other"},
         {"key": "order_id", "value": "5"}]}]}}
     check("чужое событие не номер", trader.order_ids_from_tx(res, ORDERS) == [])
+
+    # --- окно модели и круглосуточное исполнение
+    check("окно модели", trader.in_hours("15:55-16:55", 16 * 3600)
+          and not trader.in_hours("15:55-16:55", 17 * 3600)
+          and trader.in_hours("23:00-01:00", 30 * 60)
+          and trader.in_hours(None, 0))
+    tmp3 = tempfile.mkdtemp()
+    c3 = cfg(tmp3, dry_run=False, model_hours="10:00-11:00",
+             price_every=600)
+    m3 = FakeModel({"action": "hold"})
+    w3 = FakeWallet()
+    clock = [86400 * 3 + 12 * 3600]          # 12:00 UTC — вне окна
+    t3 = trader.Trader(c3, lcd=lcd, model=m3, wallet=w3,
+                       clock=lambda: clock[0])
+    t3.orders[POOL].add(9)
+    t3.placed[9] = clock[0]
+    lcd.orders[9] = {"amount": "1000000", "input": "token1", "kind": "limit",
+                     "min_output": "1900000", "expires": 0, "owner": ACCOUNT}
+    t3.step()
+    check("вне окна: модель не спрошена", not m3.prompts, m3.prompts)
+    check("вне окна: своя заявка исполнена", w3.sent and w3.sent[0][1] == {
+        "trade": {"execute_order": {"pool": POOL, "id": 9}}}, w3.sent)
+    check("вне окна: цена записана", len(t3.prices.get("AXM/TOK", [])) == 1,
+          t3.prices)
+    del lcd.orders[9]
+    # сутки истории: цена не менялась → модель видит, что пул мёртв
+    for i in range(20):                      # до 08:00 следующего дня
+        clock[0] += 3600
+        t3.step()
+    clock[0] = 86400 * 4 + 10 * 3600 + 60   # окно
+    t3.step()
+    check("в окне: модель спрошена", len(m3.prompts) == 1)
+    check("в запросе: цена не менялась сутки",
+          "цена не менялась ни разу" in m3.prompts[-1], m3.prompts[-1][:600])
+    # то же без сдвига цены: второй вопрос не задаётся
+    t3.cfg["min_move_bps"] = 10
+    clock[0] += 60
+    t3.step()
+    check("цена не сдвинулась: вопрос не задан", len(m3.prompts) == 1
+          and journal(c3)[-1]["kind"] == "skip", journal(c3)[-1])
+    lcd.rate = 2.1
+    clock[0] += 60
+    t3.step()
+    check("цена сдвинулась: вопрос задан", len(m3.prompts) == 2)
+    check("в запросе: сдвиг цены", "+5.00 %" in m3.prompts[-1],
+          m3.prompts[-1][:600])
+    lcd.rate = 2.0
+    check("сдвиг цены: нет истории — нет строки",
+          trader.price_change([], 0, 1) is None)
 
     # --- итог торговли в отчёте
     import trader_report as rep
