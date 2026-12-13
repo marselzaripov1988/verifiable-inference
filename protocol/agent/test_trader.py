@@ -366,6 +366,17 @@ def main():
     r2 = rep.pnl([x for x in recs if x["kind"] != "wallet"])
     check("итог без кошелька: оплата модели", r2["cost"] == 10485, r2)
     check("итог без рынка — нет", rep.pnl([]) is None)
+    old = [
+        {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
+         "out": 2000000, "bal1": 5000000, "bal2": 0, "orders": []},
+        {"kind": "sent", "pair": "AXM/TOK", "msg": {"trade": {"place_order": {
+            "input": "token1", "amount": "1000000"}}}},
+        {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
+         "out": 2000000, "bal1": 4000000, "bal2": 0, "orders": [2]},
+    ]
+    r3 = rep.pnl(old)
+    check("журнал без placed: заявка остаётся в сейфе",
+          r3["end"] == 5000000 and r3["trade"] == 0, r3)
 
     # --- настройки
     p = os.path.join(tmp, "cfg.json")

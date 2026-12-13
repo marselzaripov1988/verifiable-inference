@@ -133,6 +133,7 @@ def pnl(records):
     оплат модели и комиссий сделок из журнала. Нет срезов рынка — `None`.
     """
     placed = {}
+    pending = {}
     first, last = {}, {}
     bal1 = []
     wallet = []
@@ -141,8 +142,17 @@ def pnl(records):
         k = r.get("kind")
         if k == "placed" and r.get("input") == "token1":
             placed[str(r.get("id"))] = int(r.get("amount") or 0)
+            q = pending.get(r.get("pair"))
+            if q:
+                q.pop(0)
         elif k == "market":
             name = r.get("pair") or "AXM/AUSD"
+            # Журнал до записей `placed`: номер новой заявки впервые виден
+            # в срезе рынка, сумма — в отправленной заявке этой пары.
+            for o in r.get("orders") or []:
+                q = pending.get(name)
+                if str(o) not in placed and q:
+                    placed[str(o)] = q.pop(0)
             first.setdefault(name, r)
             last[name] = r
             bal1.append(int(r.get("bal1") or 0))
@@ -151,6 +161,10 @@ def pnl(records):
             tail = 0
         elif k == "sent":
             fees += int(r.get("fee") or 0)
+            po = ((r.get("msg") or {}).get("trade") or {}).get("place_order")
+            if po and po.get("input") == "token1":
+                pending.setdefault(r.get("pair"), []).append(
+                    int(po.get("amount") or 0))
         elif k == "decision":
             v = (r.get("decision") or {}).get("verification") or {}
             paid += int(v.get("paid") or 0)
