@@ -42,9 +42,7 @@ import re
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
-from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,19 +80,6 @@ DEFAULTS = {
     # токенов, из них до 2048 на ответ; русский текст — около 2,5 символа
     # на токен. Длиннее — узел получает 400 и задание пропадает оплаченным.
     "max_prompt_chars": 3500,
-    # Экономия на модели: вопрос стоит денег (оплата задания и газ), поэтому
-    # круг без движения рынка модель не спрашивает. Вопрос задаётся, если
-    # цена хоть одной показанной пары сдвинулась от прошлого вопроса на
-    # min_move_bps и больше, если пару ещё не спрашивали, или если с прошлого
-    # вопроса прошло max_quiet_s. min_move_bps 0 — спрашивать каждый круг.
-    "min_move_bps": 0,
-    "max_quiet_s": 1800,
-    # История цены каждой пары для запроса модели (изменение за час и сутки),
-    # сколько хранить, с.
-    "history_s": 2 * 86400,
-    # Живость пула — сделок с пулом за сутки — в запросе модели. Перечитывать
-    # не чаще, чем раз в activity_ttl_s; 0 — не показывать.
-    "activity_ttl_s": 3600,
     # Докупка BARTR для оплаты инференса.
     "bartr": None,                 # {"token", "pool", "min", "buy_axm"}
     "state": "trader-state.json",
@@ -178,23 +163,6 @@ class Lcd:
         d = self.smart(asset["cw20"], {"balance": {"address": address}})
         return int(d.get("balance", 0))
 
-    def pool_activity(self, pool, since, limit=100):
-        """Сколько успешных сделок с пулом после `since` (unix-время), по
-        индексу транзакций. Больше `limit` не считаем: (число, обрезано ли)."""
-        q = urllib.parse.quote(f"wasm._contract_address='{pool}'")
-        d = self._get(f"/cosmos/tx/v1beta1/txs?query={q}"
-                      f"&order_by=ORDER_BY_DESC&pagination.limit={limit}")
-        n = 0
-        for t in d.get("tx_responses") or []:
-            ts = str(t.get("timestamp", "")).replace("Z", "+00:00")
-            try:
-                when = datetime.fromisoformat(ts).timestamp()
-            except ValueError:
-                continue
-            if int(t.get("code", 0)) == 0 and when > since:
-                n += 1
-        return n, n >= limit
-
 
 def _first_amount(d):
     """Ответ пула на запрос цены: `{"token2_amount": "…"}` или похожее.
@@ -238,7 +206,7 @@ PROMPT_PAIR = """
 - за {probe1_h} {sym1} ({probe1} мин. ед.): {out2_h} {sym2} ({out2} мин. ед.)
 - за {probe2_h} {sym2} ({probe2} мин. ед.): {out1_h} {sym1} ({out1} мин. ед.)
 Баланс сейфа: {bal1_h} {sym1} ({bal1}), {bal2_h} {sym2} ({bal2}).
-{trend}Открытые заявки: {orders}
+Открытые заявки: {orders}
 amount — НЕ БОЛЬШЕ {max_trade} ({max_trade_h} {sym1}), даже если на балансе
 больше: крупнее предела решение отвергается целиком.
 Лимитную заявку можно ставить только с {sym1} на входе (input token1).
@@ -534,15 +502,6 @@ class Trader:
         #: pool → номера своих заявок.
         self.orders = {p["pool"]: set(saved.get(p["pool"], []))
                        for p in self.pairs}
-        #: пара → [[время, сколько token2 за probe1], ...]: изменение цены
-        #: в запросе модели.
-        self.history = {k: [list(x) for x in v]
-                        for k, v in (state.get("history") or {}).items()}
-        #: пара → цена при прошлом вопросе модели; когда был этот вопрос.
-        self.last_asked = dict(state.get("last_asked") or {})
-        self.last_ask_t = int(state.get("last_ask_t", 0))
-        #: пара → (когда прочитано, сделок за сутки, больше предела ли).
-        self.activity = {}
 
     # состояние и журнал
     def _load_state(self):
@@ -560,10 +519,7 @@ class Trader:
                        "cursor": self.cursor,
                        "placed": {str(k): v for k, v in self.placed.items()
                                   if any(k in o for o in
-                                         self.orders.values())},
-                       "history": self.history,
-                       "last_asked": self.last_asked,
-                       "last_ask_t": self.last_ask_t}, f)
+                                         self.orders.values())}}, f)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -637,82 +593,6 @@ class Trader:
                      "(можно cancel или действие в другой паре)")
         return text
 
-    # история цены и живость пула -------------------------------------------
-    def remember(self, p, x, now):
-        """Цена пары в историю; старше history_s — долой."""
-        h = self.history.setdefault(p["name"], [])
-        h.append([int(now), int(x["out2"])])
-        keep = int(self.cfg.get("history_s") or 0)
-        if keep:
-            h[:] = [r for r in h if r[0] >= now - keep]
-        del h[:-500]
-
-    def price_ago(self, p, now, seconds):
-        """Цена не позже чем `seconds` назад, но не старше 1.5 такого срока:
-        иначе (перерыв между вечерами) «за час» было бы неправдой."""
-        best = None
-        for t, out in self.history.get(p["name"], []):
-            if now - seconds * 1.5 <= t <= now - seconds:
-                best = out
-        return best
-
-    def refresh_activity(self, pairs, now):
-        ttl = int(self.cfg.get("activity_ttl_s") or 0)
-        fn = getattr(self.lcd, "pool_activity", None)
-        if not ttl or fn is None:
-            return
-        for p in pairs:
-            got = self.activity.get(p["name"])
-            if got and now - got[0] < ttl:
-                continue
-            try:
-                n, capped = fn(p["pool"], now - 86400)
-            except Exception as e:  # noqa: BLE001 — подсказка, не торговля
-                log.warning("живость пула %s: %s", p["name"], e)
-                continue
-            self.activity[p["name"]] = (now, n, capped)
-
-    def trend_text(self, p, x, now):
-        """Строка запроса: изменение цены и сделки с пулом. Пусто — нет
-        данных."""
-        sym1 = (p.get("symbols") or ["TOKEN1"])[0]
-        parts = []
-        for label, sec in (("за 1 ч", 3600), ("за 24 ч", 86400)):
-            old = self.price_ago(p, now, sec)
-            if old:
-                pct = (int(x["out2"]) - old) * 100 / old
-                parts.append(f"{label} {pct:+.1f} %")
-        line = ""
-        if parts:
-            line += (f"Цена {sym1} в этом пуле: " + ", ".join(parts) + ".\n")
-        act = self.activity.get(p["name"])
-        if act:
-            _, n, capped = act
-            line += f"Сделок с пулом за сутки: {n}{'+' if capped else ''}"
-            line += (" — пул стоит, заявка в нём вряд ли исполнится.\n"
-                     if n == 0 else ".\n")
-        return line
-
-    def worth_asking(self, shown, snaps, now):
-        """(спрашивать ли модель, почему). Вопрос платный: без движения
-        рынка и до max_quiet_s — не спрашиваем."""
-        bps = int(self.cfg.get("min_move_bps") or 0)
-        if not bps:
-            return True, "каждый круг"
-        quiet = int(self.cfg.get("max_quiet_s") or 0)
-        if quiet and now - self.last_ask_t >= quiet:
-            return True, f"не спрашивали {now - self.last_ask_t} с"
-        for p in shown:
-            prev = self.last_asked.get(p["name"])
-            cur = int(snaps[p["name"]]["out2"])
-            if not prev:
-                return True, f"{p['name']}: прежней цены нет"
-            move = abs(cur - prev) * 10000 // prev
-            if move >= bps:
-                return True, f"{p['name']}: цена сдвинулась на {move / 100:g} %"
-        return False, (f"рынок не сдвинулся на {bps / 100:g} % "
-                       f"с прошлого вопроса")
-
     def prompt(self, snaps=None, pairs=None):
         pairs = pairs or self.pairs
         snaps = snaps or {p["name"]: self.snapshot(p) for p in pairs}
@@ -728,7 +608,6 @@ class Trader:
                 out1=x["out1"], out1_h=human(x["out1"]),
                 bal1=x["bal1"], bal1_h=human(x["bal1"]),
                 bal2=x["bal2"], bal2_h=human(x["bal2"]),
-                trend=self.trend_text(p, x, int(self.clock())),
                 orders=self.orders_text(p),
                 max_trade=p["max_trade"], max_trade_h=human(p["max_trade"])))
         sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
@@ -777,7 +656,6 @@ class Trader:
         for p in shown:
             x = self.snapshot(p)
             snaps[p["name"]] = x
-            self.remember(p, x, now)
             self.journal("market", pair=p["name"], probe=x["probe1"],
                          out=x["out2"], bal1=x["bal1"], bal2=x["bal2"],
                          orders=sorted(self.orders[p["pool"]]))
@@ -790,12 +668,6 @@ class Trader:
                              bal=self.lcd.native_balance(addr, "uaxm"))
             except Exception as e:  # noqa: BLE001 — отчёт, не торговля
                 log.warning("баланс кошелька: %s", e)
-        ask, why = self.worth_asking(shown, snaps, now)
-        if not ask:
-            self.journal("skip", reason=why)
-            self._save_state()
-            return
-        self.refresh_activity(shown, now)
         text = self.prompt(snaps, shown)
         limit = int(self.cfg.get("max_prompt_chars") or 0)
         while limit and len(text) > limit and len(shown) > 1:
@@ -808,10 +680,6 @@ class Trader:
                          f"длиннее предела {limit}: вопрос модели не задан")
             self._save_state()
             return
-        # Вопрос платный при любом ответе: с этой цены и отсчитываем.
-        self.last_ask_t = now
-        for p in shown:
-            self.last_asked[p["name"]] = int(snaps[p["name"]]["out2"])
         decision = self.model.decide(text)
         self.journal("decision", decision=decision)
         m = pair = None

@@ -377,66 +377,6 @@ def main():
     r3 = rep.pnl(old)
     check("журнал без placed: заявка остаётся в сейфе",
           r3["end"] == 5000000 and r3["trade"] == 0, r3)
-    mk = {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
-          "out": 2000000, "bal1": 5000000, "bal2": 0, "orders": []}
-    rs = rep.rounds([dict(mk, t=1), {"t": 1, "kind": "skip", "reason": "x"},
-                     dict(mk, t=2), {"t": 2, "kind": "skip", "reason": "y"},
-                     dict(mk, t=3), {"t": 3, "kind": "decision",
-                                     "decision": {"action": "hold"}}])
-    check("пропуски — отдельные круги", len(rs) == 3 and
-          rep.summary(rs)["skipped"] == 2 and "не спрашивали" in
-          rep.to_md(rs, "t"), [list(r) for r in rs])
-
-    # --- экономия: без движения рынка модель не спрашивают
-    tmp4 = tempfile.mkdtemp()
-    glcd = FakeLcd()
-    clock = [now]
-    gm = FakeModel({"action": "hold"})
-    cg = cfg(tmp4, min_move_bps=50, max_quiet_s=1800, activity_ttl_s=0)
-    tg = trader.Trader(cg, lcd=glcd, model=gm, wallet=FakeWallet(),
-                       clock=lambda: clock[0])
-    tg.step()
-    check("первый круг спрашивает модель", len(gm.prompts) == 1, gm.prompts)
-    clock[0] += 300
-    tg.step()
-    kinds = [r["kind"] for r in journal(cg)]
-    check("цена стоит — вопрос не задан", len(gm.prompts) == 1
-          and kinds[-1] == "skip", kinds[-3:])
-    glcd.rate = 2.02                      # +1 %
-    clock[0] += 300
-    tg.step()
-    check("цена сдвинулась на 1 % — спрашивает", len(gm.prompts) == 2)
-    clock[0] += 1900
-    tg.step()
-    check("долго не спрашивали — спрашивает", len(gm.prompts) == 3)
-    tg2 = trader.Trader(cg, lcd=glcd, model=gm, wallet=FakeWallet(),
-                        clock=lambda: clock[0])
-    check("цена прошлого вопроса сохраняется", tg2.last_asked ==
-          tg.last_asked and tg2.last_ask_t == clock[0], tg2.last_asked)
-    check("min_move_bps 0 — каждый круг", trader.Trader(
-        cfg(tmp4, state=os.path.join(tmp4, "s2.json")), lcd=glcd, model=gm,
-        clock=lambda: clock[0]).worth_asking([], {}, clock[0])[0])
-
-    # --- в запросе: изменение цены и живость пула
-    class ActiveLcd(FakeLcd):
-        def pool_activity(self, pool, since):
-            return 0, False
-
-    tmp5 = tempfile.mkdtemp()
-    alcd = ActiveLcd(rate=2.0)
-    tm = FakeModel({"action": "hold"})
-    ct = cfg(tmp5, activity_ttl_s=3600)
-    tt = trader.Trader(ct, lcd=alcd, model=tm, clock=lambda: now)
-    tt.history = {"AXM/TOK": [[now - 3700, 1980000], [now - 90000, 2100000]]}
-    tt.step()
-    pr = tm.prompts[-1]
-    check("изменение цены за час и сутки", "за 1 ч +1.0 %" in pr and
-          "за 24 ч -4.8 %" in pr, pr[:600])
-    check("пул без сделок помечен", "Сделок с пулом за сутки: 0 — пул стоит"
-          in pr, pr[:600])
-    tt.history = {"AXM/TOK": [[now - 40 * 3600, 1500000]]}
-    check("старая точка не выдаётся за «24 ч»",
-          tt.price_ago(tt.pairs[0], now, 86400) is None)
 
     # --- настройки
     p = os.path.join(tmp, "cfg.json")
