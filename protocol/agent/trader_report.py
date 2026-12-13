@@ -101,7 +101,7 @@ def describe(msg):
 def summary(rs):
     s = {"rounds": len(rs), "hold": 0, "place": 0, "swap": 0, "cancel": 0,
          "rejected": 0, "sent": 0, "dry": 0, "errors": 0, "paid": 0,
-         "verified": 0, "jobs": 0}
+         "verified": 0, "jobs": 0, "skipped": 0}
     for r in rs:
         d = r.get("decision") or {}
         a = d.get("action")
@@ -119,6 +119,7 @@ def summary(rs):
             s["sent"] += e.get("kind") == "sent"
             s["dry"] += e.get("kind") == "dry_run"
             s["errors"] += e.get("kind") == "error"
+            s["skipped"] += e.get("kind") == "skip"
     return s
 
 
@@ -219,7 +220,8 @@ def to_md(rs, title, p=None):
            f"Отвергнуто пределами: {s['rejected']}. Сделок в цепочке: "
            f"{s['sent']}, без отправки: {s['dry']}. Ответов модели с "
            f"подтверждением проверяющих: {s['verified']} из {s['jobs']}, "
-           f"оплачено {human(s['paid'])} AXM.", "",
+           f"оплачено {human(s['paid'])} AXM. Кругов без вопроса модели "
+           f"(цены не сдвинулись): {s['skipped']}.", "",
            "| Время | Цена 1 AXM | Сейф (AXM / токен) | Решение модели | Проверка | Итог |",
            "|---|---|---|---|---|---|"]
     for r in rs:
@@ -242,6 +244,8 @@ def to_md(rs, title, p=None):
                 res.append(("отправлено " if k == "sent" else "без отправки ")
                            + describe(e.get("msg"))
                            + (f" ({e['txhash']})" if e.get("txhash") else ""))
+            elif k == "skip":
+                res.append("модель не спрошена: " + str(e.get("reason")))
             elif k in ("error", "warn", "order_gone"):
                 res.append(f"{k}: {e.get('text') or e.get('id')}")
         cells = [when(r["t"]), price, safe, dec, ver, "; ".join(res)]
@@ -284,6 +288,8 @@ def to_html(rs, title, p=None):
                       if e.get("txhash") else "")
                 res.append(f'<span class="ok">{"отправлено" if k == "sent" else "без отправки"}:'
                            f"</span> {esc(describe(e.get('msg')))}{tx}")
+            elif k == "skip":
+                res.append("модель не спрошена: " + esc(str(e.get("reason"))))
             elif k in ("error", "warn", "order_gone"):
                 res.append(f"{esc(k)}: {esc(str(e.get('text') or e.get('id')))}")
         ver = ""
