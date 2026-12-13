@@ -91,7 +91,8 @@ def cfg(tmp, **kw):
              token1={"native": "uaxm"}, token2={"cw20": "axm1tok"},
              symbols=["AXM", "TOK"],
              state=os.path.join(tmp, "s.json"),
-             journal=os.path.join(tmp, "j.jsonl"), min_move_bps=0)
+             journal=os.path.join(tmp, "j.jsonl"), min_move_bps=0,
+             options=False)
     c.update(kw)
     return c
 
@@ -390,6 +391,68 @@ def main():
     lcd.rate = 2.0
     check("сдвиг цены: нет истории — нет строки",
           trader.price_change([], 0, 1) is None)
+
+    # --- выбор модели из готовых вариантов
+    tmp4 = tempfile.mkdtemp()
+    c4 = cfg(tmp4, dry_run=False, options=True, order_expiry=7200)
+    m4 = FakeModel({"action": "option", "id": 2, "reason": "x"})
+    w4 = FakeWallet(new_id=11)
+    clk = [86400 * 10]
+    t4 = trader.Trader(c4, lcd=lcd, model=m4, wallet=w4,
+                       clock=lambda: clk[0])
+    t4.step()
+    pr = m4.prompts[-1]
+    check("варианты без истории: +0.5 и +1 %", "1) AXM/TOK: заявка — продать "
+          "1 AXM на 0.5 %" in pr and "2) AXM/TOK: заявка — продать 0.5 AXM "
+          "на 1 %" in pr and "через 2 ч" in pr, pr)
+    po = w4.sent[-1][1]["trade"]["place_order"] if w4.sent else {}
+    check("вариант 2 → заявка 0.5 AXM на +1 %", po.get("amount") == "500000"
+          and po.get("min_output") == "1010000", po)
+    check("вариант в журнале как заявка", any(
+        r["kind"] == "decision" and r["decision"]["action"] == "place"
+        and r["decision"]["price_pct"] == "1" for r in journal(c4)))
+    # заявка на пределе → вариантов нет → модель не спрошена
+    lcd.orders[11] = {"amount": "500000", "input": "token1",
+                      "kind": "limit", "min_output": "9000000",
+                      "expires": 0, "owner": ACCOUNT}
+    n = len(m4.prompts)
+    clk[0] += 60
+    t4.step()
+    del lcd.orders[11]
+    check("заявка на пределе: вопрос не задан", len(m4.prompts) == n
+          and journal(c4)[-1]["kind"] == "skip", journal(c4)[-1])
+    # размах за сутки: цена доходила до 2.2 → наценки 5 % и 9 %
+    t4.orders[POOL].clear()
+    t4.prices["AXM/TOK"] = [[clk[0] - 20 * 3600, 2000000],
+                            [clk[0] - 10 * 3600, 2200000],
+                            [clk[0] - 5 * 3600, 2000000]]
+    m4.decision = {"action": "option", "id": 7}
+    clk[0] += 60
+    t4.step()
+    pr = m4.prompts[-1]
+    check("варианты по размаху: +5 % и +9 %", "на 5 % дороже" in pr
+          and "на 9 % дороже" in pr and "доходила до +10.00 %" in pr, pr)
+    check("нет такого варианта → hold", journal(c4)[-1]["kind"] in (
+        "decision", "skip") and not any(
+        r["kind"] == "sent" and r.get("t") == clk[0] for r in journal(c4)))
+    # пул стоит сутки → вариантов нет
+    t4.prices["AXM/TOK"] = [[clk[0] - 20 * 3600, 2000000],
+                            [clk[0] - 2 * 3600, 2000000]]
+    n = len(m4.prompts)
+    clk[0] += 60
+    t4.step()
+    check("пул стоит: вопрос не задан", len(m4.prompts) == n)
+
+    # --- аренда узлов в отчёте
+    import trader_report as rep0
+    rr = [{"kind": "market", "pair": "AXM/AUSD", "probe": 1000000,
+           "out": 800}, {"kind": "decision", "t": 0},
+          {"kind": "decision", "t": 3600}, {"kind": "decision", "t": 86400},
+          {"kind": "decision", "t": 86400 + 1800}]
+    rt = rep0.rent(rr, 1.4)
+    check("аренда: два вечера 1.25 + 0.75 ч, цена из AXM/AUSD",
+          abs(rt["hours"] - 2.0) < 1e-9 and rt["axm"] == 3_500_000_000, rt)
+    check("аренда не задана — нет", rep0.rent(rr, 0) is None)
 
     # --- итог торговли в отчёте
     import trader_report as rep
