@@ -62,7 +62,10 @@ DEFAULTS = {
     "model_url": "http://127.0.0.1:8080/v1/chat/completions",
     "model_token": "",
     "model_name": "verified",
-    "model_timeout": 600,
+    # Прокси ждёт оплату задания в блоке до TX_WAIT (600 с), потом ответ
+    # модели: запрос должен ждать дольше.
+    "model_timeout": 1500,
+    "tx_wait": 600,                # сделка сейфа в блоке, с
     "max_tokens": 400,
     # Пределы цикла. Сейф проверяет свои пределы сам, эти строже.
     "max_trade": "1000000",        # самая крупная заявка или обмен, мин. ед.
@@ -920,7 +923,8 @@ def make_wallet(cfg):
             key = bytes.fromhex(f.read().strip())
     return wallet.Wallet(cfg["account"], key, rest=cfg["rest"],
                          chain_id=cfg["chain_id"],
-                         gas_prices=cfg["gas_prices"])
+                         gas_prices=cfg["gas_prices"],
+                         wait=int(cfg.get("tx_wait") or 600))
 
 
 def main():
