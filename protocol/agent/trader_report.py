@@ -54,14 +54,17 @@ def rounds(records):
         k = r.get("kind")
         # Новый круг: первый срез рынка после решения (у круга по срезу
         # на каждую пару) или решение без среза в старом журнале.
-        if cur is None or ("decision" in cur and k in ("market",
-                                                       "decision")):
+        # Круг без вопроса модели (`skip`) тоже закончен.
+        done = cur is not None and ("decision" in cur or "skip" in cur)
+        if cur is None or (done and k in ("market", "decision", "skip")):
             cur = {"t": r["t"], "events": []}
             out.append(cur)
         if k == "market":
             cur.setdefault("markets", []).append(r)
         elif k == "decision":
             cur["decision"] = r.get("decision") or {}
+        elif k == "skip":
+            cur["skip"] = r.get("reason") or ""
         elif k == "rejected":
             cur["rejected"] = r.get("reason")
         else:
@@ -101,8 +104,9 @@ def describe(msg):
 def summary(rs):
     s = {"rounds": len(rs), "hold": 0, "place": 0, "swap": 0, "cancel": 0,
          "rejected": 0, "sent": 0, "dry": 0, "errors": 0, "paid": 0,
-         "verified": 0, "jobs": 0}
+         "verified": 0, "jobs": 0, "skipped": 0}
     for r in rs:
+        s["skipped"] += "skip" in r
         d = r.get("decision") or {}
         a = d.get("action")
         if a in s:
@@ -214,7 +218,8 @@ def pnl_text(p):
 def to_md(rs, title, p=None):
     s = summary(rs)
     out = [f"# {title}", "", pnl_text(p), "",
-           f"Кругов: {s['rounds']}. Решения модели: ждать {s['hold']}, "
+           f"Кругов: {s['rounds']}, из них без вопроса модели (рынок стоит): "
+           f"{s['skipped']}. Решения модели: ждать {s['hold']}, "
            f"заявка {s['place']}, обмен {s['swap']}, снятие {s['cancel']}. "
            f"Отвергнуто пределами: {s['rejected']}. Сделок в цепочке: "
            f"{s['sent']}, без отправки: {s['dry']}. Ответов модели с "
@@ -231,6 +236,8 @@ def to_md(rs, title, p=None):
             dec += f" [{d['pair']}]"
         if d.get("reason"):
             dec += f": {d['reason']}"
+        if "skip" in r:
+            dec = f"не спрашивали: {r['skip']}"
         ver = (f"задание №{v['job_id']}, {v.get('verdict') or v.get('state')}"
                if v.get("job_id") is not None else "")
         res = []
@@ -264,7 +271,9 @@ def to_html(rs, title, p=None):
     kpi = ([("Чистый результат", f"{signed(p['net'])} AXM"),
             ("Сделки", f"{signed(p['trade'])} AXM"),
             ("Расходы агента", f"{human(p['cost'])} AXM")] if p else []) + [
-           ("Кругов", s["rounds"]), ("Сделок в цепочке", s["sent"]),
+           ("Кругов", s["rounds"]),
+           ("Без вопроса модели (рынок стоит)", s["skipped"]),
+           ("Сделок в цепочке", s["sent"]),
            ("Отвергнуто пределами", s["rejected"]),
            ("Ответов подтверждено", f"{s['verified']} из {s['jobs']}"),
            ("Оплачено за инференс", f"{human(s['paid'])} AXM")]
@@ -297,6 +306,8 @@ def to_html(rs, title, p=None):
             dec += f" {esc(d['pair'])}"
         if d.get("reason"):
             dec += f"<br>{esc(d['reason'])}"
+        if "skip" in r:
+            dec = f"<i>не спрашивали</i><br>{esc(r['skip'])}"
         rows.append("<tr>" + "".join(f"<td>{c}</td>" for c in [
             esc(when(r["t"])),
             esc(price).replace("\n", "<br>"),
