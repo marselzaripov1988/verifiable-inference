@@ -953,6 +953,15 @@ def test_tekst_ischez():
             ok(29 in lp.state.get("unservable", []),
                f"на третий круг отмечено неподъёмным ({lp.state})")
             ok(REAL_TEXT_READY(lp, 30, job("open")), "текст есть — берётся")
+            denied = ["https://agent/x.txt: не прочитано: HTTP Error 403: "
+                      "Forbidden",
+                      "https://relay/x.txt: не прочитано: HTTP Error 401: "
+                      "Unauthorized"]
+            delivery.fetch_verified = lambda s, n, c: (None, None, denied)
+            ok(REAL_TEXT_READY(lp, 31, job("open")),
+               "отказ в доступе (текст дают лишь исполнителю) — берётся")
+            ok(31 not in lp.state.get("unservable", []),
+               "отказ в доступе не делает задание неподъёмным")
     finally:
         delivery.fetch_verified = saved
 
