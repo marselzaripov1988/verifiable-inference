@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Будильник без сети и без vast.ai: `python3 -m unittest test_budilnik`."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import budilnik
+import vecher
+
+T0 = 2_000_000_000
+
+
+class Tick(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.old = vecher.HOME
+        vecher.HOME = Path(self.d)
+        self.sig = os.path.join(self.d, "signal.json")
+        self.gate = os.path.join(self.d, "nodes-ready")
+        self.conf = {"budilnik": {"signal_file": self.sig,
+                                  "gate_file": self.gate}}
+        self.calls = []
+        self.rc_up = 0
+        self.logs = []
+        self.old_log = vecher.log
+        vecher.log = lambda name, msg: self.logs.append(msg)
+
+    def tearDown(self):
+        vecher.HOME = self.old
+        vecher.log = self.old_log
+
+    def run_(self, s, *args):
+        self.calls.append(args)
+        return self.rc_up if args[0] == "up" else 0
+
+    def signal(self, t, pairs):
+        with open(self.sig, "w") as f:
+            json.dump({"t": t, "pairs": pairs, "why": {}}, f)
+
+    def tick(self, t):
+        budilnik.tick(self.conf, clock=lambda: t, run=self.run_)
+
+    def test_no_signal_no_rent(self):
+        self.tick(T0)
+        self.signal(T0, [])
+        self.tick(T0)
+        self.signal(T0 - 3600, ["A"])            # устаревший сигнал
+        self.tick(T0)
+        self.assertEqual(self.calls, [])
+
+    def test_up_then_down_when_asked(self):
+        self.signal(T0, ["A"])
+        self.tick(T0)
+        self.assertEqual(self.calls, [("up",)])
+        self.assertTrue(os.path.exists(self.gate))
+        self.tick(T0 + 300)                       # сигнал ещё старый
+        self.assertEqual(self.calls, [("up",)])
+        self.signal(T0 + 600, [])                 # модель спросили
+        self.tick(T0 + 600)
+        self.assertEqual(self.calls, [("up",), ("down",)])
+        self.assertFalse(os.path.exists(self.gate))
+
+    def test_window_and_cap(self):
+        self.signal(T0, ["A"])
+        self.tick(T0)
+        self.signal(T0 + 25 * 60, ["A"])
+        self.tick(T0 + 25 * 60)                   # окно 25 мин прошло
+        self.assertEqual(self.calls[-1], ("down",))
+        st = budilnik.load()
+        st.update(up_at=T0, ready_at=0)
+        budilnik.save(st)
+        self.tick(T0 + 50 * 60)                   # страховка
+        self.assertEqual(self.calls[-1], ("down", "--no-drain"))
+
+    def test_limits(self):
+        self.signal(T0, ["A"])
+        self.tick(T0)
+        self.signal(T0 + 600, [])
+        self.tick(T0 + 600)                       # сняты
+        self.signal(T0 + 3600, ["A"])
+        self.tick(T0 + 3600)                      # меньше 3 ч — ждём
+        self.tick(T0 + 3900)
+        self.assertEqual(self.calls.count(("up",)), 1)
+        self.assertEqual(sum("жду ещё" in m for m in self.logs), 1)
+        for k in (1, 2):                          # ещё два запуска
+            t = T0 + k * 3 * 3600 + 60
+            self.signal(t, ["A"])
+            self.tick(t)
+            self.signal(t + 300, [])
+            self.tick(t + 300)
+        t = T0 + 9 * 3600 + 120
+        self.signal(t, ["A"])
+        self.tick(t)                              # четвёртый за сутки — нет
+        self.assertEqual(self.calls.count(("up",)), 3)
+        t = T0 + 86400 + 60                       # сутки от первого прошли
+        self.signal(t, ["A"])
+        self.tick(t)
+        self.assertEqual(self.calls.count(("up",)), 4)
+
+    def test_failed_up_destroys_and_counts(self):
+        self.rc_up = 1
+        self.signal(T0, ["A"])
+        self.tick(T0)
+        self.assertEqual(self.calls, [("up",), ("down", "--no-drain")])
+        self.assertFalse(os.path.exists(self.gate))
+        st = budilnik.load()
+        self.assertNotIn("up_at", st)
+        self.assertEqual(st["starts"], [T0])
+
+
+if __name__ == "__main__":
+    unittest.main()

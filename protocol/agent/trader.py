@@ -91,6 +91,14 @@ DEFAULTS = {
     # None — модель спрашивается всегда.
     "model_hours": None,
     "keeper_interval": 300,        # круг вне окна модели, с
+    # Видеокарты по сигналу вместо часов. signal_file — сюда каждый круг
+    # пишется, о каких парах есть что решать (есть варианты и цена ушла
+    # с прошлого вопроса на min_move_bps); будильник поднимает узлы по
+    # нему. model_gate — файл «узлы готовы»: пока его нет (или он старше
+    # model_gate_max_age с), модель не спрашивается.
+    "signal_file": None,
+    "model_gate": None,
+    "model_gate_max_age": 3600,
     # Не спрашивать модель (и не платить), если ни одна показанная пара не
     # сдвинулась хотя бы на столько с прошлого вопроса о ней. 0 — всегда.
     "min_move_bps": 10,
@@ -121,6 +129,16 @@ def in_hours(spec, now):
         raise TraderError(f"model_hours {spec!r}: нужно ЧЧ:ММ-ЧЧ:ММ") from e
     m = int(now) // 60 % 1440
     return a <= m < b if a <= b else (m >= a or m < b)
+
+
+def gate_open(path, now, max_age):
+    """Файл «узлы готовы» есть и не старше `max_age` с. Нет пути — открыто."""
+    if not path:
+        return True
+    try:
+        return now - os.path.getmtime(path) <= max_age
+    except OSError:
+        return False
 
 
 def price_change(hist, now, out):
@@ -601,6 +619,8 @@ class Trader:
         self.prices = state.get("prices") or {}
         #: пара → out2, когда о ней последний раз спрашивали модель.
         self.asked = state.get("asked") or {}
+        #: пары, о которых есть что решать (сигнал будильнику).
+        self.signal = list(state.get("signal") or [])
         #: номер заявки → когда поставлена (для снятия по сроку).
         self.placed = {int(k): int(v)
                        for k, v in (state.get("placed") or {}).items()}
@@ -628,6 +648,7 @@ class Trader:
                        "cursor": self.cursor,
                        "prices": self.prices,
                        "asked": self.asked,
+                       "signal": self.signal,
                        "placed": {str(k): v for k, v in self.placed.items()
                                   if any(k in o for o in
                                          self.orders.values())}}, f)
@@ -685,6 +706,14 @@ class Trader:
         Пары со своими открытыми заявками показываются всегда: модели
         нужно видеть, что снимать."""
         n = int(self.cfg.get("pairs_per_round") or 0)
+        if self.cfg.get("model_gate") and self.signal:
+            # Узлы подняты по сигналу: спрашивать о тех парах, ради
+            # которых подняты.
+            want = [p for p in self.pairs if p["name"] in self.signal]
+            want = want[:n] if n else want
+            busy = [p for p in self.pairs
+                    if self.orders[p["pool"]] and p not in want]
+            return busy + want
         if not n or n >= len(self.pairs):
             return list(self.pairs)
         k = len(self.pairs)
@@ -700,6 +729,51 @@ class Trader:
         hist.append([int(now), int(out)])
         while hist and now - hist[0][0] > 48 * 3600:
             hist.pop(0)
+
+    def model_window(self, now):
+        return (in_hours(self.cfg.get("model_hours"), now) and gate_open(
+            self.cfg.get("model_gate"), now,
+            int(self.cfg.get("model_gate_max_age") or 3600)))
+
+    def update_signal(self, now):
+        """Цены всех пар в историю и сигнал: пары, у которых есть варианты
+        заявки и цена ушла с прошлого вопроса модели на min_move_bps (или
+        о них не спрашивали). Пишется в signal_file каждый круг — будильник
+        видит и что сигнал есть, и что он свежий."""
+        snaps = {}
+        for p in self.pairs:
+            try:
+                out = self.markets[p["name"]].quote(
+                    "token1", int(p.get("probe1", 1000000)))
+            except Exception as e:  # noqa: BLE001 — цена подождёт
+                log.warning("цена %s: %s", p["name"], e)
+                continue
+            self.record_price(p, out, now)
+            snaps[p["name"]] = {"out2": int(out)}
+        if not self.cfg.get("signal_file"):
+            return
+        pairs = [p for p in self.pairs if p["name"] in snaps]
+        opts = trade_options(pairs, snaps, self.prices, now, self.cfg,
+                             self.orders)
+        bps = int(self.cfg.get("min_move_bps") or 0)
+        sig, why = [], {}
+        for name in dict.fromkeys(o["pair"] for o in opts):
+            cur, was = snaps[name]["out2"], self.asked.get(name)
+            if was and abs(cur - was) * 10000 < bps * was:
+                continue
+            sig.append(name)
+            why[name] = ("о паре модель ещё не спрашивали" if not was else
+                         f"цена ушла на {(cur - was) * 100 / was:+.2f} % "
+                         "с прошлого вопроса")
+        if sig != self.signal:
+            self.journal("signal", pairs=sig, why=why)
+        self.signal = sig
+        path = self.cfg["signal_file"]
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"t": now, "pairs": sig, "why": why}, f,
+                      ensure_ascii=False)
+        os.replace(tmp, path)
 
     def change_text(self, p, out):
         c = price_change(self.prices.get(p["name"]), int(self.clock()), out)
@@ -798,15 +872,16 @@ class Trader:
                 self.send(m, "keeper", p)
                 if not self.cfg["dry_run"]:
                     own.discard(next(iter(m.values()))["id"])
-        if not in_hours(self.cfg.get("model_hours"), now):
-            # Вне окна модели: только свои заявки (выше) и история цен.
-            for p in self.pairs:
-                try:
-                    self.record_price(
-                        p, self.markets[p["name"]].quote(
-                            "token1", int(p.get("probe1", 1000000))), now)
-                except Exception as e:  # noqa: BLE001 — цена подождёт
-                    log.warning("цена %s: %s", p["name"], e)
+        self.update_signal(now)
+        if not self.model_window(now):
+            # Вне окна модели: только свои заявки (выше), история цен и
+            # сигнал будильнику.
+            self._save_state()
+            return
+        if self.cfg.get("model_gate") and not self.signal and not acted:
+            # Узлы подняты, но решать уже нечего — не платить за вопрос.
+            self.journal("skip", reason="узлы подняты, но сигнала нет: "
+                         "о всех парах модель уже спросили")
             self._save_state()
             return
         # 3. BARTR на инференс
@@ -909,7 +984,7 @@ class Trader:
                 self.journal("error", text=str(e)[:400])
             if once:
                 return
-            inside = in_hours(self.cfg.get("model_hours"), self.clock())
+            inside = self.model_window(self.clock())
             time.sleep(int(self.cfg["interval"] if inside
                            else self.cfg.get("keeper_interval") or 300))
 

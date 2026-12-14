@@ -1,0 +1,8 @@
+# /etc/cron.d/budilnik — видеокарты по сигналу цен вместо часов (budilnik.py).
+# Ставится ВМЕСТО строк up/down в /etc/cron.d/vecher (их — закомментировать).
+# В трейдере: "signal_file" и "model_gate" (как в budilnik.py), "model_hours": null.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VECHER_HOME=/opt/vecher
+
+*/5 * * * * root flock -n /run/budilnik.lock /usr/bin/python3 /opt/vecher/budilnik.py >> /var/log/vecher.log 2>&1

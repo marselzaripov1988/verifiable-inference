@@ -16,6 +16,7 @@ import argparse
 import datetime as dt
 import html
 import json
+import re
 import sys
 
 STABLES = {"AUSD", "BSC", "TUSD", "TONUS", "TonUS", "EUSD"}
@@ -152,13 +153,31 @@ def decision_hours(records):
     return hours
 
 
-def rent(records, usd_per_hour, hours=None, price=None):
-    """Аренда узлов за период в AXM: часы × $/час ÷ цена AXM."""
-    if not usd_per_hour:
+def storozh_rent(path, day):
+    """Сколько узлы на самом деле работали и стоили за день `day`
+    (ГГГГ-ММ-ДД): сумма строк сторожа «⏹ Уничтожена …, работала X ч,
+    ≈$Y». Узлы теперь поднимаются по сигналу, а не на 45 минут в день."""
+    hours = usd = 0.0
+    pat = re.compile(r"работала ([0-9.]+) ч, ≈\$([0-9.]+)")
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith(day) and "Уничтожена" in line:
+                m = pat.search(line)
+                if m:
+                    hours += float(m.group(1))
+                    usd += float(m.group(2))
+    return hours, usd
+
+
+def rent(records, usd_per_hour, hours=None, price=None, usd=None):
+    """Аренда узлов за период в AXM: часы × $/час ÷ цена AXM (или
+    готовая сумма `usd`, если она известна)."""
+    if not usd_per_hour and usd is None:
         return None
     hours = decision_hours(records) if hours is None else hours
     price = price or axm_usd(records)
-    usd = usd_per_hour * hours
+    if usd is None:
+        usd = usd_per_hour * hours
     return {"hours": hours, "usd": usd, "axm_usd": price,
             "axm": round(usd / price * 1_000_000) if price else None}
 
@@ -390,6 +409,9 @@ def main():
                     help="аренда узлов, $ в час (0 — не считать)")
     ap.add_argument("--node-hours", type=float,
                     help="часы работы узлов (по умолчанию — по вопросам модели)")
+    ap.add_argument("--storozh-log",
+                    help="лог сторожа vast.ai: аренда по факту за --day")
+    ap.add_argument("--day", help="день для --storozh-log, ГГГГ-ММ-ДД (UTC)")
     ap.add_argument("--axm-usd", type=float,
                     help="цена AXM в $ (по умолчанию — из пары к стейблкоину)")
     a = ap.parse_args()
@@ -398,7 +420,12 @@ def main():
                                                               "placed")])
     p = pnl(records)
     if p:
-        p["rent"] = rent(records, a.rent_usd_hour, a.node_hours, a.axm_usd)
+        usd = hours = None
+        if a.storozh_log and a.day:
+            hours, usd = storozh_rent(a.storozh_log, a.day)
+        p["rent"] = rent(records, a.rent_usd_hour,
+                         hours if hours is not None else a.node_hours,
+                         a.axm_usd, usd)
     text = to_md(rs, a.title, p) if a.md else to_html(rs, a.title, p)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
