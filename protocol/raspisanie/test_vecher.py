@@ -250,6 +250,83 @@ class SshRefused(unittest.TestCase):
         self.assertEqual(rented, [])
 
 
+class LaunchFailed(unittest.TestCase):
+    """Машину, на которой узел не завёлся, не держат: ключ стирают,
+    машину уничтожают, хост запоминают плохим и берут другую."""
+
+    def run_up(self, fails, rent_tries=3):
+        from unittest import mock
+        conf = {"rent_tries": rent_tries, "rent_wait_min": 1}
+        rented, destroyed, bad, wiped = [], [], [], []
+        left = [fails]
+
+        def rent(conf, name, avoid, tried):
+            rented.append(100 + len(rented))
+            return rented[-1]
+
+        def ssh(ip, port, cmd, stdin=None, timeout=120):
+            if cmd == vecher.WIPE:
+                wiped.append(ip)
+                return 0, "ключ-стёрт"
+            if cmd == vecher.RUNNING:
+                return 0, "нет"
+            return 0, "запущено"
+
+        def launch_wait(conf, ip, p22):
+            if left[0]:
+                left[0] -= 1
+                return "ОТКАЗ: сервер не поднялся за 10 минут"
+            return None
+
+        with mock.patch.multiple(
+                vecher,
+                key_hex=lambda path: KEY,
+                load_state=lambda: {},
+                save_instance=lambda name, inst_id: None,
+                rent=rent,
+                wait_running=lambda c, n, i, m: {"id": i, "machine_id": i},
+                addr=lambda inst, relay=False: ("1.2.3.%d" % inst["id"], 22, 8081),
+                wait_ssh=lambda ip, port: True,
+                destroy=lambda conf, name, inst_id: destroyed.append(inst_id),
+                ssh=ssh,
+                launch_cmd=lambda conf, endpoint: "start",
+                launch_wait=launch_wait,
+                ensure_conformance=lambda *a: True,
+                mark_bad=lambda mid, why, now=None: bad.append(mid)):
+            results = {}
+            vecher.node_up(conf, {"name": "node1", "key": "k"}, set(), set(), results)
+        return results["node1"], rented, destroyed, bad, wiped
+
+    def test_failed_machine_replaced(self):
+        ok, rented, destroyed, bad, wiped = self.run_up(fails=1)
+        self.assertTrue(ok)
+        self.assertEqual(rented, [100, 101])
+        self.assertEqual(destroyed, [100])
+        self.assertEqual(bad, [100])
+        self.assertEqual(wiped, ["1.2.3.100"])
+
+    def test_gives_up_after_tries(self):
+        ok, rented, destroyed, bad, wiped = self.run_up(fails=5, rent_tries=2)
+        self.assertFalse(ok)
+        self.assertEqual(rented, [100, 101])
+        self.assertEqual(destroyed, [100, 101])
+
+    def test_bad_machines_remembered_and_expire(self):
+        import tempfile
+        from pathlib import Path
+        old = vecher.HOME
+        with tempfile.TemporaryDirectory() as d:
+            vecher.HOME = Path(d)
+            try:
+                vecher.mark_bad(57, "ОТКАЗ: сервер не поднялся", now=1000)
+                self.assertIn(57, vecher.bad_machines(now=1000 + 86400))
+                self.assertNotIn(57, vecher.bad_machines(
+                    now=1000 + (vecher.BAD_DAYS + 1) * 86400))
+                vecher.mark_bad(None, "x", now=1000)   # без хоста — не падает
+            finally:
+                vecher.HOME = old
+
+
 class ConfScript(unittest.TestCase):
     def test_bash_syntax(self):
         import shutil, subprocess
