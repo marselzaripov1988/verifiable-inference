@@ -194,6 +194,34 @@ def save_state(path, state):
 
 #: Сколько последних неподъёмных заданий помнить.
 UNSERVABLE_KEEP = 200
+#: Сколько кругов подряд текст запроса должен отсутствовать во ВСЕХ
+#: источниках, чтобы задание считалось неподъёмным. Больше одного — на
+#: случай, если источник ещё не успел выложить текст.
+ABSENT_TRIES = 3
+
+
+def text_absent(why):
+    """Все источники ответили «такого нет» (HTTP 404, нет файла), а не
+    «недоступен»: сбой сети или сервера отсутствием не считается."""
+    if not why:
+        return False
+    return all(("HTTP Error 404" in w or "No such file or directory" in w
+                or "Errno 2]" in w) for w in why)
+
+
+def note_absent(state, job_id, why, tries=ABSENT_TRIES):
+    """Учесть круг без текста запроса. True — пора считать задание
+    неподъёмным: текста нет нигде `tries` кругов подряд."""
+    got = state.setdefault("absent", {})
+    key = str(int(job_id))
+    if not text_absent(why):
+        got.pop(key, None)
+        return False
+    got[key] = int(got.get(key, 0)) + 1
+    if got[key] >= tries:
+        got.pop(key, None)
+        return True
+    return False
 
 
 def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
@@ -241,8 +269,9 @@ def plan(jobs, checks, me, params, now, roles=("executor", "checker"),
                 continue
             if int(job_id) in unservable:
                 acts.append({"do": "skip", "job_id": job_id, "msg": None,
-                             "why": "модель отвергла запрос (HTTP 4xx), "
-                                    "ждём отбора по сроку"})
+                             "why": "задание неподъёмно (модель отвергла "
+                                    "запрос или текста нет нигде), ждём "
+                                    "отбора по сроку"})
                 continue
             bad = executor.deadline_problems(job, params, now, min_left)
             if bad:
@@ -607,7 +636,16 @@ class Loop:
                      f"нечем")
             for w in why:
                 self.say(f"    {w}")
+            # Текста нет нигде (заказчик его стёр или не выложил): держать
+            # задание бесполезно, а оно занимает узел — своё взятое идёт
+            # первым каждый круг, и до новых заданий очередь не доходит.
+            if note_absent(self.state, job_id, why):
+                self.mark_unservable(job_id, "текста запроса нет ни в одном "
+                                             "источнике")
+            else:
+                save_state(self.state_path, self.state)
             return None
+        self.state.get("absent", {}).pop(str(int(job_id)), None)
         prompt = delivery.prompt_text(raw, job)
         self.say(f"  {job_id}: запрос получен из {src}, сошёлся с цепочкой")
 
@@ -645,8 +683,8 @@ class Loop:
         if int(job_id) not in got:
             got.append(int(job_id))
             del got[:-UNSERVABLE_KEEP]
-        self.say(f"  {job_id}: модель отвергла запрос ({why}) — задание "
-                 f"неподъёмно, больше не берём")
+        self.say(f"  {job_id}: задание неподъёмно ({why}) — больше не "
+                 f"берём, ждём отбора по сроку")
         save_state(self.state_path, self.state)
 
     def do_check(self, job_id, job, params, now, record=None):
