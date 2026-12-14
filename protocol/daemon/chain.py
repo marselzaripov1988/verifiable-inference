@@ -19,11 +19,27 @@
 
 import base64
 import datetime
+import gzip
 import json
 import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+
+
+def read_json(url, timeout=20):
+    """GET и разбор JSON. Публичный LCD иногда отдаёт тело сжатым gzip,
+    даже без запроса (14.12: «'utf-8' codec can't decode byte 0x8b»), и
+    узел принимал это за недоступную цепочку. Просим без сжатия, а
+    сжатое всё равно распаковываем."""
+    req = urllib.request.Request(url, headers={
+        "Accept-Encoding": "identity",
+        "User-Agent": "verifiable-inference/0.1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return json.loads(raw)
 
 
 class ChainUnavailable(Exception):
@@ -103,8 +119,7 @@ def query_smart(rest, contract, query, timeout=20):
     q = base64.b64encode(json.dumps(query).encode()).decode()
     url = f"{rest.rstrip('/')}/cosmwasm/wasm/v1/contract/{contract}/smart/{q}"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return json.loads(r.read())["data"]
+        return read_json(url, timeout)["data"]
     except urllib.error.HTTPError as e:
         # ТЕЛО ошибки обязательно: в нём единственное место, где написано,
         # ЧТО именно не так. Без него «HTTP Error 500» одинаково выглядит у
@@ -434,8 +449,7 @@ def balance(rest, address, denom, timeout=20):
     url = (f"{rest.rstrip('/')}/cosmos/bank/v1beta1/balances/{address}"
            f"/by_denom?denom={denom}")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return int(json.loads(r.read())["balance"]["amount"])
+        return int(read_json(url, timeout)["balance"]["amount"])
     except Exception as e:
         raise ChainUnavailable(f"{url}: {e}") from e
 
@@ -450,8 +464,7 @@ def chain_time(rest, timeout=20):
     """
     url = f"{rest.rstrip('/')}/cosmos/base/tendermint/v1beta1/blocks/latest"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            t = json.loads(r.read())["block"]["header"]["time"]
+        t = read_json(url, timeout)["block"]["header"]["time"]
     except Exception as e:
         raise ChainUnavailable(f"{url}: {e}") from e
     # Формат RFC3339 с наносекундами: 2026-10-26T12:34:56.789012345Z.
