@@ -10,6 +10,8 @@ from urllib.request import urlopen
 
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 PATH = re.compile(r"/[A-Za-z0-9/._~-]{0,511}")
+# Имя: метка, или до трёх меток для доменной зоны (bot.agent.axm).
+NAME = re.compile(LABEL.pattern + r"(?:\." + LABEL.pattern + r"){0,2}")
 REQUEST = re.compile(r"/(n|v1/names)/([^/?#]+)")
 MAX_RESPONSE = 16_384
 
@@ -36,7 +38,7 @@ def resolve(lcd, contract, name):
     if len(body) > MAX_RESPONSE:
         raise ValueError("oversized registry response")
     record = json.loads(body)["data"]
-    if record is None:
+    if record is None or record.get("endpoint") is None:
         return None
     owner = record["owner"]
     if not isinstance(owner, str) or not re.fullmatch(r"[a-z0-9]{1,128}", owner):
@@ -54,7 +56,7 @@ def handler(lcd, contract):
 
         def route(self):
             match = REQUEST.fullmatch(self.path)
-            if not match or not LABEL.fullmatch(match[2]):
+            if not match or len(match[2]) > 253 or not NAME.fullmatch(match[2]):
                 return self.reply(404, {"error": "name not found"})
             try:
                 record = resolve(lcd, contract, match[2])
