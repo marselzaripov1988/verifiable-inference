@@ -133,7 +133,8 @@ Axiome объявляла `axiome-2`, но запустила `axiome-3` (выс
 Устройство и план: [protocol/ibc-arb](protocol/ibc-arb/README.md).
 
 - [x] Проверка IBC в живой сети `ibc_probe.py` и отчёт межсетевых окон `ibc_arb_report.py` (способы «запасы» и «перевод»), workflow «IBC в axiome-3».
-- [ ] Прогнать workflow по axiome-3: открытые каналы, ICA, IBC-порты контрактов.
+- [x] Прогнать workflow по axiome-3 (14 декабря): открыт `transfer/channel-0` к `cosmoshub-4`, в сети ATOM, ICA и PFM нет.
+- [ ] Пулы с ATOM на споте; IBC-порты контрактов (`--contract`); спросить Axiome про включение ICA-контроллера.
 - [ ] Стенд в CI: две сети на axmd 2.3.0, Hermes, канал transfer и ICA, пулы кода SPOT в обеих.
 - [ ] Сейф агента в сети B, ICA-политика с `MsgExecuteContract` и `MsgTransfer` только на свой сейф и канал, исполнитель способа «запасы».
 - [ ] Сеть B (форк CrossFi), канал с axiome-3, запись пулов B, отчёт на живых данных.
