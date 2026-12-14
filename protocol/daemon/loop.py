@@ -891,6 +891,10 @@ def main():
                    help="чем отправлять. На местном девнете это wasmd")
     p.add_argument("--gas-prices", default="1uaxm",
                    help="цена газа. На девнете единица другая")
+    p.add_argument("--tx-wait", type=int, default=600,
+                   help="сколько ждать включения сделки в блок, с. Меньше — "
+                        "сделка остаётся в мемпуле, а следующая уходит со "
+                        "старым номером и получает sequence mismatch")
     p.add_argument("--address", help="свой адрес. Нужен без --send: без "
                                      "ключа взять его негде")
     p.add_argument("--granter", help="адрес узла, выдавшего рабочему ключу права authz")
@@ -963,7 +967,8 @@ def main():
             sender = tx.Axmd(a.contract, a.key, chain_id=a.chain_id,
                              node=a.node, home=a.home,
                              keyring=a.keyring_backend, binary=a.binary,
-                             gas_prices=a.gas_prices, granter=a.granter)
+                             gas_prices=a.gas_prices, granter=a.granter,
+                             wait=a.tx_wait)
             sender.signer_address()
             me = sender.address()
         except tx.TxFailed as e:
