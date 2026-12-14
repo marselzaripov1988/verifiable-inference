@@ -62,7 +62,10 @@ DEFAULTS = {
     "model_url": "http://127.0.0.1:8080/v1/chat/completions",
     "model_token": "",
     "model_name": "verified",
-    "model_timeout": 600,
+    # Прокси ждёт оплату задания в блоке до TX_WAIT (600 с), потом ответ
+    # модели: запрос должен ждать дольше.
+    "model_timeout": 1500,
+    "tx_wait": 600,                # сделка сейфа в блоке, с
     "max_tokens": 400,
     # Пределы цикла. Сейф проверяет свои пределы сам, эти строже.
     "max_trade": "1000000",        # самая крупная заявка или обмен, мин. ед.
@@ -92,6 +95,10 @@ DEFAULTS = {
     # сдвинулась хотя бы на столько с прошлого вопроса о ней. 0 — всегда.
     "min_move_bps": 10,
     "price_every": 600,            # как часто записывать цену в историю, с
+    # Модель выбирает из вариантов, которые рассчитала программа (пара,
+    # размер, наценка по размаху цены за сутки), а не придумывает числа
+    # сама. Нет вариантов (пулы стоят) — модель не спрашивается.
+    "options": True,
     "state": "trader-state.json",
     "journal": "trader-journal.jsonl",
 }
@@ -267,6 +274,65 @@ PROMPT_TAIL = """
 {{"action":"cancel","pair":"...","order_id":<номер>,"reason":"..."}}
 {{"action":"swap","pair":"...","input":"token1|token2","size":"0.5","reason":"..."}}
 """
+
+
+PROMPT_PAIR_SHORT = """
+{pair}: за {probe1_h} {sym1} пул даёт {out2_h} {sym2}. В сейфе {bal1_h} {sym1}, \
+{bal2_h} {sym2}. {change}Открытые заявки: {orders}
+"""
+
+PROMPT_OPTIONS = """
+Программа уже рассчитала варианты: пару, размер и цену. Выбери один или
+ничего не делай. Заявка продаёт {sym1} дороже рынка и исполнится, только
+если цена пула дойдёт до неё. Без исполнения снимается через {expiry_h} ч.
+Варианты:
+{options}
+Ответь ОДНИМ JSON без пояснений:
+{{"action":"option","id":<номер варианта>,"reason":"..."}}
+{{"action":"hold","reason":"..."}}
+"""
+
+
+def trade_options(pairs, snaps, prices, now, cfg, orders):
+    """Варианты заявок для модели. Наценка — от размаха цены пары за
+    сутки: заявка ставится туда, куда цена за сутки уже доходила
+    (половина и 90 % размаха). Пары, где цена за сутки не менялась ни
+    разу, и пары с заявками на пределе вариантов не получают. Без истории
+    (меньше часа) — осторожные +0,5 % и +1 %."""
+    band = int(cfg["price_band_bps"]) / 100
+    out = []
+    for p in pairs:
+        if len(orders[p["pool"]]) >= int(p.get("max_open_orders",
+                                                cfg["max_open_orders"])):
+            continue
+        x = snaps[p["name"]]
+        cur = int(x["out2"])
+        if not cur:
+            continue
+        hist = [h for h in prices.get(p["name"]) or []
+                if now - h[0] <= 86400]
+        change = price_change(hist, now, cur)
+        if change and not change[2]:
+            continue                                  # пул стоит
+        hi = max([h[1] for h in hist] + [cur])
+        up = (hi - cur) * 100 / cur
+        if change and up >= 0.6:
+            pcts = [up * 0.5, up * 0.9]
+            why = f"за сутки цена доходила до +{up:.2f} %"
+        else:
+            pcts = [0.5, 1.0]
+            why = ("истории цены ещё нет" if not change else
+                   f"за сутки цена выше текущей не поднималась больше "
+                   f"+{up:.2f} %")
+        size = int(p["max_trade"])
+        for pct, sz in ((pcts[0], size), (pcts[1], size // 2)):
+            pct = min(round(pct, 2), band)
+            if sz <= 0 or pct <= 0:
+                continue
+            out.append({"pair": p["name"], "size": human(sz),
+                        "price_pct": f"{pct:g}", "why": why,
+                        "sym1": (p.get("symbols") or ["TOKEN1"])[0]})
+    return out
 
 
 def human(n, decimals=6):
@@ -643,7 +709,7 @@ class Trader:
         if not moves:
             return f"За {h} ч цена не менялась ни разу: в пуле нет сделок.\n"
         return (f"За {h} ч цена изменилась на {pct:+.2f} %, "
-                f"менялась {moves} раз.\n")
+                f"изменений цены: {moves}.\n")
 
     def orders_text(self, p):
         own = sorted(self.orders[p["pool"]])
@@ -656,9 +722,11 @@ class Trader:
                      "(можно cancel или действие в другой паре)")
         return text
 
-    def prompt(self, snaps=None, pairs=None):
+    def prompt(self, snaps=None, pairs=None, options=None):
         pairs = pairs or self.pairs
         snaps = snaps or {p["name"]: self.snapshot(p) for p in pairs}
+        if options is not None:
+            return self.prompt_options(snaps, pairs, options)
         parts = [PROMPT_HEAD]
         for p in pairs:
             sym1, sym2 = p.get("symbols") or ["TOKEN1", "TOKEN2"]
@@ -679,6 +747,26 @@ class Trader:
             band_pct=f'{int(self.cfg["price_band_bps"]) / 100:g}', sym1=sym1,
             max_size=human(self.cfg["max_trade"]),
             names=", ".join(p["name"] for p in pairs)))
+        return "".join(parts)
+
+    def prompt_options(self, snaps, pairs, options):
+        parts = ["Ты торговый агент на споте Axiome.\n"]
+        for p in pairs:
+            sym1, sym2 = p.get("symbols") or ["TOKEN1", "TOKEN2"]
+            x = snaps[p["name"]]
+            parts.append(PROMPT_PAIR_SHORT.format(
+                pair=p["name"], sym1=sym1, sym2=sym2,
+                probe1_h=human(x["probe1"]), out2_h=human(x["out2"]),
+                bal1_h=human(x["bal1"]), bal2_h=human(x["bal2"]),
+                change=self.change_text(p, x["out2"]).replace("\n", " "),
+                orders=self.orders_text(p)))
+        sym1 = (self.pairs[0].get("symbols") or ["TOKEN1"])[0]
+        lines = [f"{i}) {o['pair']}: заявка — продать {o['size']} "
+                 f"{o['sym1']} на {o['price_pct']} % дороже рынка "
+                 f"({o['why']})" for i, o in enumerate(options, 1)]
+        parts.append(PROMPT_OPTIONS.format(
+            sym1=sym1, expiry_h=f'{int(self.cfg["order_expiry"]) / 3600:g}',
+                                           options="\n".join(lines)))
         return "".join(parts)
 
     def pair_for(self, decision, pairs=None):
@@ -747,13 +835,25 @@ class Trader:
                              bal=self.lcd.native_balance(addr, "uaxm"))
             except Exception as e:  # noqa: BLE001 — отчёт, не торговля
                 log.warning("баланс кошелька: %s", e)
-        text = self.prompt(snaps, shown)
+        opts = None
+        if self.cfg.get("options"):
+            opts = trade_options(shown, snaps, self.prices, now, self.cfg,
+                                 self.orders)
+            if not opts:
+                self.journal("skip", reason="вариантов нет: у показанных "
+                             "пар цена за сутки стоит или заявки на пределе")
+                self._save_state()
+                return
+        text = self.prompt(snaps, shown, opts)
         limit = int(self.cfg.get("max_prompt_chars") or 0)
         while limit and len(text) > limit and len(shown) > 1:
             # Не влезает в окно модели: убираем пары с конца окна (пары
             # со своими заявками стоят первыми и остаются).
             shown = shown[:-1]
-            text = self.prompt(snaps, shown)
+            if opts is not None:
+                names = {p["name"] for p in shown}
+                opts = [o for o in opts if o["pair"] in names]
+            text = self.prompt(snaps, shown, opts)
         if limit and len(text) > limit:
             self.journal("rejected", reason=f"запрос {len(text)} символов "
                          f"длиннее предела {limit}: вопрос модели не задан")
@@ -774,6 +874,17 @@ class Trader:
         for p in shown:
             self.asked[p["name"]] = snaps[p["name"]]["out2"]
         decision = self.model.decide(text)
+        if decision.get("action") == "option" and opts:
+            # Вариант → обычное решение «заявка»: дальше те же проверки.
+            try:
+                o = opts[int(str(decision.get("id")).strip()) - 1]
+                decision.update(action="place", pair=o["pair"],
+                                input="token1", size=o["size"],
+                                price_pct=o["price_pct"])
+            except (ValueError, IndexError):
+                decision["action"] = "hold"
+                decision["reason"] = (f"нет варианта {decision.get('id')!r}: "
+                                      + str(decision.get("reason") or ""))
         self.journal("decision", decision=decision)
         m = pair = None
         try:
@@ -812,7 +923,8 @@ def make_wallet(cfg):
             key = bytes.fromhex(f.read().strip())
     return wallet.Wallet(cfg["account"], key, rest=cfg["rest"],
                          chain_id=cfg["chain_id"],
-                         gas_prices=cfg["gas_prices"])
+                         gas_prices=cfg["gas_prices"],
+                         wait=int(cfg.get("tx_wait") or 600))
 
 
 def main():

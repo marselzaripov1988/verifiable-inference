@@ -18,6 +18,7 @@ import html
 import json
 import sys
 
+STABLES = {"AUSD", "BSC", "TUSD", "TONUS", "TonUS", "EUSD"}
 MSK = dt.timezone(dt.timedelta(hours=3), "МСК")
 
 
@@ -123,6 +124,45 @@ def summary(rs):
     return s
 
 
+def axm_usd(records):
+    """Цена 1 AXM в долларах по последнему срезу пары AXM/стейблкоин в
+    журнале (AUSD, BSC, TUSD …): сколько стейблкоина пул даёт за AXM."""
+    for r in reversed(records):
+        name = r.get("pair") or ""
+        if r.get("kind") == "market" and name.split("/")[-1] in STABLES:
+            probe, out = int(r.get("probe") or 0), int(r.get("out") or 0)
+            if probe and out:
+                return out / probe
+    return None
+
+
+def decision_hours(records):
+    """Сколько часов работали узлы: по каждому вечеру (вопросы модели с
+    перерывом меньше 2 ч) — от первого до последнего вопроса плюс 15 минут
+    на подъём и проверку узлов."""
+    ts = sorted(int(r["t"]) for r in records if r.get("kind") == "decision"
+                and r.get("t") is not None)
+    hours, start = 0.0, None
+    for i, t in enumerate(ts):
+        if start is None:
+            start = t
+        if i + 1 == len(ts) or ts[i + 1] - t > 2 * 3600:
+            hours += (t - start) / 3600 + 0.25
+            start = None
+    return hours
+
+
+def rent(records, usd_per_hour, hours=None, price=None):
+    """Аренда узлов за период в AXM: часы × $/час ÷ цена AXM."""
+    if not usd_per_hour:
+        return None
+    hours = decision_hours(records) if hours is None else hours
+    price = price or axm_usd(records)
+    usd = usd_per_hour * hours
+    return {"hours": hours, "usd": usd, "axm_usd": price,
+            "axm": round(usd / price * 1_000_000) if price else None}
+
+
 def pnl(records):
     """Итог торговли за период журнала, в uaxm.
 
@@ -208,8 +248,21 @@ def pnl_text(p):
     return (f"Итог периода: сейф {human(p['start'])} → {human(p['end'])} AXM "
             f"(сделки {signed(p['trade'])} AXM), расходы агента "
             f"{human(p['cost'])} AXM ({p['cost_how']}), "
-            f"чистый результат {signed(p['net'])} AXM. Токены оценены по "
-            "цене пула на конец периода.")
+            f"чистый результат {signed(p['net'])} AXM. " + rent_text(p) +
+            "Токены оценены по цене пула на конец периода.")
+
+
+def rent_text(p):
+    """Хвост итога: аренда узлов. Пусто, если аренда не задана."""
+    r = p.get("rent")
+    if not r:
+        return ""
+    if r["axm"] is None:
+        return (f"Аренда узлов: ${r['usd']:.2f} за {r['hours']:.1f} ч "
+                "(цены AXM в журнале нет, в AXM не пересчитана). ")
+    return (f"С арендой узлов (${r['usd']:.2f} за {r['hours']:.1f} ч ≈ "
+            f"{human(r['axm'])} AXM по {r['axm_usd']:.6f} $/AXM): "
+            f"{signed(p['net'] - r['axm'])} AXM. ")
 
 
 def to_md(rs, title, p=None):
@@ -267,7 +320,9 @@ def to_html(rs, title, p=None):
     esc = html.escape
     kpi = ([("Чистый результат", f"{signed(p['net'])} AXM"),
             ("Сделки", f"{signed(p['trade'])} AXM"),
-            ("Расходы агента", f"{human(p['cost'])} AXM")] if p else []) + [
+            ("Расходы агента", f"{human(p['cost'])} AXM")] if p else []) + (
+           [("С арендой узлов", f"{signed(p['net'] - p['rent']['axm'])} AXM")]
+           if p and p.get("rent") and p["rent"]["axm"] is not None else []) + [
            ("Кругов", s["rounds"]), ("Сделок в цепочке", s["sent"]),
            ("Отвергнуто пределами", s["rejected"]),
            ("Ответов подтверждено", f"{s['verified']} из {s['jobs']}"),
@@ -331,11 +386,19 @@ def main():
     ap.add_argument("-o", "--out")
     ap.add_argument("--md", action="store_true")
     ap.add_argument("--title", default="Торги ИИ-агента на споте Axiome")
+    ap.add_argument("--rent-usd-hour", type=float, default=0,
+                    help="аренда узлов, $ в час (0 — не считать)")
+    ap.add_argument("--node-hours", type=float,
+                    help="часы работы узлов (по умолчанию — по вопросам модели)")
+    ap.add_argument("--axm-usd", type=float,
+                    help="цена AXM в $ (по умолчанию — из пары к стейблкоину)")
     a = ap.parse_args()
     records = load(a.journal)
     rs = rounds([r for r in records if r.get("kind") not in ("wallet",
                                                               "placed")])
     p = pnl(records)
+    if p:
+        p["rent"] = rent(records, a.rent_usd_hour, a.node_hours, a.axm_usd)
     text = to_md(rs, a.title, p) if a.md else to_html(rs, a.title, p)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
