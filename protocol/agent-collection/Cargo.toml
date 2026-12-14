@@ -1,0 +1,24 @@
+[package]
+name = "agent-collection"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+library = []
+
+[dependencies]
+cosmwasm-std = "1.5.11"
+cosmwasm-schema = "1.5.11"
+cw721-base = { version = "0.18.0", features = ["library"] }
+cw721 = "0.18.0"
+cw2 = "1.1"
+zeroize = "=1.8.1"
+base64ct = "=1.6.0"
+
+[profile.release]
+lto = true
+opt-level = "z"
+overflow-checks = true

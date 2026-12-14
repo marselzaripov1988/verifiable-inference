@@ -7,7 +7,7 @@ use cw_storage_plus::Item;
 
 #[cfg(feature = "ica")]
 mod ica;
-mod trade;
+pub mod trade;
 
 const DENOM: &str = "uaxm";
 const TOKEN_ID: &str = "1";
@@ -21,6 +21,10 @@ pub struct InstantiateMsg {
     /// Владелец аккаунта. Без поля — тот, кто создаёт. Фабрика передаёт
     /// сюда адрес пользователя: создаёт она, а владеет он.
     pub owner: Option<String>,
+    /// Коллекция NFT агентов (`agent-collection`). С ней владельцем сейфа
+    /// считается держатель токена с `token_id` = адрес сейфа, а передача
+    /// и продажа идут через коллекцию. Без поля — прежний режим «токена №1».
+    pub collection: Option<String>,
 }
 
 #[cw_serde]
@@ -93,6 +97,9 @@ pub struct Account {
     pub daily_limit: Uint128,
     pub spending_day: u64,
     pub spent: Uint128,
+    /// Коллекция NFT, если сейф создан в режиме коллекции.
+    #[serde(default)]
+    pub collection: Option<Addr>,
 }
 
 #[cw_serde]
@@ -150,6 +157,89 @@ enum RegistryHook {
     },
 }
 
+#[cw_serde]
+enum CollectionQuery {
+    OwnerOf {
+        token_id: String,
+        include_expired: Option<bool>,
+    },
+    AllOperators {
+        owner: String,
+        include_expired: Option<bool>,
+        start_after: Option<String>,
+        limit: Option<u32>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct CollectionOwner {
+    owner: String,
+    approvals: Vec<Grant>,
+}
+
+#[derive(serde::Deserialize)]
+struct CollectionOperators {
+    operators: Vec<Grant>,
+}
+
+/// Поля разрешения не нужны: важно только, есть ли оно.
+#[derive(serde::Deserialize)]
+struct Grant {}
+
+/// Состояние сейфа с учётом коллекции.
+pub(crate) struct Resolved {
+    pub account: Account,
+    /// Владелец в коллекции не тот, что записан в сейфе: продажа или
+    /// перевод. Рабочий ключ прежнего владельца уже снят.
+    pub changed: bool,
+    /// На токен выдан `approve` или у владельца есть оператор: агент
+    /// выставлен на стороннем рынке, и сейф заморожен.
+    pub frozen: bool,
+}
+
+/// В режиме коллекции владелец — держатель NFT, а не записанный адрес.
+/// Смена держателя снимает рабочий ключ: ключ выдавал прежний владелец.
+pub(crate) fn resolve(deps: Deps, env: &Env, mut account: Account) -> StdResult<Resolved> {
+    let Some(collection) = account.collection.clone() else {
+        return Ok(Resolved {
+            account,
+            changed: false,
+            frozen: false,
+        });
+    };
+    let token: CollectionOwner = deps.querier.query_wasm_smart(
+        &collection,
+        &CollectionQuery::OwnerOf {
+            token_id: env.contract.address.to_string(),
+            include_expired: Some(false),
+        },
+    )?;
+    let operators: CollectionOperators = deps.querier.query_wasm_smart(
+        &collection,
+        &CollectionQuery::AllOperators {
+            owner: token.owner.clone(),
+            include_expired: Some(false),
+            start_after: None,
+            limit: Some(1),
+        },
+    )?;
+    let holder = deps.api.addr_validate(&token.owner)?;
+    let changed = holder != account.owner;
+    if changed {
+        account.owner = holder;
+        account.runtime = None;
+        account.ownership_epoch = account
+            .ownership_epoch
+            .checked_add(1)
+            .ok_or_else(|| bad("ownership epoch overflow"))?;
+    }
+    Ok(Resolved {
+        account,
+        changed,
+        frozen: !token.approvals.is_empty() || !operators.operators.is_empty(),
+    })
+}
+
 fn bad(message: &str) -> StdError {
     StdError::generic_err(message)
 }
@@ -181,6 +271,10 @@ pub fn instantiate(
         Some(owner) => deps.api.addr_validate(&owner)?,
         None => info.sender,
     };
+    let collection = msg
+        .collection
+        .map(|addr| deps.api.addr_validate(&addr))
+        .transpose()?;
     STATE.save(
         deps.storage,
         &Account {
@@ -191,6 +285,7 @@ pub fn instantiate(
             daily_limit: msg.daily_limit,
             spending_day: env.block.time.seconds() / DAY,
             spent: Uint128::zero(),
+            collection,
         },
     )?;
     Ok(Response::new()
@@ -203,7 +298,14 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     if !info.funds.is_empty() {
         return Err(bad("fund the account with a bank transfer"));
     }
-    let mut account = STATE.load(deps.storage)?;
+    let resolved = resolve(deps.as_ref(), &env, STATE.load(deps.storage)?)?;
+    if resolved.frozen {
+        return Err(bad("agent is approved for sale: the account is frozen"));
+    }
+    let mut account = resolved.account;
+    if resolved.changed {
+        STATE.save(deps.storage, &account)?;
+    }
     #[cfg(feature = "ica")]
     if let ExecuteMsg::Ica(action) = msg {
         return ica::execute(deps, &env, &info.sender, &account, action);
@@ -228,6 +330,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             token_id,
         } => {
             check_token(&token_id)?;
+            if account.collection.is_some() {
+                return Err(bad("transfer the agent NFT in its collection"));
+            }
             let recipient = deps.api.addr_validate(&recipient)?;
             if recipient == env.contract.address || recipient == account.owner {
                 return Err(bad("invalid recipient"));
@@ -381,7 +486,7 @@ fn submit_job(
 
 #[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
-    let account = STATE.load(deps.storage)?;
+    let account = resolve(deps, &env, STATE.load(deps.storage)?)?.account;
     match msg {
         #[cfg(feature = "ica")]
         QueryMsg::IcaPolicy {} => to_json_binary(&ica::query(deps)?),

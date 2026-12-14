@@ -11,6 +11,7 @@ fn setup(deps: DepsMut) {
             registry: "registry".into(),
             daily_limit: Uint128::new(21_000),
             owner: None,
+            collection: None,
         },
     )
     .unwrap();
@@ -272,6 +273,7 @@ fn creator_can_name_another_owner() {
             registry: "registry".into(),
             daily_limit: Uint128::new(1),
             owner: Some("alice".into()),
+            collection: None,
         },
     )
     .unwrap();
