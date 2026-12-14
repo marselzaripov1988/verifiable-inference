@@ -127,6 +127,8 @@ class Probe(unittest.TestCase):
                 "identified_client_state": {"client_state": {"chain_id": "crossfi-1"}}},
             "/ibc/core/connection/v1/connections": {"connections": [{}], "pagination": {}},
             "/ibc/apps/transfer/v1/params": {"params": {"send_enabled": True}},
+            "/ibc/apps/transfer/v1/denoms": {"denoms": [{"base": "uatom", "trace": [
+                {"port_id": "transfer", "channel_id": "channel-0"}]}], "pagination": {}},
             "/ibc/apps/interchain_accounts/controller/v1/params": {
                 "params": {"controller_enabled": True}},
             "/ibc/apps/interchain_accounts/host/v1/params": {
@@ -137,6 +139,7 @@ class Probe(unittest.TestCase):
         text = P.report(r)
         self.assertIn("открытых 1", text)
         self.assertIn("crossfi-1", text)
+        self.assertIn("uatom (transfer/channel-0)", text)
         self.assertIn("контроллер: да; хост: выключен", text)
 
     def test_network_failure_is_not_absence(self):

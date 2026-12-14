@@ -144,6 +144,15 @@ def probe(lcd, contracts=()):
     return r
 
 
+def denom_text(d):
+    """denoms (v10): {"base", "trace": [{"port_id", "channel_id"}]};
+    denom_traces (старые): {"path", "base_denom"}."""
+    if "base" in d:
+        path = "/".join(f"{h.get('port_id')}/{h.get('channel_id')}" for h in d.get("trace") or [])
+        return f"{d['base']} ({path})" if path else d["base"]
+    return f"{d.get('base_denom')} ({d.get('path')})"
+
+
 def yes(v):
     return {True: "да", False: "выключен", ABSENT: "нет в сборке", FAIL: "не удалось проверить",
             None: "неизвестно"}.get(v, str(v))
@@ -165,7 +174,9 @@ def report(r):
         "включены" if isinstance(r["transfer"], dict) and
         (r["transfer"].get("params") or {}).get("send_enabled") else yes(
             r["transfer"] if not isinstance(r["transfer"], dict) else False)) + ".")
-    L.append(f"- IBC-номиналов в сети: {r['ibc_denoms']}.")
+    L.append(f"- IBC-номиналов в сети: {r['ibc_denoms']}"
+             + (": " + ", ".join(denom_text(d) for d in r["ibc_denoms_sample"])
+                if r["ibc_denoms_sample"] else "") + ".")
     L.append(f"- ICA, контроллер: {yes(r['ica_controller'])}; хост: {yes(r['ica_host'])}"
              + (f", разрешено: {', '.join(r.get('ica_host_allow') or []) or 'ничего'}"
                 if r['ica_host'] in (True, False) else "") + ".")
