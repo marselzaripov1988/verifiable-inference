@@ -392,6 +392,52 @@ def main():
     check("сдвиг цены: нет истории — нет строки",
           trader.price_change([], 0, 1) is None)
 
+    # --- видеокарты по сигналу: сигнал будильнику и файл «узлы готовы»
+    tmp5 = tempfile.mkdtemp()
+    sig_path = os.path.join(tmp5, "signal.json")
+    gate = os.path.join(tmp5, "nodes-ready")
+    c5 = cfg(tmp5, options=True, min_move_bps=10, signal_file=sig_path,
+             model_gate=gate, model_gate_max_age=3600)
+    m5 = FakeModel({"action": "hold"})
+    clk5 = [86400 * 20]
+    t5 = trader.Trader(c5, lcd=lcd, model=m5, clock=lambda: clk5[0])
+
+    def signal():
+        with open(sig_path) as f:
+            return json.load(f)
+    t5.step()
+    check("сигнал: узлов нет — модель не спрошена", not m5.prompts)
+    s5 = signal()
+    check("сигнал: пара без вопроса в сигнале",
+          s5["pairs"] == ["AXM/TOK"] and s5["t"] == clk5[0], s5)
+    with open(gate, "w") as f:
+        f.write("1")
+    clk5[0] = int(os.path.getmtime(gate)) + 60
+    t5.step()
+    check("сигнал: узлы готовы — модель спрошена", len(m5.prompts) == 1)
+    clk5[0] += 60
+    t5.step()
+    check("сигнал: после вопроса сигнала нет", signal()["pairs"] == [],
+          signal())
+    check("сигнал: без сигнала вопрос не задан", len(m5.prompts) == 1
+          and journal(c5)[-1]["kind"] == "skip", journal(c5)[-1])
+    lcd.rate = 2.1
+    clk5[0] += 60
+    t5.step()
+    check("сигнал: цена ушла — снова сигнал и вопрос",
+          len(m5.prompts) == 2, m5.prompts)
+    lcd.rate = 2.2
+    clk5[0] += 4000                          # файл «узлы готовы» устарел
+    t5.step()
+    check("сигнал: устаревшие узлы — вопрос не задан",
+          len(m5.prompts) == 2 and signal()["pairs"] == ["AXM/TOK"],
+          signal())
+    os.remove(gate)
+    check("нет файла — окно закрыто",
+          not trader.gate_open(gate, clk5[0], 3600)
+          and trader.gate_open(None, 0, 1))
+    lcd.rate = 2.0
+
     # --- выбор модели из готовых вариантов
     tmp4 = tempfile.mkdtemp()
     c4 = cfg(tmp4, dry_run=False, options=True, order_expiry=7200)
@@ -489,6 +535,23 @@ def main():
     r3 = rep.pnl(old)
     check("журнал без placed: заявка остаётся в сейфе",
           r3["end"] == 5000000 and r3["trade"] == 0, r3)
+
+    # --- аренда по факту из лога сторожа
+    slog = os.path.join(tmp, "storozh.log")
+    with open(slog, "w", encoding="utf-8") as f:
+        f.write("2026-12-14 09:00:06 [сторож] ▶️ Поднялась node1 (1), $0.3/ч\n"
+                "2026-12-14 09:40:04 [сторож] ⏹ Уничтожена node2 (2), "
+                "работала 0.7 ч, ≈$0.33\n"
+                "2026-12-14 09:40:05 [сторож] ⏹ Уничтожена node1 (3), "
+                "работала 0.5 ч, ≈$0.20\n"
+                "2026-12-13 17:00:00 [сторож] ⏹ Уничтожена node1 (4), "
+                "работала 1.0 ч, ≈$0.40\n")
+    h, usd = rep.storozh_rent(slog, "2026-12-14")
+    check("аренда по логу сторожа", abs(h - 1.2) < 1e-9
+          and abs(usd - 0.53) < 1e-9, (h, usd))
+    rr = rep.rent([], 0, h, 0.5, usd)
+    check("аренда: сумма по факту, а не часы × цену",
+          abs(rr["usd"] - 0.53) < 1e-9 and rr["axm"] == 1060000, rr)
 
     # --- настройки
     p = os.path.join(tmp, "cfg.json")

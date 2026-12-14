@@ -78,6 +78,33 @@ cp storozh.py /opt/vecher/ && cp storozh.cron /etc/cron.d/storozh
 
 Журнал: `/var/log/storozh.log`, состояние: `/opt/vecher/storozh.json`.
 
+## Будильник: видеокарты по сигналу цен
+
+Вместо часов узлы можно поднимать, только когда есть что решать.
+Трейдер каждый круг пишет `signal_file`: пары, у которых есть варианты
+заявки и цена ушла с прошлого вопроса модели на `min_move_bps`.
+`budilnik.py` (cron раз в 5 минут) по сигналу запускает `vecher.py up`,
+кладёт файл «узлы готовы» (`model_gate` трейдера) — и трейдер спрашивает
+модель о парах из сигнала. Спросил обо всех (сигнал опустел) или прошло
+`window_min` минут — `vecher.py down`; через `cap_min` от запуска —
+`down --no-drain`. Нет сигнала — машины не арендуются вовсе.
+
+Лимиты: не чаще раза в `min_gap_h` часов и не больше `max_per_day`
+запусков за сутки (неудачный подъём тоже считается).
+
+```json
+"budilnik": {"signal_file": "/root/trader-live/signal.json",
+             "gate_file": "/opt/vecher/nodes-ready",
+             "min_gap_h": 3, "max_per_day": 3,
+             "window_min": 25, "cap_min": 50}
+```
+
+В трейдере: `"signal_file"` и `"model_gate"` — те же пути,
+`"model_hours": null`. Установка: `cp budilnik.py /opt/vecher/ && cp
+budilnik.cron /etc/cron.d/budilnik`, строки up/down в `/etc/cron.d/vecher`
+закомментировать. Решения — в `/var/log/vecher.log` с меткой
+`[будильник]`, состояние — `/opt/vecher/budilnik.json`.
+
 ## Чего скрипт не делает
 
 - Не следит за машиной в течение двух часов. Если прерываемую или
