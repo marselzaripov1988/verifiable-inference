@@ -1,0 +1,27 @@
+{
+  "_comment": "Арбитражный бот сейфа агента. Пулы берутся из белого списка сейфа (trade_policy), поэтому их здесь нет. Перед dry_run: false владелец сейфа добавляет пулы кругов set_pair (и пулы без AXM тоже) и задаёт предел на AXM set_limit. Новый код сейфа с route должен быть загружен и сейф мигрирован.",
+  "rest": "http://127.0.0.1:1317",
+  "chain_id": "axiome-3",
+  "gas_prices": "0.05uaxm",
+  "dry_run": true,
+  "interval": 30,
+
+  "account": "axm1<адрес сейфа агента>",
+  "key_file": "/run/secrets/runtime.key",
+
+  "max_trade": "5000000",
+  "min_profit": "20000",
+  "max_hops": 4,
+  "slippage_bps": 50,
+  "max_routes_day": 50,
+
+  "mandate": "model",
+  "mandate_every": 86400,
+  "model_hours": null,
+  "model_gate": "/run/vi/nodes-ready",
+  "model_url": "http://127.0.0.1:8080/v1/chat/completions",
+  "model_token": "<API_TOKEN прокси агента>",
+
+  "state": "arb-state.json",
+  "journal": "arb-journal.jsonl"
+}

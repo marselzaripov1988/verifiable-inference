@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Арбитражный бот агента: круги в 2–4 шага по пулам спота Axiome.
+
+Кто что решает:
+
+  * **Сейф** (`protocol/agent-account`, `route`) исполняет круг одной
+    транзакцией и в конце сверяет, что AXM вернулось не меньше
+    `min_return` > входа. Иначе откат: убыточный круг не пройдёт, даже
+    если бот ошибся или цену сдвинули раньше нас. Сейф же держит белый
+    список пулов и пределы по AXM.
+  * **Бот** (этот файл) каждый круг читает резервы пулов из белого списка,
+    ищет выгодные круги (`routes.py`, точная формула), прикидывает газ
+    симуляцией и отправляет лучший. Решение по каждой сделке — арифметика,
+    модель здесь не нужна и стоила бы дороже выигрыша.
+  * **Агент** (модель через проверяемый прокси, `proxy.py`) управляет
+    ботом: раз в `mandate_every` секунд получает сводку работы бота и
+    выдаёт мандат — включён ли бот, потолок входа, минимальный чистый
+    выигрыш, сколько шагов, какие токены обходить. Мандат может только
+    ужесточить жёсткие пределы из настроек, не ослабить. Ответ модели
+    подтверждён проверяющими, номер задания пишется в журнал.
+
+Режим `dry_run` (по умолчанию) делает всё, кроме отправки.
+
+    python3 arb_bot.py --config arb.json --once
+    python3 arb_bot.py --config arb.json
+
+Только стандартная библиотека Python 3.10+.
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
+
+import routes  # noqa: E402
+from trader import (Lcd, Model, TraderError, gate_open, human,  # noqa: E402
+                    in_hours, tx_fee)
+
+log = logging.getLogger("arb")
+
+DEFAULTS = {
+    "rest": "https://axm-lcd.trickle.pro",
+    "chain_id": "axiome-3",
+    "gas_prices": "0.05uaxm",
+    "tx_wait": 120,
+    "dry_run": True,
+    "interval": 30,                # с между кругами
+    "start": "uaxm",               # круги из AXM в AXM
+    # Жёсткие пределы. Мандат агента может их только ужесточить.
+    "max_trade": "5000000",        # потолок входа, uaxm
+    "min_profit": "20000",         # чистый выигрыш после газа, uaxm
+    "max_hops": 4,
+    "slippage_bps": 50,            # допуск в min_return
+    "max_routes_day": 50,          # отправленных кругов в сутки (UTC)
+    # Оценка газа до симуляции: отсеять круги, которые газ точно съест.
+    "gas_base": 150000,
+    "gas_per_hop": 180000,
+    "simulate": True,              # уточнять газ симуляцией перед отправкой
+    "pool_refresh": 3600,          # белый список и комиссии, с
+    # Мандат агента.
+    "mandate": "static",           # "static" — пределы из настроек; "model"
+    "mandate_every": 86400,        # как часто спрашивать агента, с
+    "model_hours": None,           # когда подняты узлы ("ЧЧ:ММ-ЧЧ:ММ" UTC)
+    "model_gate": None,
+    "model_gate_max_age": 3600,
+    "model_url": "http://127.0.0.1:8080/v1/chat/completions",
+    "model_token": "",
+    "model_name": "verified",
+    "model_timeout": 1500,
+    "max_tokens": 300,
+    "state": "arb-state.json",
+    "journal": "arb-journal.jsonl",
+}
+
+
+def load_config(path):
+    with open(path) as f:
+        cfg = json.load(f)
+    if not cfg.get("account"):
+        raise TraderError("в настройках нет account (адрес сейфа)")
+    out = dict(DEFAULTS)
+    out.update(cfg)
+    if not out["dry_run"] and not (out.get("key_file") or out.get("key")):
+        raise TraderError("для сделок нужен key_file рабочего ключа сейфа")
+    return out
+
+
+def gas_price(spec):
+    m = re.match(r"^([0-9.]+)", str(spec))
+    return float(m.group(1)) if m else 0.0
+
+
+# --- мандат агента ----------------------------------------------------------
+
+def parse_mandate(text):
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S)
+    for m in re.finditer(r"\{[^{}]*\}", text):
+        try:
+            d = json.loads(m.group(0))
+        except ValueError:
+            continue
+        if isinstance(d, dict) and "enabled" in d:
+            return d
+    return None
+
+
+def clamp_mandate(raw, cfg):
+    """Ответ модели → мандат в пределах настроек. Непонятный ответ —
+    бот выключен: без ясного разрешения агента круги не идут."""
+    hard_trade = int(cfg["max_trade"])
+    hard_profit = int(cfg["min_profit"])
+    hard_hops = int(cfg["max_hops"])
+    if not isinstance(raw, dict):
+        return {"enabled": False, "reason": "агент не дал мандата",
+                "max_trade": 0, "min_profit": hard_profit,
+                "max_hops": hard_hops, "skip_tokens": []}
+
+    def axm(key, default):
+        try:
+            return int(float(raw[key]) * 1e6)
+        except (KeyError, TypeError, ValueError):
+            return default
+
+    skip = raw.get("skip_tokens") or []
+    return {
+        "enabled": raw.get("enabled") is True,
+        "max_trade": max(0, min(axm("max_trade_axm", hard_trade), hard_trade)),
+        "min_profit": max(axm("min_profit_axm", hard_profit), hard_profit),
+        "max_hops": max(2, min(int(raw.get("max_hops") or hard_hops), hard_hops)),
+        "skip_tokens": [str(t) for t in skip if isinstance(t, str)][:20],
+        "reason": str(raw.get("reason", ""))[:300],
+    }
+
+
+def static_mandate(cfg):
+    return {"enabled": True, "max_trade": int(cfg["max_trade"]),
+            "min_profit": int(cfg["min_profit"]),
+            "max_hops": int(cfg["max_hops"]), "skip_tokens": [],
+            "reason": "пределы из настроек"}
+
+
+# --- бот --------------------------------------------------------------------
+
+class ArbBot:
+    def __init__(self, cfg, lcd=None, wallet=None, model=None,
+                 clock=time.time):
+        self.cfg = cfg
+        self.lcd = lcd or Lcd(cfg["rest"])
+        self.wallet = wallet
+        self.clock = clock
+        self.model = model
+        if self.model is None and cfg["mandate"] == "model":
+            self.model = Model(cfg["model_url"], cfg["model_token"],
+                               cfg["model_name"], cfg["model_timeout"],
+                               cfg["max_tokens"])
+        st = self._load_state()
+        self.mandate = st.get("mandate") or (
+            static_mandate(cfg) if cfg["mandate"] == "static" else
+            clamp_mandate(None, cfg))
+        self.mandate_at = int(st.get("mandate_at", 0))
+        self.day = st.get("day", 0)
+        self.sent_today = int(st.get("sent_today", 0))
+        #: сводка для агента: что видели и что сделали с прошлого мандата.
+        self.stats = st.get("stats") or self._empty_stats()
+        self.pools = {}            # пул → [token1, token2] из белого списка
+        self.fees = {}
+        self.names = {}
+        self.limit = None          # предел сейфа по стартовому активу
+        self.pools_at = 0
+
+    @staticmethod
+    def _empty_stats():
+        return {"rounds": 0, "seen": 0, "best_net": 0, "sent": 0,
+                "failed": 0, "gross": 0, "gas": 0, "routes": {}}
+
+    # состояние и журнал
+    def _load_state(self):
+        try:
+            with open(self.cfg["state"]) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self):
+        tmp = self.cfg["state"] + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"mandate": self.mandate, "mandate_at": self.mandate_at,
+                       "day": self.day, "sent_today": self.sent_today,
+                       "stats": self.stats}, f, ensure_ascii=False)
+        os.replace(tmp, self.cfg["state"])
+
+    def journal(self, kind, **data):
+        rec = {"t": int(self.clock()), "kind": kind, **data}
+        log.info("%s %s", kind, json.dumps(data, ensure_ascii=False))
+        if self.cfg.get("journal"):
+            with open(self.cfg["journal"], "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # цепочка
+    def refresh_pools(self):
+        """Белый список и пределы — из сейфа: бот смотрит только туда, где
+        сейф разрешит своп. Комиссии и символы — из самих пулов."""
+        now = self.clock()
+        if self.pools and now - self.pools_at < int(self.cfg["pool_refresh"]):
+            return
+        pol = self.lcd.smart(self.cfg["account"], {"trade_policy": {}})
+        denom = lambda a: a.get("native") or a.get("cw20")
+        self.pools = {addr: [denom(p["token1"]), denom(p["token2"])]
+                      for addr, p in pol.get("pairs", [])}
+        key = "native:" + self.cfg["start"]
+        self.limit = next((l for k, l in pol.get("limits", []) if k == key), None)
+        for pool in self.pools:
+            if pool in self.fees:
+                continue
+            try:
+                f = self.lcd.smart(pool, {"fee": {}})
+                self.fees[pool] = (float(f.get("lp_fee_percent", 0)) +
+                                   float(f.get("protocol_fee_percent", 0))) / 100
+            except TraderError:
+                self.fees[pool] = routes.DEFAULT_FEE
+        for toks in self.pools.values():
+            for t in toks:
+                if t in self.names:
+                    continue
+                if not t.startswith("axm1"):
+                    self.names[t] = "AXM" if t == "uaxm" else t
+                    continue
+                try:
+                    self.names[t] = self.lcd.smart(t, {"token_info": {}}).get("symbol", t[-6:])
+                except TraderError:
+                    self.names[t] = t[-6:]
+        self.pools_at = now
+
+    def reserves(self):
+        snap = {}
+        for pool in self.pools:
+            try:
+                i = self.lcd.smart(pool, {"info": {}})
+            except TraderError as e:
+                self.journal("warn", text=f"пул {pool}: {e}")
+                continue
+            d = lambda x: x.get("native") or x.get("cw20")
+            snap[pool] = [d(i["token1_denom"]), i["token1_reserve"],
+                          d(i["token2_denom"]), i["token2_reserve"]]
+        return snap
+
+    def room(self):
+        """Сколько ещё можно пустить в круг: потолок мандата, предел сейфа
+        на сделку и остаток суточного, баланс сейфа."""
+        cap = int(self.mandate["max_trade"])
+        if self.limit:
+            cap = min(cap, int(self.limit["per_trade"]))
+            day = int(self.clock()) // 86400
+            spent = int(self.limit["spent"]) if int(self.limit["day"]) == day else 0
+            cap = min(cap, int(self.limit["daily"]) - spent)
+        else:
+            return 0                          # сейф без предела не пустит
+        bal = self.lcd.balance(self.cfg["account"], {"native": self.cfg["start"]})
+        return max(0, min(cap, bal))
+
+    # мандат
+    def summary(self):
+        s = self.stats
+        top = sorted(s["routes"].items(), key=lambda kv: -kv[1]["net"])[:6]
+        lines = [
+            f"С прошлого мандата: кругов бота {s['rounds']}, из них с выгодным "
+            f"маршрутом {s['seen']}, лучший чистый выигрыш {human(s['best_net'])} AXM.",
+            f"Отправлено {s['sent']}, не прошло {s['failed']}; валовой выигрыш "
+            f"{human(s['gross'])} AXM, газ {human(s['gas'])} AXM.",
+            f"Пулов в белом списке: {len(self.pools)}.",
+        ]
+        if top:
+            lines.append("Маршруты (раз видели, лучший чистый, AXM):")
+            lines += [f"- {n}: {v['n']}, {human(v['net'])}" for n, v in top]
+        return "\n".join(lines)
+
+    def mandate_prompt(self):
+        c = self.cfg
+        return (
+            "Ты управляешь арбитражным ботом на споте Axiome. Бот сам ищет "
+            "круги AXM→…→AXM в 2–4 шага по пулам и отправляет их сейфу, а "
+            "сейф откатывает круг, если AXM вернулось меньше вложенного. "
+            "Комиссии пулов 1,2–2,4 % за шаг, газ платится и при откате.\n\n"
+            + self.summary() + "\n\n"
+            f"Жёсткие пределы: вход до {human(c['max_trade'])} AXM, чистый "
+            f"выигрыш от {human(c['min_profit'])} AXM, до {c['max_hops']} шагов.\n"
+            f"Текущий мандат: {json.dumps(self.mandate, ensure_ascii=False)}\n\n"
+            "Ответь одним JSON: {\"enabled\": true|false, \"max_trade_axm\": "
+            "число, \"min_profit_axm\": число, \"max_hops\": 2|3|4, "
+            "\"skip_tokens\": [символы], \"reason\": \"кратко\"}. Выключай бот, "
+            "если отправленные круги часто не проходят или газ съедает выигрыш.")
+
+    def update_mandate(self):
+        if self.cfg["mandate"] != "model":
+            return
+        now = self.clock()
+        if now - self.mandate_at < int(self.cfg["mandate_every"]):
+            return
+        if not in_hours(self.cfg["model_hours"], now):
+            return
+        if not gate_open(self.cfg.get("model_gate"), now,
+                         int(self.cfg["model_gate_max_age"])):
+            return
+        d = self.model.decide(self.mandate_prompt())
+        raw = parse_mandate(d.get("raw", "")) if d.get("raw") else None
+        if raw is None and "enabled" in d:
+            raw = d
+        new = clamp_mandate(raw, self.cfg)
+        self.journal("mandate", mandate=new, raw=(d.get("raw") or "")[:500],
+                     verification=d.get("verification"),
+                     summary=self.stats)
+        if raw is None and "модель недоступна" in str(d.get("reason", "")):
+            return                       # спросим ещё раз в следующем круге
+        self.mandate, self.mandate_at = new, int(now)
+        self.stats = self._empty_stats()
+
+    # круг
+    def step(self):
+        now = self.clock()
+        day = int(now) // 86400
+        if day != self.day:
+            self.day, self.sent_today = day, 0
+        self.update_mandate()
+        self.stats["rounds"] += 1
+        m = self.mandate
+        if not m["enabled"]:
+            self._save_state()
+            return None
+        self.refresh_pools()
+        snap = self.reserves()
+        cap = self.room()
+        if cap <= 0:
+            self._save_state()
+            return None
+        price = gas_price(self.cfg["gas_prices"])
+        gas = lambda hops: routes.gas_cost(hops, self.cfg["gas_base"],
+                                           self.cfg["gas_per_hop"], price)
+        skip = {t for t, n in self.names.items() if n in m["skip_tokens"]}
+        skip |= set(m["skip_tokens"])
+        found = routes.best_routes(snap, self.fees, self.cfg["start"],
+                                   pools=set(self.pools), max_hops=m["max_hops"],
+                                   cap=cap, gas=gas, skip_tokens=skip)
+        good = [o for o in found if o.net >= int(m["min_profit"])]
+        for o in found[:5]:
+            name = o.name(self.names)
+            r = self.stats["routes"].setdefault(name, {"n": 0, "net": 0})
+            r["n"] += 1
+            r["net"] = max(r["net"], o.net)
+        if found:
+            self.stats["best_net"] = max(self.stats["best_net"], found[0].net)
+        if not good:
+            self._save_state()
+            return None
+        self.stats["seen"] += 1
+        if self.sent_today >= int(self.cfg["max_routes_day"]):
+            self.journal("skip", why="предел кругов на сутки")
+            self._save_state()
+            return None
+        best = good[0]
+        res = self.send(best, price)
+        self._save_state()
+        return res
+
+    def send(self, o, price):
+        msg = o.message(int(self.cfg["slippage_bps"]))
+        info = {"route": o.name(self.names), "hops": len(o.route),
+                "amount": o.amount, "expect": o.out, "gross": o.gross,
+                "gas_est": o.gas, "msg": {"trade": msg}}
+        if self.cfg["dry_run"]:
+            self.journal("dry_run", **info)
+            return None
+        if self.cfg["simulate"]:
+            try:
+                g = self.wallet.simulate({"trade": msg}, contract=self.cfg["account"])
+                gas = int(g * float(getattr(self.wallet, "gas_adjustment", 1.3)) * price)
+            except Exception as e:      # симуляция упала: сейф не пропустит
+                self.journal("skip", why=f"симуляция: {e}"[:300], **info)
+                return None
+            if o.gross - gas < int(self.mandate["min_profit"]):
+                self.journal("skip", why="газ по симуляции съедает выигрыш",
+                             gas=gas, **info)
+                return None
+        try:
+            res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
+        except Exception as e:
+            self.stats["failed"] += 1
+            self.journal("failed", error=str(e)[:300], **info)
+            return None
+        self.sent_today += 1
+        self.stats["sent"] += 1
+        fee = tx_fee(res)
+        self.stats["gas"] += fee
+        self.stats["gross"] += o.gross
+        self.journal("sent", txhash=res.get("txhash"), fee=fee, **info)
+        return res
+
+    def run(self, once=False):
+        while True:
+            try:
+                self.step()
+            except TraderError as e:
+                self.journal("error", text=str(e)[:300])
+            if once:
+                return
+            time.sleep(int(self.cfg["interval"]))
+
+
+def make_wallet(cfg):
+    import wallet  # noqa: E402  (protocol/daemon)
+    if cfg.get("key"):
+        key = bytes.fromhex(cfg["key"])
+    else:
+        with open(cfg["key_file"]) as f:
+            key = bytes.fromhex(f.read().strip())
+    return wallet.Wallet(cfg["account"], key, rest=cfg["rest"],
+                         chain_id=cfg["chain_id"],
+                         gas_prices=cfg["gas_prices"],
+                         wait=int(cfg.get("tx_wait") or 120))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    cfg = load_config(a.config)
+    w = None if cfg["dry_run"] else make_wallet(cfg)
+    log.info("сейф %s, мандат %s, %s", cfg["account"], cfg["mandate"],
+             "БЕЗ СДЕЛОК (dry_run)" if cfg["dry_run"] else "СДЕЛКИ ВКЛЮЧЕНЫ")
+    ArbBot(cfg, wallet=w).run(once=a.once)
+
+
+if __name__ == "__main__":
+    main()

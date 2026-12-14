@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Проверка поиска кругов и арбитражного бота без сети.
+
+    python3 test_routes.py
+"""
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import routes  # noqa: E402
+import arb_bot  # noqa: E402
+
+AXM = "uaxm"
+A, B, C = "axm1aaaa", "axm1bbbb", "axm1cccc"
+
+
+def snap_triangle(skew=1.10):
+    """AXM/A, A/B, AXM/B. В A/B токен A дешевле на skew: круг AXM→A→B→AXM
+    выгоден, обратный — нет."""
+    return {
+        "p_a": [AXM, "1000000000", A, "2000000000"],          # 1 AXM = 2 A
+        "p_ab": [A, "2000000000", B, str(int(1000000000 * skew))],
+        "p_b": [AXM, "1000000000", B, "1000000000"],          # 1 AXM = 1 B
+    }
+
+
+FEES = {"p_a": 0.012, "p_ab": 0.024, "p_b": 0.012}
+
+
+class Math(unittest.TestCase):
+    def test_composition_is_exact(self):
+        h1 = routes.hop_curve(1000, 3000, 0.012)
+        h2 = routes.hop_curve(5000, 700, 0.024)
+        c = routes.compose(h1, h2)
+        for x in (1, 10, 123.4, 1000, 99999):
+            direct = routes.apply(h2, routes.apply(h1, x))
+            self.assertAlmostEqual(routes.apply(c, x), direct, places=9)
+
+    def test_best_input_is_the_maximum(self):
+        route = routes.cycles(routes.edges(snap_triangle(), FEES))
+        best = None
+        for r in route:
+            x, g = routes.best_input(routes.curve_of(r))
+            if g > 0:
+                best = (r, x, g)
+        r, x, g = best
+        cur = routes.curve_of(r)
+        for k in (0.5, 0.9, 0.99, 1.01, 1.1, 2):
+            self.assertLessEqual(routes.apply(cur, x * k) - x * k, g + 1e-6)
+
+    def test_balanced_pools_give_nothing(self):
+        found = routes.best_routes(snap_triangle(skew=1.0), FEES)
+        self.assertEqual(found, [])
+
+    def test_fees_eat_small_skew(self):
+        # 3 % перекоса меньше, чем 1,2 + 2,4 + 1,2 % комиссий.
+        self.assertEqual(routes.best_routes(snap_triangle(1.03), FEES), [])
+        self.assertTrue(routes.best_routes(snap_triangle(1.06), FEES))
+
+
+class Cycles(unittest.TestCase):
+    def test_two_three_four_hops(self):
+        snap = dict(snap_triangle())
+        snap["p_a2"] = [A, "2000000", AXM, "1000000"]        # второй пул AXM/A
+        snap["p_bc"] = [B, "1000000", C, "1000000"]
+        snap["p_c"] = [C, "1000000", AXM, "1000000"]
+        cyc = routes.cycles(routes.edges(snap, {}), AXM, 2, 4)
+        lens = sorted({len(c) for c in cyc})
+        self.assertEqual(lens, [2, 3, 4])
+        for c in cyc:
+            self.assertEqual(c[0].given, AXM)
+            self.assertEqual(c[-1].got, AXM)
+            pools = [h.pool for h in c]
+            self.assertEqual(len(pools), len(set(pools)))
+            mids = [h.got for h in c[:-1]]
+            self.assertEqual(len(mids), len(set(mids)))
+            for h1, h2 in zip(c, c[1:]):
+                self.assertEqual(h1.got, h2.given)
+        self.assertFalse(any(len(c) == 4 for c in routes.cycles(
+            routes.edges(snap, {}), AXM, 2, 3)))
+
+    def test_whitelist(self):
+        g = routes.edges(snap_triangle(), FEES, pools={"p_a", "p_b"})
+        self.assertEqual(routes.cycles(g), [])
+
+    def test_message(self):
+        o = routes.best_routes(snap_triangle(), FEES)[0]
+        self.assertEqual(o.name(), "AXM→m1aaaa→m1bbbb→AXM")
+        m = o.message(50)["route"]
+        self.assertEqual([h["pool"] for h in m["hops"]], ["p_a", "p_ab", "p_b"])
+        self.assertEqual([h["input"] for h in m["hops"]], ["token1", "token1", "token2"])
+        self.assertGreater(int(m["min_return"]), int(m["amount"]))
+        self.assertLessEqual(int(m["min_return"]), o.out)
+
+    def test_cap_and_gas(self):
+        free = routes.best_routes(snap_triangle(), FEES)[0]
+        capped = routes.best_routes(snap_triangle(), FEES, cap=1_000_000)[0]
+        self.assertEqual(capped.amount, 1_000_000)
+        self.assertLess(capped.gross, free.gross)
+        taxed = routes.best_routes(snap_triangle(), FEES, gas=lambda h: 10 ** 12)
+        self.assertLess(taxed[0].net, 0)
+
+
+class Backtest(unittest.TestCase):
+    def test_windows(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "prices-20261214.jsonl")
+            with open(path, "w") as f:
+                for i, skew in enumerate([1.0, 1.1, 1.1, 1.0, 1.1]):
+                    f.write(json.dumps({"t": 1000 + 300 * i,
+                                        "pools": snap_triangle(skew)}) + "\n")
+            stat, snaps, ts = routes.backtest([path], FEES, {A: "A", B: "B"})
+            self.assertEqual(snaps, 5)
+            st = stat["AXM→A→B→AXM (3 ш.)"]
+            self.assertEqual(st["win"], 3)
+            self.assertEqual(len(st["ep"]), 2)
+            text = routes.report(stat, snaps, ts, 0.0007, 0.01)
+            self.assertIn("AXM→A→B→AXM", text)
+
+
+# --- бот --------------------------------------------------------------------
+
+class FakeLcd:
+    def __init__(self, snap, balance=50_000_000, limit=None):
+        self.snap = snap
+        self.bal = balance
+        self.limit = limit or {"per_trade": "10000000", "daily": "30000000",
+                               "day": 0, "spent": "0"}
+
+    def smart(self, contract, q):
+        if "trade_policy" in q:
+            tok = lambda t: {"native": t} if t == AXM else {"cw20": t}
+            return {"pairs": [[p, {"orders": "o", "token1": tok(v[0]),
+                                   "token2": tok(v[2])}]
+                              for p, v in self.snap.items()],
+                    "limits": [["native:uaxm", self.limit]]}
+        if "fee" in q:
+            return {"lp_fee_percent": str(FEES[contract] * 100),
+                    "protocol_fee_percent": "0"}
+        if "token_info" in q:
+            return {"symbol": contract[-4:].upper()}
+        if "info" in q:
+            p = self.snap[contract]
+            tok = lambda t: {"native": t} if t == AXM else {"cw20": t}
+            return {"token1_denom": tok(p[0]), "token1_reserve": p[1],
+                    "token2_denom": tok(p[2]), "token2_reserve": p[3]}
+        raise AssertionError(q)
+
+    def balance(self, address, asset):
+        return self.bal
+
+
+class FakeWallet:
+    gas_adjustment = 1.3
+
+    def __init__(self, gas=900_000, fail=False):
+        self.sent, self.gas, self.fail = [], gas, fail
+
+    def simulate(self, msg, contract=None):
+        if self.fail:
+            raise RuntimeError("route return below min_return")
+        return self.gas
+
+    def send(self, msg, contract=None):
+        self.sent.append(msg)
+        return {"txhash": "ABC", "tx": {"tx": {"auth_info": {"fee": {
+            "amount": [{"denom": "uaxm", "amount": "2925"}]}}}}}
+
+
+class FakeModel:
+    def __init__(self, text):
+        self.text, self.prompts = text, []
+
+    def decide(self, prompt):
+        self.prompts.append(prompt)
+        return {"action": "hold", "raw": self.text,
+                "verification": {"job_id": 7, "verdict": "valid"}}
+
+
+class Bot(unittest.TestCase):
+    def cfg(self, d, **kw):
+        c = dict(arb_bot.DEFAULTS)
+        c.update({"account": "vault", "state": os.path.join(d, "s.json"),
+                  "journal": os.path.join(d, "j.jsonl"),
+                  "gas_prices": "0.0025uaxm"})
+        c.update(kw)
+        return c
+
+    def journal(self, d):
+        with open(os.path.join(d, "j.jsonl")) as f:
+            return [json.loads(l) for l in f]
+
+    def test_dry_run_writes_route(self):
+        with tempfile.TemporaryDirectory() as d:
+            bot = arb_bot.ArbBot(self.cfg(d), lcd=FakeLcd(snap_triangle()),
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            rec = self.journal(d)[-1]
+            self.assertEqual(rec["kind"], "dry_run")
+            self.assertEqual(rec["hops"], 3)
+            self.assertLessEqual(rec["amount"], 5_000_000)   # max_trade
+            self.assertIn("route", rec["msg"]["trade"])
+
+    def test_sends_within_vault_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            lcd = FakeLcd(snap_triangle(), balance=50_000_000,
+                          limit={"per_trade": "2000000", "daily": "30000000",
+                                 "day": 3, "spent": "29500000"})
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=lcd,
+                                 wallet=w, clock=lambda: 86400 * 3 + 5)
+            bot.step()
+            self.assertEqual(len(w.sent), 1)
+            amount = int(w.sent[0]["trade"]["route"]["amount"])
+            self.assertEqual(amount, 500_000)               # остаток суток
+            self.assertEqual(self.journal(d)[-1]["kind"], "sent")
+            self.assertEqual(bot.stats["sent"], 1)
+
+    def test_simulation_failure_skips(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet(fail=True)
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False),
+                                 lcd=FakeLcd(snap_triangle()), wallet=w,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(w.sent, [])
+            self.assertEqual(self.journal(d)[-1]["kind"], "skip")
+
+    def test_expensive_gas_skips(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet(gas=900_000)
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, gas_prices="1.5uaxm"),
+                                 lcd=FakeLcd(snap_triangle(1.07)), wallet=w,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(w.sent, [])
+
+    def test_model_mandate_controls_bot(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel('<think>...</think> {"enabled": true, '
+                              '"max_trade_axm": 1.5, "min_profit_axm": 0.001, '
+                              '"max_hops": 9, "reason": "окна есть"}')
+            bot = arb_bot.ArbBot(self.cfg(d, mandate="model"),
+                                 lcd=FakeLcd(snap_triangle()), model=model,
+                                 clock=lambda: 86400 * 3)
+            self.assertFalse(bot.mandate["enabled"])         # до мандата выключен
+            bot.step()
+            m = bot.mandate
+            self.assertTrue(m["enabled"])
+            self.assertEqual(m["max_trade"], 1_500_000)
+            self.assertEqual(m["min_profit"], 20_000)        # не ниже жёсткого
+            self.assertEqual(m["max_hops"], 4)               # не выше жёсткого
+            kinds = [r["kind"] for r in self.journal(d)]
+            self.assertEqual(kinds, ["mandate", "dry_run"])
+            self.assertEqual(self.journal(d)[0]["verification"]["job_id"], 7)
+            self.assertEqual(self.journal(d)[1]["amount"], 1_500_000)
+            bot.step()                                       # мандат на сутки
+            self.assertEqual(len(model.prompts), 1)
+
+    def test_model_can_switch_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel('{"enabled": false, "reason": "газ дороже"}')
+            bot = arb_bot.ArbBot(self.cfg(d, mandate="model"),
+                                 lcd=FakeLcd(snap_triangle()), model=model,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual([r["kind"] for r in self.journal(d)], ["mandate"])
+
+    def test_garbage_mandate_means_off(self):
+        m = arb_bot.clamp_mandate(arb_bot.parse_mandate("не знаю"),
+                                  dict(arb_bot.DEFAULTS))
+        self.assertFalse(m["enabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()
