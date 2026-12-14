@@ -678,6 +678,31 @@ class Loop:
                 self.say(f"  {job_id}: связку не дописали ({e})")
         return r["msg"]
 
+    def text_ready(self, job_id, job):
+        """Текст запроса достаётся — тогда задание стоит брать.
+
+        `claim_job` — сделка за газ, а взятое задание без текста держит
+        узел, пока его не отметят неподъёмным. 14.12 восемь заданий подряд
+        (26–33) остались без текста, и узел брал каждое: газ за взятие и
+        очередь, до живого вопроса трейдера (№34) так и не дошедшая. Теперь
+        текст проверяется ДО взятия; нет его три круга подряд — задание
+        отмечается неподъёмным и не берётся вовсе.
+        """
+        raw, _src, why = delivery.fetch_verified(
+            self.prompt_sources(job),
+            (f"{job.get('prompt_hash')}.txt", f"{int(job_id)}.txt"),
+            delivery.prompt_check(job))
+        if raw is not None:
+            self.state.get("absent", {}).pop(str(int(job_id)), None)
+            return True
+        self.say(f"  {job_id}: текста запроса нет — задание не беру")
+        if note_absent(self.state, job_id, why):
+            self.mark_unservable(job_id, "текста запроса нет ни в одном "
+                                         "источнике, не взято")
+        else:
+            save_state(self.state_path, self.state)
+        return False
+
     def mark_unservable(self, job_id, why):
         got = self.state.setdefault("unservable", [])
         if int(job_id) not in got:
@@ -813,6 +838,10 @@ class Loop:
             job_id = a["job_id"]
             if a["do"] == "skip":
                 self.say(f"  {job_id}: пропуск — {a['why']}")
+                skipped.append(a)
+                continue
+            if (a["do"] == "claim_job"
+                    and not self.text_ready(job_id, jobs[job_id])):
                 skipped.append(a)
                 continue
             self.say(f"  {job_id}: {a['do']} — {a['why']}")
