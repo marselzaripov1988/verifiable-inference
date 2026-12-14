@@ -1,0 +1,12 @@
+{
+  "a": {"name": "axiome-3", "dir": "/root/pool-watch", "gas": 0.0007},
+  "b": {"name": "crossfi-fork", "dir": "/root/pool-watch-b", "gas": 0.0007},
+  "assets": {
+    "uaxm": "ibc/AXM-В-СЕТИ-B",
+    "axm1p4zr3hqq2dx72a02zewer8w9zwwv8nsx6xsyatruslqg2vmxftdshqc93d": "ibc/LSTB-В-СЕТИ-B"
+  },
+  "ibc_cost": 0.02,
+  "rebalance_every": 10,
+  "latency": 60,
+  "min_gain": 0.01
+}

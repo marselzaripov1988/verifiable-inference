@@ -1,0 +1,48 @@
+# Что есть из IBC в живой axiome-3 — только чтение, без ключей.
+#
+# Почему здесь: из рабочей среды LCD Axiome недоступен, раннер GitHub до
+# него доходит. Тот же прогон проверяет расчёт межсетевых окон на
+# искусственных срезах. Итог — в сводке прогона и в артефакте ibc-probe.
+name: IBC в axiome-3
+
+on:
+  workflow_dispatch:
+    inputs:
+      lcd:
+        description: адреса LCD через пробел
+        default: https://axm-lcd.trickle.pro https://api-chain.axiomechain.org
+  pull_request:
+    paths:
+      - protocol/ibc-arb/**
+      - .github/workflows/ibc-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: проверки расчёта
+        working-directory: protocol/ibc-arb
+        run: python3 -m unittest -v test_ibc_arb
+
+      - name: IBC в живой сети
+        working-directory: protocol/ibc-arb
+        env:
+          LCDS: ${{ inputs.lcd || 'https://axm-lcd.trickle.pro https://api-chain.axiomechain.org' }}
+        run: |
+          # shellcheck disable=SC2086 — адреса через пробел
+          python3 ibc_probe.py $LCDS -o probe.md --json probe.json
+          cat probe.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ibc-probe
+          path: |
+            protocol/ibc-arb/probe.md
+            protocol/ibc-arb/probe.json
