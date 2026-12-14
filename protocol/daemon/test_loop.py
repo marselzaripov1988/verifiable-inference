@@ -46,6 +46,12 @@ import delivery  # noqa: E402
 import loop  # noqa: E402
 import tx  # noqa: E402
 
+# Циклы в тестах берут задания без настоящих источников текста: проверка
+# текста до взятия здесь подменена «текст есть». Настоящая проверяется
+# в test_tekst_ischez через REAL_TEXT_READY.
+REAL_TEXT_READY = loop.Loop.text_ready
+loop.Loop.text_ready = lambda self, job_id, job: True
+
 fails = []
 
 
@@ -927,6 +933,28 @@ def test_tekst_ischez():
     claims = [a["job_id"] for a in acts if a["do"] == "claim_job"]
     ok(claims == [29],
        f"узел берёт следующее задание, а не держит пустое (вышло {acts})")
+
+    print("\n### задание без текста не берётся вовсе: газ за взятие не тратится")
+    have = {30}
+    saved = delivery.fetch_verified
+
+    def fetch(sources, names, check):
+        n = int(names[1].split(".")[0])
+        return (b"x", "src", []) if n in have else (None, None, gone)
+    delivery.fetch_verified = fetch
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            lp = loop.Loop("http://rest", "axm1c", tx.DryRun(),
+                           "http://vllm/v1", CFG["pinned_model"],
+                           state_path=os.path.join(d, "s.json"),
+                           out=open(os.devnull, "w"))
+            got = [REAL_TEXT_READY(lp, 29, job("open")) for _ in range(3)]
+            ok(got == [False] * 3, "нет текста — не берётся")
+            ok(29 in lp.state.get("unservable", []),
+               f"на третий круг отмечено неподъёмным ({lp.state})")
+            ok(REAL_TEXT_READY(lp, 30, job("open")), "текст есть — берётся")
+    finally:
+        delivery.fetch_verified = saved
 
 
 def main():
