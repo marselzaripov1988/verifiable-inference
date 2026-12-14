@@ -103,6 +103,19 @@ class Tick(unittest.TestCase):
         self.assertTrue(any("не остановились" in m and "node1 (1)" in m for m in out[2]))
         self.assertFalse(any("не остановились" in m for m in out[3]))  # раз в день
 
+    def test_schedule_off(self):
+        """Узлы по сигналу (будильник): проверки часов выключены."""
+        self.nodes.update({"node1": {"instance": 1}})
+        conf = dict(CONF, storozh={"up_check": None, "down_check": None})
+        st, out = None, []
+        for now, insts in [(at("18:30"), []), (at("19:05"), []),
+                           (at("20:40"), [inst(1)])]:
+            st, msgs = storozh.tick(conf, {str(i["id"]): i for i in insts},
+                                    st, now, lambda url: False)
+            out.append(msgs)
+        self.assertFalse(any("расписан" in m for msgs in out for m in msgs),
+                         out)
+
     def test_node_image_without_state_counts_for_down(self):
         out = self.run_ticks([(at("18:30"), []), (at("20:40"), [inst(3)])])
         self.assertTrue(any("не остановились" in m for m in out[1]))
