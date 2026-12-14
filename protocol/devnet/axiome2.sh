@@ -97,6 +97,10 @@ for i in $(seq 1 120); do
 done
 [ "$H" -ge 2 ] || { tail -40 /tmp/node.log; fail "блоки не идут"; }
 NET=$(axmd status | jq -r '[.. | objects | .network? // empty] | first')
+# Идентификатор сети задаёт сценарий генезиса Axiome (был demo, стал
+# devdev), поэтому берём его у узла.
+CH=$NET
+TX="--chain-id $CH --keyring-backend test -y -o json --gas auto --gas-adjustment 1.5 --broadcast-mode sync"
 ok "узел работает, сеть $NET, высота $H"
 
 ALICE=$(addr alice); ANN=$(addr ann); JOE=$(addr joe); BOB=$(addr bob)
