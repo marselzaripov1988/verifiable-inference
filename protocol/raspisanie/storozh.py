@@ -186,6 +186,13 @@ def tick(conf, insts, st, now, chat_check=chat_ok):
 
     # 2. расписание узлов
     done = st["done"]
+    if not s["up_check"] or not s["down_check"]:
+        # Расписания нет: узлы поднимает будильник по сигналу цен
+        # (budilnik.py), и «в 19:05 должны работать» неверно. Долгую
+        # работу по-прежнему ловит ⏰ long_hours.
+        if first:
+            msgs = []
+        return st, msgs
     up_t, down_t = today_at(now_msk, s["up_check"]), today_at(now_msk, s["down_check"])
     if up_t <= now_msk < down_t and done.get("up") != day:
         done["up"] = day
