@@ -328,6 +328,8 @@ def launch_cmd(conf, endpoint):
            f"VLLM_PORT=8000 BUNDLE_PORT=8081 PYTHONUNBUFFERED=1 "
            f"MAX_TOKENS={int(conf.get('max_tokens', 2048))} "
            f"CHAIN_ID={shlex.quote(chain_id(conf))}")
+    if conf.get("gas_prices"):
+        env += " GAS_PRICES=" + shlex.quote(conf["gas_prices"])
     if conf.get("relay_url"):
         env += " RELAY_URL=" + shlex.quote(conf["relay_url"])
     if conf.get("worker_lcd"):

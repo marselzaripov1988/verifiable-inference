@@ -13,8 +13,9 @@ set -uo pipefail
 
 REST=${REST:-https://axm-lcd.trickle.pro}
 RPC=${RPC:-https://api-chain.axiomechain.org}
-CHAIN_ID=${CHAIN_ID:-axiome-1}
-GAS_PRICES=${GAS_PRICES:-0.0025uaxm}
+CHAIN_ID=${CHAIN_ID:-axiome-3}
+GAS_PRICES=${GAS_PRICES:-0.05uaxm}
+TX_WAIT=${TX_WAIT:-600}
 MODEL=${MODEL:-}   # пусто — взять из цепочки (pinned_model), см. шаг 2
 DTYPE=${DTYPE:-bfloat16}
 MAX_TOKENS=${MAX_TOKENS:-200}
@@ -188,7 +189,7 @@ exec python3 -u loop.py \
     --model "$MODEL" --dtype "$DTYPE" \
     --send --key node --binary axmd \
     --node "$RPC" --chain-id "$CHAIN_ID" --keyring-backend test \
-    --gas-prices "$GAS_PRICES" \
+    --gas-prices "$GAS_PRICES" --tx-wait "$TX_WAIT" \
     "${delivery_args[@]}" \
     --prompts "$PROMPTS" --bundles "$BUNDLES" \
     --state "$NODE_HOME/loop-state.json" --sign-key "$NODE_HOME/sign.key" \

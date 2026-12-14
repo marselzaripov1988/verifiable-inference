@@ -49,6 +49,13 @@ class RelayNetwork(unittest.TestCase):
              patch.object(vecher.time, "sleep"):
             self.assertFalse(vecher.start_worker_link(72, "worker.example.org", 2222))
 
+    def test_gas_prices_from_conf(self):
+        cmd = vecher.launch_cmd({"contract": "axm1x", "gas_prices": "0.05uaxm"},
+                                "http://1.2.3.4:1")
+        self.assertIn("GAS_PRICES=0.05uaxm", cmd)
+        self.assertNotIn("GAS_PRICES", vecher.launch_cmd({"contract": "axm1x"},
+                                                         "http://1.2.3.4:1"))
+
     def test_chain_id_from_conf(self):
         conf = {"contract": "axm1x", "chain_id": "axiome-2"}
         self.assertIn("CHAIN_ID=axiome-2", vecher.launch_cmd(conf, "http://1.2.3.4:1"))
