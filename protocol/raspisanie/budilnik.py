@@ -39,7 +39,47 @@ DEFAULTS = {
     "cap_min": 50,             # от запуска — уничтожить без ожидания
     "vecher": "/opt/vecher/vecher.py",
     "log": "/var/log/vecher.log",
+    # Кошельки, платящие газ: {"node1": "axm1…", "агент": "axm1…"}. Раз в
+    # сутки остатки пишутся в журнал, а ниже min_axm — предупреждение
+    # админам в Telegram: при газе 1,5 вопрос стоит ≈ 1 AXM газа.
+    "wallets": {},
+    "min_axm": 3,
 }
+
+
+def balance_uaxm(conf, address):
+    url = (f"{conf['rest'].rstrip('/')}/cosmos/bank/v1beta1/balances/"
+           f"{address}/by_denom?denom=uaxm")
+    with vecher.urllib.request.urlopen(url, timeout=20) as r:
+        return int(json.loads(r.read())["balance"]["amount"])
+
+
+def check_wallets(conf, s, st, now, force=False, balance=balance_uaxm,
+                  notify=None):
+    """Раз в сутки (по UTC): остатки кошельков в журнал; ниже min_axm —
+    предупреждение. Только читает остатки, ничего не переводит."""
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if not s["wallets"] or (st.get("wallets_day") == day and not force):
+        return []
+    low, parts = [], []
+    for name, addr in s["wallets"].items():
+        try:
+            axm = balance(conf, addr) / 1e6
+        except Exception as e:  # noqa: BLE001 — остаток подождёт
+            parts.append(f"{name}: не прочитан ({type(e).__name__})")
+            continue
+        parts.append(f"{name} {axm:.2f}")
+        if axm < float(s["min_axm"]):
+            low.append(f"{name} ({addr}): {axm:.2f} AXM")
+    say("кошельки, AXM: " + ", ".join(parts))
+    if low:
+        text = (f"⚠️ Мало AXM на газ (меньше {s['min_axm']}): "
+                + "; ".join(low) + ". Пополните, иначе узлы и агент "
+                "не смогут отправлять сделки.")
+        say(text)
+        (notify or vecher.notify)(conf, text)
+    st["wallets_day"] = day
+    return low
 
 
 def settings(conf):
@@ -120,11 +160,53 @@ def note(st, key, text):
         say(text)
 
 
-def tick(conf, clock=time.time, run=run_vecher):
+def limit_reason(s, starts, now, pairs):
+    """Почему по сигналу нельзя поднять узлы сейчас (None — можно) и ключ
+    причины, чтобы не повторять её в журнале."""
+    gap = int(float(s["min_gap_h"]) * 3600)
+    if starts and now - max(starts) < gap:
+        left = (max(starts) + gap - now + 59) // 60
+        return "gap", (f"сигнал ({pairs}), но прошлый запуск был меньше "
+                       f"{s['min_gap_h']} ч назад — жду ещё {left} мин")
+    if len(starts) >= int(s["max_per_day"]):
+        return "day", (f"сигнал ({pairs}), но за сутки уже {len(starts)} "
+                       f"запуска — предел {s['max_per_day']}")
+    return None
+
+
+def dry_tick(conf, s, st, sig, now):
+    """Только сказать, что будильник сделал бы: машин не арендует, файлов
+    и состояния не трогает, в Telegram не пишет."""
+    check_wallets(conf, s, dict(st), now, force=True,
+                  notify=lambda c, t: None)
+    if st.get("up_at"):
+        say(f"проверка: узлы подняты будильником "
+            f"{(now - int(st['up_at'])) // 60} мин назад")
+        return
+    if not sig or not sig.get("pairs"):
+        say("проверка: " + ("сигнала нет (трейдер не писал сигнал "
+                            f"{s['signal_max_age'] // 60} мин)" if not sig
+                            else "сигнал пуст — решать нечего")
+            + " — узлы не поднимаю")
+        return
+    pairs = ", ".join(sig["pairs"])
+    starts = [t for t in st.get("starts", []) if now - t < 86400]
+    why = limit_reason(s, starts, now, pairs)
+    if why:
+        say("проверка: " + why[1])
+        return
+    say(f"проверка: сигнал ({pairs}) — поднял бы узлы, запуск "
+        f"{len(starts) + 1} за сутки")
+
+
+def tick(conf, clock=time.time, run=run_vecher, dry=False):
     s = settings(conf)
     now = int(clock())
     st = load()
     sig = read_signal(s, now)
+    if dry:
+        return dry_tick(conf, s, st, sig, now)
+    check_wallets(conf, s, st, now)
     if st.get("up_at"):
         up_at = int(st["up_at"])
         ready = int(st.get("ready_at") or 0)
@@ -147,16 +229,9 @@ def tick(conf, clock=time.time, run=run_vecher):
     pairs = ", ".join(sig["pairs"])
     starts = [t for t in st.get("starts", []) if now - t < 86400]
     st["starts"] = starts
-    gap = int(float(s["min_gap_h"]) * 3600)
-    if starts and now - max(starts) < gap:
-        left = (max(starts) + gap - now + 59) // 60
-        note(st, "gap", f"сигнал ({pairs}), но прошлый запуск был меньше "
-                 f"{s['min_gap_h']} ч назад — жду ещё {left} мин")
-        save(st)
-        return
-    if len(starts) >= int(s["max_per_day"]):
-        note(st, "day", f"сигнал ({pairs}), но за сутки уже {len(starts)} запуска "
-                 f"— предел {s['max_per_day']}")
+    why = limit_reason(s, starts, now, pairs)
+    if why:
+        note(st, *why)
         save(st)
         return
     st.pop("held", None)
@@ -178,7 +253,7 @@ def tick(conf, clock=time.time, run=run_vecher):
 
 def main():
     conf = vecher.load_conf()
-    tick(conf)
+    tick(conf, dry="--dry" in sys.argv[1:])
     return 0
 
 
