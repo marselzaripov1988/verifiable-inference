@@ -38,6 +38,8 @@ jobs:
           # shellcheck disable=SC2086 — адреса через пробел
           python3 ibc_probe.py $LCDS -o probe.md --json probe.json
           cat probe.md >> "$GITHUB_STEP_SUMMARY"
+          # Итог ещё и пометкой прогона: её читает API GitHub без скачивания логов.
+          python3 -c 'import sys; t=open("probe.md").read()[:3900]; print("::notice title=IBC::" + t.replace("%","%25").replace("\r","").replace("\n","%0A"))'
 
       - uses: actions/upload-artifact@v4
         if: always()
