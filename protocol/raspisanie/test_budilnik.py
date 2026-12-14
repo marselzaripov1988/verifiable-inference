@@ -100,6 +100,29 @@ class Tick(unittest.TestCase):
         self.tick(t)
         self.assertEqual(self.calls.count(("up",)), 4)
 
+    def test_dry_only_logs(self):
+        self.signal(T0, ["A"])
+        budilnik.tick(self.conf, clock=lambda: T0, run=self.run_, dry=True)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(self.gate))
+        self.assertEqual(budilnik.load(), {})
+        self.assertTrue(any("поднял бы узлы" in m for m in self.logs),
+                        self.logs)
+
+    def test_wallets_daily_warning(self):
+        s = dict(budilnik.DEFAULTS, wallets={"node1": "a1", "агент": "a2"})
+        sent, st = [], {}
+        bal = {"a1": 2_500_000, "a2": 14_000_000}
+        low = budilnik.check_wallets({}, s, st, T0,
+                                     balance=lambda c, a: bal[a],
+                                     notify=lambda c, t: sent.append(t))
+        self.assertEqual(len(low), 1)
+        self.assertIn("node1", sent[0])
+        again = budilnik.check_wallets({}, s, st, T0 + 600,
+                                       balance=lambda c, a: bal[a],
+                                       notify=lambda c, t: sent.append(t))
+        self.assertEqual((again, len(sent)), ([], 1))   # раз в сутки
+
     def test_failed_up_destroys_and_counts(self):
         self.rc_up = 1
         self.signal(T0, ["A"])
