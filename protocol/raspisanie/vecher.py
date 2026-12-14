@@ -398,25 +398,56 @@ def node_up(conf, node, avoid_machines, tried, results):
             results[name] = False
             return
         ip, p22, p8081 = addr(inst, conf.get("relay_url"))
-        if wait_ssh(ip, p22):
-            break
-        log(name, f"ssh {ip}:{p22} не пускает — уничтожаю и беру другую")
+        if not wait_ssh(ip, p22):
+            log(name, f"ssh {ip}:{p22} не пускает — уничтожаю и беру другую")
+            destroy(conf, name, inst["id"])
+            save_instance(name, None)
+            inst = None
+            continue
+
+        endpoint = conf.get("relay_url") or f"http://{ip}:{p8081}"
+        if conf.get("worker_lcd") and not start_worker_link(inst["id"], ip, p22, chain_id(conf)):
+            log(name, "ОТКАЗ: узел Axiome недоступен через SSH-туннель")
+            results[name] = False
+            return
+        if ssh(ip, p22, RUNNING)[1].endswith("да"):
+            log(name, "петля уже работает — не трогаю")
+            results[name] = True
+            return
+        if key is None:
+            key = key_hex(node["key"])
+        code, out = ssh(ip, p22, launch_cmd(conf, endpoint), stdin=key + "\n")
+        key = None
+        log(name, f"start.sh: {out[-80:]}; адрес доставки {endpoint}")
+        why = launch_wait(conf, ip, p22)
+        if why is None:
+            log(name, "узел работает")
+            results[name] = ensure_conformance(conf, name, ip, p22)
+            return
+        # Машина не завелась (vLLM не поднялся, проба не пройдена, нет
+        # параметров из цепочки): держать её — платить за пустое. Ключ
+        # стирается, машина уничтожается, её хост запоминается плохим на
+        # BAD_DAYS дней, и в счёт тех же попыток берётся другая.
+        log(name, f"ОТКАЗ на машине: {why[-300:]} — стираю ключ, уничтожаю "
+                  f"и беру другую")
+        try:
+            ssh(ip, p22, WIPE, timeout=90)
+        except subprocess.TimeoutExpired:
+            log(name, "ssh не ответил — ключ на машине мог остаться")
+        mark_bad(inst.get("machine_id"), why)
+        avoid_machines.add(inst.get("machine_id"))
         destroy(conf, name, inst["id"])
         save_instance(name, None)
         inst = None
+        if tries >= conf["rent_tries"]:
+            log(name, "ОТКАЗ: попытки аренды кончились")
+            results[name] = False
+            return
 
-    endpoint = conf.get("relay_url") or f"http://{ip}:{p8081}"
-    if conf.get("worker_lcd") and not start_worker_link(inst["id"], ip, p22, chain_id(conf)):
-        log(name, "ОТКАЗ: узел Axiome недоступен через SSH-туннель")
-        results[name] = False
-        return
-    if ssh(ip, p22, RUNNING)[1].endswith("да"):
-        log(name, "петля уже работает — не трогаю")
-        results[name] = True
-        return
-    code, out = ssh(ip, p22, launch_cmd(conf, endpoint), stdin=key + "\n")
-    key = None
-    log(name, f"start.sh: {out[-80:]}; адрес доставки {endpoint}")
+
+def launch_wait(conf, ip, p22):
+    """Ждать, пока петля на машине заработает. None — заработала, иначе
+    причина отказа."""
     end = time.time() + conf["ready_wait_min"] * 60
     while time.time() < end:
         time.sleep(20)
@@ -428,15 +459,39 @@ def node_up(conf, node, avoid_machines, tried, results):
         except subprocess.TimeoutExpired:
             continue
         if "ОТКАЗ" in out:
-            log(name, f"ОТКАЗ на машине: {out[-300:]}")
-            results[name] = False
-            return
+            return out
         if out.startswith("петля"):
-            log(name, "узел работает")
-            results[name] = ensure_conformance(conf, name, ip, p22)
-            return
-    log(name, "ОТКАЗ: петля не поднялась вовремя, см. /root/node.log на машине")
-    results[name] = False
+            return None
+    return "петля не поднялась вовремя, см. /root/node.log на машине"
+
+
+#: Сколько дней не брать хост, на котором узел не завёлся.
+BAD_DAYS = 7
+
+
+def bad_machines(now=None):
+    """Хосты, на которых узел недавно не завёлся: {machine_id: до когда}."""
+    p = HOME / "bad_machines.json"
+    now = now or time.time()
+    try:
+        got = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {int(k): v for k, v in got.items() if float(v.get("until", 0)) > now}
+
+
+def mark_bad(machine_id, why, now=None):
+    if machine_id is None:
+        return
+    now = now or time.time()
+    with _state_lock:
+        got = bad_machines(now)
+        got[int(machine_id)] = {"until": now + BAD_DAYS * 86400,
+                                "why": str(why)[-200:]}
+        tmp = HOME / "bad_machines.json.tmp"
+        tmp.write_text(json.dumps({str(k): v for k, v in got.items()},
+                                  ensure_ascii=False, indent=1))
+        tmp.replace(HOME / "bad_machines.json")
 
 
 #: Сдать пробу, если в цепочке её нет или она к старой версии эталона.
@@ -564,7 +619,12 @@ def cmd_up(conf):
     if left is not None and left <= 0:
         log("итог", "денег на vast.ai нет — узлы не поднимаю")
         return 1
-    avoid, tried, results = set(), set(), {}
+    # Хосты, на которых узел недавно не завёлся, не берём несколько дней:
+    # самые дешёвые предложения часто и есть такие (медленная загрузка
+    # модели, сбой пробы), и без памяти их брали бы снова каждый вечер.
+    avoid, tried, results = set(bad_machines()), set(), {}
+    if avoid:
+        log("аренда", f"не беру хосты {sorted(avoid)}: недавно не завелись")
     threads = [threading.Thread(target=node_up, args=(conf, n, avoid, tried, results))
                for n in conf["nodes"]]
     for t in threads:
