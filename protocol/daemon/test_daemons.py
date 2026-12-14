@@ -769,6 +769,22 @@ def test_sroki_v_demonah():
     want = int(_dt.datetime(2026, 10, 26, 12, 0, 0,
                             tzinfo=_dt.timezone.utc).timestamp())
     ok(t == want, f"время блока разобрано (вышло {t}, ждали {want})")
+    # Публичный LCD иногда отдаёт тело сжатым gzip без запроса: это не
+    # «цепочка недоступна», а то же время блока.
+    import gzip as _gz
+    class Z(R):
+        def read(self): return _gz.compress(R.read(self))
+    seen = []
+    def zopen(req, timeout=20):
+        seen.append(req.get_header("Accept-encoding"))
+        return Z("2026-10-26T12:00:00.123456789Z")
+    _ur.urlopen = zopen
+    try:
+        tz = chain.chain_time("http://rest")
+    finally:
+        _ur.urlopen = saved
+    ok(tz == want, f"сжатое gzip тело распаковано (вышло {tz})")
+    ok(seen == ["identity"], f"сжатие не запрашивается (заголовок {seen})")
     _ur.urlopen = lambda url, timeout=20: R("не время")
     try:
         chain.chain_time("http://rest")
