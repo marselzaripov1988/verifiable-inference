@@ -901,7 +901,36 @@ def test_gaz():
         chain.balance = real
 
 
+def test_tekst_ischez():
+    print("\n### текста запроса нет нигде — задание не держит узел")
+    gone = ["https://a/x.txt: не прочитано: HTTP Error 404: Not Found",
+            "/root/prompts/x.txt: не прочитано: [Errno 2] No such file or "
+            "directory: '/root/prompts/x.txt'"]
+    flaky = gone[:1] + ["https://b/x.txt: не прочитано: <urlopen error "
+                        "timed out>"]
+    ok(loop.text_absent(gone), "404 и нет файла везде — текста нет")
+    ok(not loop.text_absent(flaky), "сбой сети у одного источника — не отсутствие")
+    ok(not loop.text_absent([]), "без причин — не отсутствие")
+    st = {}
+    marks = [loop.note_absent(st, 26, gone, tries=3) for _ in range(3)]
+    ok(marks == [False, False, True], "неподъёмно только на третий круг подряд")
+    ok(st.get("absent") == {}, "после отметки счётчик сброшен")
+    st = {}
+    loop.note_absent(st, 27, gone, tries=3)
+    loop.note_absent(st, 27, flaky, tries=3)
+    ok(st["absent"] == {} and not loop.note_absent(st, 27, gone, tries=3),
+       "перебой сбрасывает счёт: нужно три круга подряд")
+    # Связка с планом: отмеченное не держит узел и не берётся заново.
+    now = 10_000
+    j = {26: job("claimed", executor=ME, claimed_at=now - 10), 29: job("open")}
+    acts = loop.plan(j, {}, ME, params(), now, unservable=[26])
+    claims = [a["job_id"] for a in acts if a["do"] == "claim_job"]
+    ok(claims == [29],
+       f"узел берёт следующее задание, а не держит пустое (вышло {acts})")
+
+
 def main():
+    test_tekst_ischez()
     test_otsutstvie_protiv_nedostupnosti()
     test_obhod_i_otmetka()
     test_spisok_i_perebor()
