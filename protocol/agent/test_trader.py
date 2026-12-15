@@ -475,6 +475,25 @@ def main():
           and "продать 1 AXM" not in m6.prompts[-1], m6.prompts[-1][-600:])
     os.remove(gate6)
 
+    # --- пары списком `pairs`, token1 только внутри пары (15.12: KeyError)
+    tmp7 = tempfile.mkdtemp()
+    c7 = cfg(tmp7, options=True, min_move_bps=10,
+             signal_file=os.path.join(tmp7, "signal.json"))
+    c7["pairs"] = [{k: c7.pop(k) for k in
+                    ("pool", "orders", "token1", "token2", "symbols")}]
+    m7 = FakeModel({"action": "hold"})
+    spent[0] = 3_000_000
+    t7 = trader.Trader(c7, lcd=LimitLcd(), model=m7, clock=lambda: clk6[0])
+    try:
+        t7.step()
+        err7 = None
+    except Exception as e:  # noqa: BLE001
+        err7 = repr(e)
+    check("пары списком: предел читается без ошибки", err7 is None and not
+          any(r["kind"] == "error" for r in journal(c7)), err7)
+    check("пары списком: предел исчерпан — модель не спрошена",
+          not m7.prompts)
+
     # --- выбор модели из готовых вариантов
     tmp4 = tempfile.mkdtemp()
     c4 = cfg(tmp4, dry_run=False, options=True, order_expiry=7200)
