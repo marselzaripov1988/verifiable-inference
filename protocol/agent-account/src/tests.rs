@@ -574,6 +574,13 @@ mod spot {
                     }))
                     .unwrap(),
                 )),
+                // Пул вне белого списка: код не из разрешённых.
+                WasmQuery::ContractInfo { .. } => SystemResult::Ok(ContractResult::Ok(
+                    to_json_binary(&serde_json::json!({
+                        "code_id": 9, "creator": "x", "admin": null, "pinned": false, "ibc_port": null
+                    }))
+                    .unwrap(),
+                )),
                 _ => panic!("unexpected query"),
             });
         }
@@ -804,6 +811,89 @@ mod spot {
                 Hop { pool: "pool_a".into(), input: Side::Token2 },
             ];
             assert!(call(deps.as_mut(), &env, "worker", route(twice, 1_000, 1_001)).is_err());
+        }
+
+        /// Пулы вне белого списка: код контракта и токены отвечает «цепочка».
+        fn chain(deps: &mut Deps_, axm: u128) {
+            deps.querier
+                .update_balance(MOCK_CONTRACT_ADDR, vec![cosmwasm_std::coin(axm, "uaxm")]);
+            deps.querier.update_wasm(|q| {
+                let ok = |v: serde_json::Value| {
+                    SystemResult::Ok(ContractResult::Ok(to_json_binary(&v).unwrap()))
+                };
+                let denom = |t: &str| {
+                    if t == "uaxm" {
+                        serde_json::json!({"native": "uaxm"})
+                    } else {
+                        serde_json::json!({"cw20": t})
+                    }
+                };
+                match q {
+                    WasmQuery::ContractInfo { contract_addr } => {
+                        let code = if contract_addr.starts_with("spot_") { 2 } else { 9 };
+                        ok(serde_json::json!({"code_id": code, "creator": "spot", "admin": null, "pinned": false, "ibc_port": null}))
+                    }
+                    WasmQuery::Smart { contract_addr, msg } => {
+                        let msg = String::from_utf8(msg.to_vec()).unwrap();
+                        if msg.contains("balance") {
+                            return ok(serde_json::json!({"balance": "0"}));
+                        }
+                        let (t1, t2) = match contract_addr.trim_start_matches("spot_").trim_start_matches("fake_") {
+                            "x" => ("uaxm", "tok_x"),
+                            "xy" => ("tok_x", "tok_y"),
+                            "y" => ("uaxm", "tok_y"),
+                            other => panic!("unknown pool {other}"),
+                        };
+                        ok(serde_json::json!({
+                            "token1_denom": denom(t1), "token1_reserve": "1",
+                            "token2_denom": denom(t2), "token2_reserve": "1",
+                            "lp_token": "lp"
+                        }))
+                    }
+                    _ => panic!("unexpected query"),
+                }
+            });
+        }
+
+        #[test]
+        fn route_through_any_spot_pool() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            setup(deps.as_mut());
+            grant(deps.as_mut(), &env);
+            call(
+                deps.as_mut(),
+                &env,
+                "alice",
+                Trade::SetLimit {
+                    asset: AssetInput::Native("uaxm".into()),
+                    per_trade: Uint128::new(1_000_000),
+                    daily: Uint128::new(1_500_000),
+                },
+            )
+            .unwrap();
+            chain(&mut deps, 5_000_000);
+            let hops = |p: &str| {
+                vec![
+                    Hop { pool: format!("{p}x"), input: Side::Token1 },
+                    Hop { pool: format!("{p}xy"), input: Side::Token1 },
+                    Hop { pool: format!("{p}y"), input: Side::Token2 },
+                ]
+            };
+            // Коды не разрешены — пулы вне белого списка не годятся.
+            assert!(call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).is_err());
+            // Рабочий ключ не может разрешить коды.
+            assert!(call(deps.as_mut(), &env, "worker", Trade::SetRouteCodes { codes: vec![2] }).is_err());
+            call(deps.as_mut(), &env, "alice", Trade::SetRouteCodes { codes: vec![2, 2] }).unwrap();
+            // Пул чужого кода (9) — нет, даже с теми же токенами.
+            assert!(call(deps.as_mut(), &env, "worker", route(hops("fake_"), 1_000, 2_000)).is_err());
+            let res = call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).unwrap();
+            assert_eq!(res.messages.len(), 4);
+            assert_eq!(body(&res.messages[0].msg).0, "spot_x");
+            let policy: crate::trade::Policy =
+                from_json(query(deps.as_ref(), env.clone(), QueryMsg::TradePolicy {}).unwrap()).unwrap();
+            assert_eq!(policy.route_codes, vec![2]);
+            assert!(policy.pairs.is_empty());
         }
     }
 }

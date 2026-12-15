@@ -13,8 +13,10 @@
 //!   средства наружу рабочий ключ не может.
 //!
 //! Маршрут (`route`) — 2–4 свопа подряд в одной транзакции, из актива в
-//! тот же актив: круг арбитража AXM → A → B → C → AXM. Каждый пул маршрута
-//! должен быть в белом списке. Сумма следующего шага заранее неизвестна,
+//! тот же актив: круг арбитража AXM → A → B → C → AXM. Пул маршрута либо в
+//! белом списке, либо создан из кода, который владелец разрешил для
+//! маршрутов (`set_route_codes`, код AMM-пула SPOT): тогда токены пула
+//! контракт берёт из самого пула, и агент сам выбирает активы и путь. Сумма следующего шага заранее неизвестна,
 //! поэтому после каждого свопа контракт вызывает сам себя (`route_step`):
 //! смотрит, на сколько вырос баланс промежуточного актива, и отдаёт ровно
 //! это в следующий пул. Последний вызов (`route_check`) сверяет, что
@@ -39,6 +41,9 @@ const PAIRS: Map<&Addr, Pair> = Map::new("trade_pairs");
 const LIMITS: Map<&str, AssetLimit> = Map::new("trade_limits");
 /// Маршрут в работе. Живёт только внутри одной транзакции.
 const ROUTE: Item<RouteState> = Item::new("trade_route");
+
+/// Коды контрактов, пулы из которых годятся для маршрута без белого списка.
+const ROUTE_CODES: Item<Vec<u64>> = Item::new("trade_route_codes");
 
 /// Шагов в маршруте: 2 (два пула одной пары) … 4.
 pub const MIN_HOPS: usize = 2;
@@ -107,6 +112,9 @@ pub enum Execute {
         per_trade: Uint128,
         daily: Uint128,
     },
+    /// Владелец: коды контрактов, из которых пулы годятся для маршрута без
+    /// белого списка (код AMM-пула SPOT). Пустой список — только белый список.
+    SetRouteCodes { codes: Vec<u64> },
     /// Владелец или рабочий ключ: своп в AMM-пуле.
     Swap {
         pool: String,
@@ -172,6 +180,27 @@ struct RouteState {
 pub struct Policy {
     pub pairs: Vec<(Addr, Pair)>,
     pub limits: Vec<(String, AssetLimit)>,
+    #[serde(default)]
+    pub route_codes: Vec<u64>,
+}
+
+/// Ответ пула на `{"info":{}}`: нужны только токены, прочие поля пропускаем.
+#[derive(serde::Deserialize)]
+struct PoolInfo {
+    token1_denom: PoolDenom,
+    token2_denom: PoolDenom,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PoolDenom {
+    Native(String),
+    Cw20(String),
+}
+
+#[cw_serde]
+enum PoolQuery {
+    Info {},
 }
 
 #[cw_serde]
@@ -248,6 +277,37 @@ fn pair(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
         .may_load(deps.storage, &pool)?
         .ok_or_else(|| bad("pool is not allowed"))?;
     Ok((pool, pair))
+}
+
+/// Пул для маршрута: из белого списка, а если его там нет — пул из
+/// разрешённого кода, токены которого читаются у самого пула.
+fn route_pool(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
+    let addr = deps.api.addr_validate(pool)?;
+    if let Some(pair) = PAIRS.may_load(deps.storage, &addr)? {
+        return Ok((addr, pair));
+    }
+    let codes = ROUTE_CODES.may_load(deps.storage)?.unwrap_or_default();
+    let code = deps.querier.query_wasm_contract_info(addr.as_str())?.code_id;
+    if !codes.contains(&code) {
+        return Err(bad("pool is not allowed"));
+    }
+    let info: PoolInfo = deps.querier.query_wasm_smart(addr.as_str(), &PoolQuery::Info {})?;
+    let token = |d: PoolDenom| -> StdResult<Asset> {
+        Ok(match d {
+            PoolDenom::Native(denom) if !denom.is_empty() => Asset::Native(denom),
+            PoolDenom::Native(_) => return Err(bad("empty denom")),
+            PoolDenom::Cw20(a) => Asset::Cw20(deps.api.addr_validate(&a)?),
+        })
+    };
+    let pair = Pair {
+        orders: addr.clone(),
+        token1: token(info.token1_denom)?,
+        token2: token(info.token2_denom)?,
+    };
+    if pair.token1 == pair.token2 {
+        return Err(bad("pair needs two different assets"));
+    }
+    Ok((addr, pair))
 }
 
 fn spend(deps: DepsMut, env: &Env, asset: &Asset, amount: Uint128) -> StdResult<()> {
@@ -356,7 +416,7 @@ fn route(
     let mut seen: Vec<Asset> = Vec::new();
     let mut carried: Option<Asset> = None;
     for hop in &hops {
-        let (pool, pair) = pair(deps.as_ref(), &hop.pool)?;
+        let (pool, pair) = route_pool(deps.as_ref(), &hop.pool)?;
         let (given, got) = sides(&pair, hop.input);
         if let Some(prev) = &carried {
             if *prev != given {
@@ -468,7 +528,10 @@ pub fn execute(
     let owner = info.sender == account.owner;
     let owner_only = matches!(
         action,
-        Execute::SetPair { .. } | Execute::RemovePair { .. } | Execute::SetLimit { .. }
+        Execute::SetPair { .. }
+            | Execute::RemovePair { .. }
+            | Execute::SetLimit { .. }
+            | Execute::SetRouteCodes { .. }
     );
     if owner_only && !owner {
         return Err(bad("owner required"));
@@ -524,6 +587,15 @@ pub fn execute(
             Ok(Response::new()
                 .add_attribute("action", "set_trade_limit")
                 .add_attribute("asset", key))
+        }
+        Execute::SetRouteCodes { mut codes } => {
+            codes.sort_unstable();
+            codes.dedup();
+            let list = codes.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            ROUTE_CODES.save(deps.storage, &codes)?;
+            Ok(Response::new()
+                .add_attribute("action", "set_route_codes")
+                .add_attribute("codes", list))
         }
         Execute::Swap {
             pool,
@@ -611,5 +683,10 @@ pub fn query(deps: Deps) -> StdResult<Binary> {
     let limits = LIMITS
         .range(deps.storage, None, None, cosmwasm_std::Order::Ascending)
         .collect::<StdResult<Vec<_>>>()?;
-    to_json_binary(&Policy { pairs, limits })
+    let route_codes = ROUTE_CODES.may_load(deps.storage)?.unwrap_or_default();
+    to_json_binary(&Policy {
+        pairs,
+        limits,
+        route_codes,
+    })
 }

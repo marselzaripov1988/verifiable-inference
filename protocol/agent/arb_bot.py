@@ -48,6 +48,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -71,6 +72,12 @@ DEFAULTS = {
     # "auto" — бот отправляет лучший круг сам, модель выдаёт мандат.
     "mode": "agent",
     "signal_file": None,           # сигнал будильнику: открыта связка
+    # "all" — все пулы кодов, разрешённых сейфом для маршрутов
+    # (set_route_codes), плюс белый список: активы и путь бот выбирает сам;
+    # "whitelist" — только белый список сейфа.
+    "universe": "all",
+    # Пулы мельче этого (обе стороны в AXM) не участвуют в связках.
+    "min_liquidity_axm": 500,
     "reask_after": 21600,          # снова спросить о той же связке, с
     "agent_routes": 4,             # связок в одном вопросе к модели
     "lot_fractions": [1.0, 0.5],   # лоты: доли лучшего объёма
@@ -200,6 +207,8 @@ class ArbBot:
         self.names = {}
         self.limit = None          # предел сейфа по стартовому активу
         self.pools_at = 0
+        self.depth = {}
+        self.universe = (0, 0)
 
     @staticmethod
     def _empty_stats():
@@ -232,17 +241,27 @@ class ArbBot:
 
     # цепочка
     def refresh_pools(self):
-        """Белый список и пределы — из сейфа: бот смотрит только туда, где
-        сейф разрешит своп. Комиссии и символы — из самих пулов."""
+        """Какие пулы смотреть. Белый список и пределы — из сейфа. При
+        `universe: all` — ещё все пулы кодов, которые сейф разрешил для
+        маршрутов: токены и резервы бот узнаёт у самих пулов."""
         now = self.clock()
         if self.pools and now - self.pools_at < int(self.cfg["pool_refresh"]):
             return
         pol = self.lcd.smart(self.cfg["account"], {"trade_policy": {}})
         denom = lambda a: a.get("native") or a.get("cw20")
-        self.pools = {addr: [denom(p["token1"]), denom(p["token2"])]
-                      for addr, p in pol.get("pairs", [])}
+        pools = {addr: [denom(p["token1"]), denom(p["token2"])]
+                 for addr, p in pol.get("pairs", [])}
         key = "native:" + self.cfg["start"]
         self.limit = next((l for k, l in pol.get("limits", []) if k == key), None)
+        codes = pol.get("route_codes") or []
+        if self.cfg["universe"] == "all":
+            if not codes:
+                self.journal("warn", text="сейф не разрешил коды пулов для "
+                             "маршрутов (set_route_codes): смотрю только белый список")
+            for code in codes:
+                for addr in self.list_code(code):
+                    pools.setdefault(addr, None)
+        self.pools = pools
         for pool in self.pools:
             if pool in self.fees:
                 continue
@@ -252,8 +271,23 @@ class ArbBot:
                                    float(f.get("protocol_fee_percent", 0))) / 100
             except TraderError:
                 self.fees[pool] = routes.DEFAULT_FEE
-        for toks in self.pools.values():
-            for t in toks:
+        self.pools_at = now
+
+    def list_code(self, code):
+        out, key = [], None
+        while True:
+            path = f"/cosmwasm/wasm/v1/code/{int(code)}/contracts?pagination.limit=200"
+            if key:
+                path += "&pagination.key=" + urllib.parse.quote(key)
+            d = self.lcd._get(path)
+            out += d.get("contracts", [])
+            key = (d.get("pagination") or {}).get("next_key")
+            if not key:
+                return out
+
+    def learn_names(self, snap):
+        for p in snap.values():
+            for t in (p[0], p[2]):
                 if t in self.names:
                     continue
                 if not t.startswith("axm1"):
@@ -263,7 +297,6 @@ class ArbBot:
                     self.names[t] = self.lcd.smart(t, {"token_info": {}}).get("symbol", t[-6:])
                 except TraderError:
                     self.names[t] = t[-6:]
-        self.pools_at = now
 
     def reserves(self):
         snap = {}
@@ -276,6 +309,7 @@ class ArbBot:
             d = lambda x: x.get("native") or x.get("cw20")
             snap[pool] = [d(i["token1_denom"]), i["token1_reserve"],
                           d(i["token2_denom"]), i["token2_reserve"]]
+        self.learn_names(snap)
         return snap
 
     def room(self):
@@ -371,8 +405,13 @@ class ArbBot:
                                            self.cfg["gas_per_hop"], price)
         skip = {t for t, n in self.names.items() if n in m["skip_tokens"]}
         skip |= set(m["skip_tokens"])
+        # Анализ ликвидности: глубина каждого пула в AXM, мелкие — мимо.
+        self.depth = routes.liquidity(snap, self.cfg["start"])
+        floor_liq = float(self.cfg["min_liquidity_axm"]) * 1e6
+        deep = {p for p, v in self.depth.items() if v >= floor_liq}
+        self.universe = (len(snap), len(deep))
         found = routes.best_routes(snap, self.fees, self.cfg["start"],
-                                   pools=set(self.pools), max_hops=m["max_hops"],
+                                   pools=deep, max_hops=m["max_hops"],
                                    cap=cap, gas=gas, skip_tokens=skip)
         good = [o for o in found if o.net >= int(m["min_profit"])]
         for o in found[:5]:
@@ -443,13 +482,15 @@ class ArbBot:
                          f"{human(prev)}→{human(x)}")
             prev = x
         since = (int(now) - self.opened.get(o.key(), int(now))) // 60
+        shallow = min(self.depth.get(h.pool, 0) for h in o.route)
         floor = int(o.message(int(self.cfg["slippage_bps"]))["route"]["min_return"])
         return (f"{i}. {o.name(self.names)} ({len(o.route)} шага), лот "
                 f"{human(o.amount)} AXM\n   " + "; ".join(steps) +
                 f"\n   вернётся {human(o.out)} AXM, прибыль {human(o.gross)}, "
                 f"газ {human(o.gas)}, чистая {human(o.net)} AXM "
                 f"({o.net * 100 / o.amount:.2f}% лота); тейк-профит сейфа "
-                f"{human(floor)} AXM; связка открыта {since} мин")
+                f"{human(floor)} AXM; связка открыта {since} мин; самый мелкий пул "
+                f"связки {human(shallow)} AXM, лот — {o.amount * 100 / max(shallow, 1):.1f}% его")
 
     def agent_prompt(self, opts, now):
         head = (
@@ -461,7 +502,10 @@ class ArbBot:
             "Выбери одну связку и лот или ничего. Учитывай: долго открытая "
             "связка в мелком пуле может быть ловушкой (токен с налогом, "
             "манипуляция); больший лот даёт больше прибыли, но дальше двигает "
-            "цену; меньше шагов — меньше риска.\n\nВарианты:\n")
+            "цену; меньше шагов — меньше риска.\n"
+            f"Просмотрено пулов: {self.universe[0]}, достаточно глубоких "
+            f"(от {self.cfg['min_liquidity_axm']} AXM): {self.universe[1]}. Активы и "
+            "путь связок программа нашла сама по всем этим пулам.\n\nВарианты:\n")
         tail = ("\n\nОтветь одним JSON: {\"action\": \"route\", \"id\": номер, "
                 "\"reason\": \"кратко\"} или {\"action\": \"hold\", "
                 "\"reason\": \"кратко\"}.")

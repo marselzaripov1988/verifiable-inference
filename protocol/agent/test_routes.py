@@ -106,6 +106,17 @@ class Cycles(unittest.TestCase):
         self.assertLess(taxed[0].net, 0)
 
 
+class Liquidity(unittest.TestCase):
+    def test_depth_in_axm(self):
+        depth = routes.liquidity(snap_triangle())
+        self.assertEqual(depth["p_a"], 2_000_000_000)        # 1000 AXM + 2000 A по 0,5
+        self.assertEqual(depth["p_b"], 2_000_000_000)
+        # A/B: A по 0,5 AXM, B по 1 AXM.
+        self.assertEqual(depth["p_ab"], 1_000_000_000 + 1_100_000_000)
+        snap = {"lonely": [A, "5", C, "7"]}
+        self.assertEqual(routes.liquidity(snap)["lonely"], 0)
+
+
 class Backtest(unittest.TestCase):
     def test_windows(self):
         with tempfile.TemporaryDirectory() as d:
@@ -126,8 +137,13 @@ class Backtest(unittest.TestCase):
 # --- бот --------------------------------------------------------------------
 
 class FakeLcd:
-    def __init__(self, snap, balance=50_000_000, limit=None):
+    """whitelist=False: белый список пуст, сейф разрешил код 2, и бот сам
+    находит все пулы кода."""
+
+    def __init__(self, snap, balance=50_000_000, limit=None, whitelist=False):
         self.snap = snap
+        self.whitelist = whitelist
+        self.codes = [] if whitelist else [2]
         self.bal = balance
         self.limit = limit or {"per_trade": "10000000", "daily": "30000000",
                                "day": 0, "spent": "0"}
@@ -135,10 +151,11 @@ class FakeLcd:
     def smart(self, contract, q):
         if "trade_policy" in q:
             tok = lambda t: {"native": t} if t == AXM else {"cw20": t}
-            return {"pairs": [[p, {"orders": "o", "token1": tok(v[0]),
-                                   "token2": tok(v[2])}]
-                              for p, v in self.snap.items()],
-                    "limits": [["native:uaxm", self.limit]]}
+            pairs = [[p, {"orders": "o", "token1": tok(v[0]),
+                          "token2": tok(v[2])}] for p, v in self.snap.items()]
+            return {"pairs": pairs if self.whitelist else [],
+                    "limits": [["native:uaxm", self.limit]],
+                    "route_codes": self.codes}
         if "fee" in q:
             return {"lp_fee_percent": str(FEES[contract] * 100),
                     "protocol_fee_percent": "0"}
@@ -153,6 +170,10 @@ class FakeLcd:
 
     def balance(self, address, asset):
         return self.bal
+
+    def _get(self, path):
+        assert path.startswith("/cosmwasm/wasm/v1/code/2/contracts"), path
+        return {"contracts": sorted(self.snap), "pagination": {}}
 
 
 class FakeWallet:
@@ -351,6 +372,30 @@ class Bot(unittest.TestCase):
             bot, _ = self.agent(d, model)
             bot.step()
             self.assertEqual(self.journal(d)[-1]["why"], "нет такого варианта")
+
+    def test_whitelist_universe(self):
+        with tempfile.TemporaryDirectory() as d:
+            bot = arb_bot.ArbBot(self.cfg(d, universe="whitelist"),
+                                 lcd=FakeLcd(snap_triangle(), whitelist=True),
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(self.journal(d)[-1]["kind"], "dry_run")
+
+    def test_all_without_codes_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            lcd = FakeLcd(snap_triangle())
+            lcd.codes = []                          # ни белого списка, ни кодов
+            bot = arb_bot.ArbBot(self.cfg(d), lcd=lcd, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual([r["kind"] for r in self.journal(d)], ["warn"])
+
+    def test_shallow_pools_are_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            bot = arb_bot.ArbBot(self.cfg(d, min_liquidity_axm=5000),
+                                 lcd=FakeLcd(snap_triangle()),
+                                 clock=lambda: 86400 * 3)
+            bot.step()                              # пулы по ~2000 AXM
+            self.assertFalse(os.path.exists(os.path.join(d, "j.jsonl")))
 
     def test_garbage_mandate_means_off(self):
         m = arb_bot.clamp_mandate(arb_bot.parse_mandate("не знаю"),

@@ -1,5 +1,5 @@
 {
-  "_comment": "Арбитражный бот сейфа агента. Пулы берутся из белого списка сейфа (trade_policy), поэтому их здесь нет. Перед dry_run: false владелец сейфа добавляет пулы кругов set_pair (и пулы без AXM тоже) и задаёт предел на AXM set_limit. Новый код сейфа с route должен быть загружен и сейф мигрирован.",
+  "_comment": "Арбитражный бот сейфа агента. Пулов здесь нет: при universe all бот сам обходит все пулы кодов, разрешённых сейфом (set_route_codes [2]), и выбирает активы и путь. Перед dry_run: false новый код сейфа с route загружен и сейф мигрирован, владелец задал set_route_codes и предел на AXM set_limit.",
   "rest": "http://127.0.0.1:1317",
   "chain_id": "axiome-3",
   "gas_prices": "0.05uaxm",
@@ -16,6 +16,8 @@
   "max_routes_day": 50,
 
   "mode": "agent",
+  "universe": "all",
+  "min_liquidity_axm": 500,
   "signal_file": "/root/arb-live/signal.json",
   "reask_after": 21600,
   "agent_routes": 4,

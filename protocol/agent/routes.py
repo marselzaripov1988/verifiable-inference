@@ -75,6 +75,41 @@ def swap_exact(reserve_in, reserve_out, fee, x):
     return int(reserve_out * xg // (reserve_in + xg))
 
 
+# --- ликвидность ------------------------------------------------------------
+
+def prices(snap, start=AXM):
+    """Цена токена в стартовом активе по самому глубокому его пулу к нему."""
+    best = {}
+    for p in snap.values():
+        t1, r1, t2, r2 = p[0], int(p[1]), p[2], int(p[3])
+        if r1 <= 0 or r2 <= 0 or start not in (t1, t2) or t1 == t2:
+            continue
+        tok, r_tok, r_s = (t2, r2, r1) if t1 == start else (t1, r1, r2)
+        if r_s > best.get(tok, (0, 0))[0]:
+            best[tok] = (r_s, r_s / r_tok)
+    out = {t: v[1] for t, v in best.items()}
+    out[start] = 1.0
+    return out
+
+
+def liquidity(snap, start=AXM):
+    """Глубина каждого пула в мин. ед. стартового актива: обе стороны по
+    цене из `prices`. Сторона без цены считается равной другой (пул в
+    равновесии); у пула, где не оценить ни одну сторону, глубина 0."""
+    px = prices(snap, start)
+    out = {}
+    for pool, p in snap.items():
+        v1 = px.get(p[0])
+        v2 = px.get(p[2])
+        a = int(p[1]) * v1 if v1 is not None else None
+        b = int(p[3]) * v2 if v2 is not None else None
+        if a is None and b is None:
+            out[pool] = 0
+        else:
+            out[pool] = int((a if a is not None else b) + (b if b is not None else a))
+    return out
+
+
 # --- граф пулов -------------------------------------------------------------
 
 class Hop:
