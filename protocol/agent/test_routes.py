@@ -187,7 +187,7 @@ class Bot(unittest.TestCase):
         c = dict(arb_bot.DEFAULTS)
         c.update({"account": "vault", "state": os.path.join(d, "s.json"),
                   "journal": os.path.join(d, "j.jsonl"),
-                  "gas_prices": "0.0025uaxm"})
+                  "gas_prices": "0.0025uaxm", "mode": "auto"})
         c.update(kw)
         return c
 
@@ -270,6 +270,87 @@ class Bot(unittest.TestCase):
                                  clock=lambda: 86400 * 3)
             bot.step()
             self.assertEqual([r["kind"] for r in self.journal(d)], ["mandate"])
+
+    # агент сам торгует связками
+    def agent(self, d, model, gate=True, **kw):
+        g = os.path.join(d, "ready")
+        if gate:
+            open(g, "w").close()
+        cfg = self.cfg(d, mode="agent", model_gate=g,
+                       signal_file=os.path.join(d, "signal.json"), **kw)
+        clock = [86400 * 3]
+        bot = arb_bot.ArbBot(cfg, lcd=FakeLcd(snap_triangle()), model=model,
+                             wallet=FakeWallet(), clock=lambda: clock[0])
+        return bot, clock
+
+    def signal(self, d):
+        with open(os.path.join(d, "signal.json")) as f:
+            return json.load(f)
+
+    def test_agent_picks_route_and_lot(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel('{"action": "route", "id": 2, "reason": "половина лота"}')
+            model.decide = lambda p, m=model: (m.prompts.append(p), {
+                "action": "route", "id": 2, "reason": "половина лота",
+                "raw": m.text, "verification": {"job_id": 9}})[1]
+            bot, _ = self.agent(d, model)
+            bot.step()
+            prompt = model.prompts[0]
+            self.assertIn("1. AXM→", prompt)
+            self.assertIn("комиссия 2.4%", prompt)
+            self.assertIn("тейк-профит сейфа", prompt)
+            self.assertLessEqual(len(prompt), 3500)
+            recs = self.journal(d)
+            self.assertEqual([r["kind"] for r in recs], ["decision", "dry_run"])
+            opts = recs[0]["options"]
+            self.assertEqual(opts[1]["amount"], opts[0]["amount"] // 2)
+            self.assertEqual(recs[1]["amount"], opts[1]["amount"])
+            self.assertEqual(recs[0]["verification"]["job_id"], 9)
+            self.assertEqual(self.signal(d)["pairs"], [])   # спросили — узлы можно снять
+
+    def test_agent_hold_and_no_reask(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel("")
+            model.decide = lambda p, m=model: (m.prompts.append(p), {
+                "action": "hold", "reason": "ловушка", "raw": ""})[1]
+            bot, clock = self.agent(d, model)
+            bot.step()
+            self.assertEqual(self.journal(d)[-1]["kind"], "decision")
+            clock[0] += 600
+            bot.step()
+            self.assertEqual(len(model.prompts), 1)          # та же связка — не спрашиваем
+            clock[0] += 21600
+            bot.step()
+            self.assertEqual(len(model.prompts), 2)
+
+    def test_agent_signal_without_nodes(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel("")
+            bot, _ = self.agent(d, model, gate=False)
+            bot.step()
+            self.assertEqual(model.prompts, [])
+            sig = self.signal(d)
+            self.assertEqual(sig["source"], "arb")
+            self.assertTrue(sig["pairs"])                    # будильник поднимет узлы
+
+    def test_agent_rechecks_fresh_reserves(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel("")
+            bot, _ = self.agent(d, model)
+            def decide(p):
+                bot.lcd.snap = snap_triangle(1.0)            # окно закрылось
+                return {"action": "route", "id": 1, "raw": ""}
+            model.decide = decide
+            bot.step()
+            self.assertEqual(self.journal(d)[-1]["kind"], "skip")
+
+    def test_agent_bad_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            model = FakeModel("")
+            model.decide = lambda p: {"action": "route", "id": 0, "raw": ""}
+            bot, _ = self.agent(d, model)
+            bot.step()
+            self.assertEqual(self.journal(d)[-1]["why"], "нет такого варианта")
 
     def test_garbage_mandate_means_off(self):
         m = arb_bot.clamp_mandate(arb_bot.parse_mandate("не знаю"),

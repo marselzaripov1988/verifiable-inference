@@ -12,12 +12,26 @@
     ищет выгодные круги (`routes.py`, точная формула), прикидывает газ
     симуляцией и отправляет лучший. Решение по каждой сделке — арифметика,
     модель здесь не нужна и стоила бы дороже выигрыша.
-  * **Агент** (модель через проверяемый прокси, `proxy.py`) управляет
-    ботом: раз в `mandate_every` секунд получает сводку работы бота и
-    выдаёт мандат — включён ли бот, потолок входа, минимальный чистый
-    выигрыш, сколько шагов, какие токены обходить. Мандат может только
-    ужесточить жёсткие пределы из настроек, не ослабить. Ответ модели
-    подтверждён проверяющими, номер задания пишется в журнал.
+  * **Агент** (модель через проверяемый прокси, `proxy.py`). Два режима:
+
+    - `"mode": "agent"` — агент сам торгует связками. Программа считает
+      для каждой открытой связки точные числа: лот (лучший и половина),
+      выход каждого шага с комиссией пула, газ, чистую прибыль и
+      тейк-профит `min_return`, ниже которого сейф откатит круг. Модель
+      видит эти варианты и выбирает, какую связку и каким лотом торговать,
+      или «ждать», с причиной. Перед отправкой круг пересчитывается на
+      свежих резервах. Бот пишет сигнал будильнику (`signal_file`, тот же
+      формат, что у трейдера): узлы поднимаются, только когда открыта
+      связка с чистой прибылью от `min_profit`, о которой модель ещё не
+      спрашивали.
+    - `"mode": "auto"` — круги отправляет сам бот, а агент раз в
+      `mandate_every` секунд выдаёт мандат (`"mandate": "model"`): включён
+      ли бот, потолок входа, минимальный выигрыш, шаги, какие токены
+      обходить.
+
+    В обоих режимах агент может только ужесточить жёсткие пределы из
+    настроек. Ответ модели подтверждён проверяющими, номер задания и
+    вердикт пишутся в журнал.
 
 Режим `dry_run` (по умолчанию) делает всё, кроме отправки.
 
@@ -53,6 +67,14 @@ DEFAULTS = {
     "dry_run": True,
     "interval": 30,                # с между кругами
     "start": "uaxm",               # круги из AXM в AXM
+    # "agent" — связку и лот выбирает модель из рассчитанных вариантов;
+    # "auto" — бот отправляет лучший круг сам, модель выдаёт мандат.
+    "mode": "agent",
+    "signal_file": None,           # сигнал будильнику: открыта связка
+    "reask_after": 21600,          # снова спросить о той же связке, с
+    "agent_routes": 4,             # связок в одном вопросе к модели
+    "lot_fractions": [1.0, 0.5],   # лоты: доли лучшего объёма
+    "max_prompt_chars": 3500,
     # Жёсткие пределы. Мандат агента может их только ужесточить.
     "max_trade": "5000000",        # потолок входа, uaxm
     "min_profit": "20000",         # чистый выигрыш после газа, uaxm
@@ -156,7 +178,8 @@ class ArbBot:
         self.wallet = wallet
         self.clock = clock
         self.model = model
-        if self.model is None and cfg["mandate"] == "model":
+        if self.model is None and (cfg["mandate"] == "model" or
+                                   cfg["mode"] == "agent"):
             self.model = Model(cfg["model_url"], cfg["model_token"],
                                cfg["model_name"], cfg["model_timeout"],
                                cfg["max_tokens"])
@@ -169,6 +192,9 @@ class ArbBot:
         self.sent_today = int(st.get("sent_today", 0))
         #: сводка для агента: что видели и что сделали с прошлого мандата.
         self.stats = st.get("stats") or self._empty_stats()
+        #: связка → когда о ней спрашивали модель / когда открылась.
+        self.asked = st.get("asked") or {}
+        self.opened = st.get("opened") or {}
         self.pools = {}            # пул → [token1, token2] из белого списка
         self.fees = {}
         self.names = {}
@@ -193,7 +219,8 @@ class ArbBot:
         with open(tmp, "w") as f:
             json.dump({"mandate": self.mandate, "mandate_at": self.mandate_at,
                        "day": self.day, "sent_today": self.sent_today,
-                       "stats": self.stats}, f, ensure_ascii=False)
+                       "stats": self.stats, "asked": self.asked,
+                       "opened": self.opened}, f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -355,10 +382,19 @@ class ArbBot:
             r["net"] = max(r["net"], o.net)
         if found:
             self.stats["best_net"] = max(self.stats["best_net"], found[0].net)
+        live = {o.key() for o in good}
+        self.opened = {k: v for k, v in self.opened.items() if k in live}
+        for o in good:
+            self.opened.setdefault(o.key(), int(now))
         if not good:
+            self.write_signal([], now)
             self._save_state()
             return None
         self.stats["seen"] += 1
+        if self.cfg["mode"] == "agent":
+            res = self.agent_step(good, price, now)
+            self._save_state()
+            return res
         if self.sent_today >= int(self.cfg["max_routes_day"]):
             self.journal("skip", why="предел кругов на сутки")
             self._save_state()
@@ -367,6 +403,130 @@ class ArbBot:
         res = self.send(best, price)
         self._save_state()
         return res
+
+    # агент торгует связками
+    def write_signal(self, pending, now):
+        """Сигнал будильнику в формате трейдера: о каких связках есть что
+        решать. Пустой список — решать нечего, узлы можно снять."""
+        path = self.cfg.get("signal_file")
+        if not path or self.cfg["mode"] != "agent":
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"t": int(now), "source": "arb",
+                       "pairs": [o.name(self.names) for o in pending]},
+                      f, ensure_ascii=False)
+        os.replace(tmp, path)
+
+    def options(self, pending):
+        """Варианты для модели: связка × лот, с точными числами."""
+        opts = []
+        for o in pending[:int(self.cfg["agent_routes"])]:
+            seen = set()
+            for frac in self.cfg["lot_fractions"]:
+                amount = int(o.amount * float(frac))
+                if amount < 1 or amount in seen:
+                    continue
+                seen.add(amount)
+                v = routes.at_size(o.route, amount, o.gas)
+                if v.net >= int(self.mandate["min_profit"]):
+                    opts.append(v)
+        return opts
+
+    def describe(self, i, o, now):
+        nm = lambda d: self.names.get(d) or ("AXM" if d == "uaxm" else d[-6:])
+        outs = routes.simulate(o.route, o.amount)
+        steps = []
+        prev = o.amount
+        for h, x in zip(o.route, outs):
+            steps.append(f"{nm(h.given)}→{nm(h.got)} комиссия {h.fee * 100:g}%: "
+                         f"{human(prev)}→{human(x)}")
+            prev = x
+        since = (int(now) - self.opened.get(o.key(), int(now))) // 60
+        floor = int(o.message(int(self.cfg["slippage_bps"]))["route"]["min_return"])
+        return (f"{i}. {o.name(self.names)} ({len(o.route)} шага), лот "
+                f"{human(o.amount)} AXM\n   " + "; ".join(steps) +
+                f"\n   вернётся {human(o.out)} AXM, прибыль {human(o.gross)}, "
+                f"газ {human(o.gas)}, чистая {human(o.net)} AXM "
+                f"({o.net * 100 / o.amount:.2f}% лота); тейк-профит сейфа "
+                f"{human(floor)} AXM; связка открыта {since} мин")
+
+    def agent_prompt(self, opts, now):
+        head = (
+            "Ты торговый ИИ-агент на споте Axiome. Торгуешь арбитражными "
+            "связками: круг AXM→…→AXM в 2–4 шага одной транзакцией. Цифры ниже "
+            "посчитаны точно по резервам пулов: выход каждого шага с комиссией "
+            "пула, газ и чистая прибыль. Тейк-профит сейфа: если AXM вернётся "
+            "меньше, сейф откатит весь круг, и потерян будет только газ.\n"
+            "Выбери одну связку и лот или ничего. Учитывай: долго открытая "
+            "связка в мелком пуле может быть ловушкой (токен с налогом, "
+            "манипуляция); больший лот даёт больше прибыли, но дальше двигает "
+            "цену; меньше шагов — меньше риска.\n\nВарианты:\n")
+        tail = ("\n\nОтветь одним JSON: {\"action\": \"route\", \"id\": номер, "
+                "\"reason\": \"кратко\"} или {\"action\": \"hold\", "
+                "\"reason\": \"кратко\"}.")
+        body, limit = [], int(self.cfg["max_prompt_chars"]) - len(head) - len(tail)
+        for i, o in enumerate(opts, 1):
+            line = self.describe(i, o, now)
+            if sum(len(b) + 1 for b in body) + len(line) > limit:
+                break
+            body.append(line)
+        return head + "\n".join(body) + tail, len(body)
+
+    def agent_step(self, good, price, now):
+        reask = int(self.cfg["reask_after"])
+        pending = [o for o in good if now - self.asked.get(o.key(), 0) > reask]
+        self.write_signal(pending, now)
+        if not pending:
+            return None
+        if not in_hours(self.cfg["model_hours"], now) or not gate_open(
+                self.cfg.get("model_gate"), now,
+                int(self.cfg["model_gate_max_age"])):
+            return None
+        opts = self.options(pending)
+        if not opts:
+            return None
+        prompt, shown = self.agent_prompt(opts, now)
+        opts = opts[:shown]
+        d = self.model.decide(prompt)
+        note = {"options": [{"id": i, "route": o.name(self.names),
+                             "amount": o.amount, "net": o.net}
+                            for i, o in enumerate(opts, 1)],
+                "decision": {k: d.get(k) for k in ("action", "id", "reason")},
+                "raw": (d.get("raw") or "")[:500],
+                "verification": d.get("verification")}
+        if "модель недоступна" in str(d.get("reason", "")):
+            self.journal("decision", **note)
+            return None                  # спросим снова, пока узлы подняты
+        for o in pending:
+            self.asked[o.key()] = int(now)
+        self.write_signal([o for o in good if o.key() not in self.asked or
+                           now - self.asked[o.key()] > reask], now)
+        if d.get("action") != "route":
+            self.journal("decision", **note)
+            return None
+        try:
+            pick = opts[int(d.get("id")) - 1]
+            if int(d.get("id")) < 1:
+                raise IndexError
+        except (TypeError, ValueError, IndexError):
+            self.journal("decision", why="нет такого варианта", **note)
+            return None
+        self.journal("decision", **note)
+        if self.sent_today >= int(self.cfg["max_routes_day"]):
+            self.journal("skip", why="предел кругов на сутки")
+            return None
+        # Ответ модели шёл минуты: пересчитать на свежих резервах.
+        fresh = routes.requote(pick.route, self.reserves(), self.fees)
+        if fresh is None:
+            self.journal("skip", why="пул связки пропал или опустел")
+            return None
+        o = routes.at_size(fresh, min(pick.amount, self.room()), pick.gas)
+        if o.amount < 1 or o.net < int(self.mandate["min_profit"]):
+            self.journal("skip", why="связка закрылась, пока думала модель",
+                         route=o.name(self.names), net=o.net)
+            return None
+        return self.send(o, price)
 
     def send(self, o, price):
         msg = o.message(int(self.cfg["slippage_bps"]))

@@ -15,10 +15,15 @@
   "slippage_bps": 50,
   "max_routes_day": 50,
 
-  "mandate": "model",
-  "mandate_every": 86400,
+  "mode": "agent",
+  "signal_file": "/root/arb-live/signal.json",
+  "reask_after": 21600,
+  "agent_routes": 4,
+  "lot_fractions": [1.0, 0.5],
+
+  "mandate": "static",
   "model_hours": null,
-  "model_gate": "/run/vi/nodes-ready",
+  "model_gate": "/opt/vecher/nodes-ready",
   "model_url": "http://127.0.0.1:8080/v1/chat/completions",
   "model_token": "<API_TOKEN прокси агента>",
 

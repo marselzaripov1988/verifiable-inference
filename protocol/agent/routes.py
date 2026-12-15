@@ -147,6 +147,26 @@ def simulate(route, amount):
     return outs
 
 
+def requote(route, snap, fees):
+    """Тот же путь (пулы и стороны) на свежих резервах. Пул пропал или
+    опустел — None."""
+    out = []
+    for h in route:
+        p = snap.get(h.pool)
+        if not p or int(p[1]) <= 0 or int(p[3]) <= 0:
+            return None
+        r1, r2 = int(p[1]), int(p[3])
+        r_in, r_out = (r1, r2) if h.side == "token1" else (r2, r1)
+        out.append(Hop(h.pool, h.side, h.given, h.got, r_in, r_out,
+                       float(fees.get(h.pool, h.fee))))
+    return out
+
+
+def at_size(route, amount, gas=0):
+    """Круг на заданном лоте: Opportunity с точным выходом."""
+    return Opportunity(route, int(amount), simulate(route, int(amount))[-1], gas)
+
+
 class Opportunity:
     """Круг и лучший для него объём с учётом пределов и газа."""
 
@@ -162,7 +182,7 @@ class Opportunity:
         return self.gross - self.gas
 
     def key(self):
-        return tuple((h.pool, h.side) for h in self.route)
+        return "|".join(f"{h.pool}:{h.side}" for h in self.route)
 
     def name(self, names=None):
         nm = (lambda d: (names or {}).get(d) or ("AXM" if d == AXM else d[-6:]))
