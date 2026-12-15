@@ -438,6 +438,43 @@ def main():
           and trader.gate_open(None, 0, 1))
     lcd.rate = 2.0
 
+    # --- дневной предел сейфа исчерпан: ни сигнала, ни вопроса
+    tmp6 = tempfile.mkdtemp()
+    sig6 = os.path.join(tmp6, "signal.json")
+    gate6 = os.path.join(tmp6, "nodes-ready")
+    c6 = cfg(tmp6, options=True, min_move_bps=10, signal_file=sig6,
+             model_gate=gate6)
+    m6 = FakeModel({"action": "hold"})
+    clk6 = [86400 * 30 + 3600]
+    spent = [3_000_000]
+
+    class LimitLcd(FakeLcd):
+        def smart(self, contract, q):
+            if "trade_policy" in q:
+                return {"limits": [["native:uaxm", {
+                    "per_trade": "1000000", "daily": "3000000",
+                    "day": clk6[0] // 86400, "spent": str(spent[0])}]]}
+            return FakeLcd.smart(self, contract, q)
+    t6 = trader.Trader(c6, lcd=LimitLcd(), model=m6, clock=lambda: clk6[0])
+    with open(gate6, "w") as f:
+        f.write("1")
+    clk6[0] = int(os.path.getmtime(gate6)) + 60
+    t6.step()
+    with open(sig6) as f:
+        s6 = json.load(f)
+    check("предел исчерпан: сигнала нет", s6["pairs"] == [], s6)
+    check("предел исчерпан: модель не спрошена", not m6.prompts)
+    check("предел исчерпан: причина в журнале", any(
+        "предел сейфа" in str(r.get("reason")) for r in journal(c6)))
+    spent[0] = 2_500_000                     # осталось 0,5: малый вариант
+    t6.asked.clear()
+    clk6[0] += 60
+    t6.step()
+    check("остаток 0,5: предложен только вариант по силам",
+          len(m6.prompts) == 1 and "продать 0.5 AXM" in m6.prompts[-1]
+          and "продать 1 AXM" not in m6.prompts[-1], m6.prompts[-1][-600:])
+    os.remove(gate6)
+
     # --- выбор модели из готовых вариантов
     tmp4 = tempfile.mkdtemp()
     c4 = cfg(tmp4, dry_run=False, options=True, order_expiry=7200)
