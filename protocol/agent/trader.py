@@ -732,7 +732,7 @@ class Trader:
         while hist and now - hist[0][0] > 48 * 3600:
             hist.pop(0)
 
-    def axm_left(self, now):
+    def axm_left(self, now, t1=None):
         """Сколько token1 сейф ещё даст продать сегодня (сутки UTC, как
         считает контракт). None — не прочитано: тогда не ограничиваем.
 
@@ -740,7 +740,9 @@ class Trader:
         («daily trading limit exceeded»): вопрос модели и газ узлов были
         оплачены впустую. Варианты больше остатка теперь не предлагаются,
         а без вариантов нет ни сигнала, ни вопроса."""
-        t1 = self.cfg["token1"]
+        # token1 — у каждой пары свой (в корне настроек его может не быть,
+        # если пары заданы списком `pairs`: 15.12 тут был KeyError).
+        t1 = t1 if t1 is not None else self.cfg["token1"]
         key = (f"native:{t1['native']}" if "native" in t1
                else f"cw20:{t1.get('cw20')}")
         try:
@@ -755,13 +757,25 @@ class Trader:
         return max(int(lim["daily"]) - spent, 0)
 
     def feasible(self, opts, now):
-        left = self.axm_left(now)
-        if left is None:
+        if not opts:
             return opts
+        t1s = {p["name"]: p["token1"] for p in self.pairs}
+        lefts = {}
+
+        def left_for(o):
+            t1 = t1s.get(o["pair"]) or self.cfg.get("token1")
+            k = json.dumps(t1, sort_keys=True)
+            if k not in lefts:
+                lefts[k] = self.axm_left(now, t1) if t1 else None
+            return lefts[k]
+
         # Размер варианта — в целых токенах («0.5»), предел — в микро.
         def units(o):
             return Decimal(str(o["size"])) * 1_000_000
-        ok = [o for o in opts if units(o) <= left]
+        ok = [o for o in opts
+              if left_for(o) is None or units(o) <= left_for(o)]
+        known = [v for v in lefts.values() if v is not None]
+        left = min(known) if known else 0
         if opts and not ok and self._limit_day != now // 86400:
             self._limit_day = now // 86400
             self.journal("skip", reason=f"дневной предел сейфа исчерпан: "
