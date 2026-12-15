@@ -26,6 +26,7 @@ cw20-base = { version = "1.1", features = ["library"] }
 cw20 = "1.1"
 cw721 = "0.18.0"
 anyhow = "1"
+serde_json = "1"
 
 [profile.release]
 lto = true

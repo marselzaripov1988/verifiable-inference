@@ -25,11 +25,14 @@ fn collection_code() -> Box<dyn Contract<Empty>> {
 }
 
 fn account_code() -> Box<dyn Contract<Empty>> {
-    Box::new(ContractWrapper::new(
-        agent_account::execute,
-        agent_account::instantiate,
-        agent_account::query,
-    ))
+    Box::new(
+        ContractWrapper::new(
+            agent_account::execute,
+            agent_account::instantiate,
+            agent_account::query,
+        )
+        .with_reply(agent_account::reply),
+    )
 }
 
 fn factory_code() -> Box<dyn Contract<Empty>> {
@@ -61,7 +64,7 @@ struct Env_ {
 
 fn setup() -> Env_ {
     let mut app = AppBuilder::new().build(|router, _, storage| {
-        for who in [ALICE, BOB, CAROL] {
+        for who in [ALICE, BOB, CAROL, "whale"] {
             router
                 .bank
                 .init_balance(storage, &Addr::unchecked(who), coins(10_000, NATIVE_DENOM))
@@ -654,4 +657,368 @@ fn only_the_seller_manages_a_listing_and_only_agent_nfts_are_accepted() {
         assert!(env.list(ALICE, &agent2, &hook).is_err());
     }
     assert_eq!(env.nft_owner(&agent2), ALICE);
+}
+
+/// Макет пула и контракта заявок SPOT: пара uaxm / CW20 по курсу,
+/// который тест задаёт сам (`uaxm` за один токен).
+mod spot_mock {
+    use cosmwasm_std::{
+        coin, to_json_binary, BankMsg, Binary, Deps, DepsMut, Env, MessageInfo, Response,
+        StdResult, Uint128, WasmMsg,
+    };
+    use cw_storage_plus::{Item, Map};
+    use serde_json::Value;
+
+    const TOKEN: Item<String> = Item::new("token");
+    const PRICE: Item<u128> = Item::new("price");
+    const ORDERS: Map<u64, (String, u128)> = Map::new("orders");
+    const NEXT: Item<u64> = Item::new("next");
+
+    pub fn instantiate(deps: DepsMut, _: Env, _: MessageInfo, msg: Value) -> StdResult<Response> {
+        TOKEN.save(deps.storage, &msg["token"].as_str().unwrap().to_string())?;
+        PRICE.save(deps.storage, &msg["price"].as_u64().unwrap().into())?;
+        NEXT.save(deps.storage, &1)?;
+        Ok(Response::new())
+    }
+
+    fn send_token(token: &str, to: &str, amount: u128) -> StdResult<WasmMsg> {
+        Ok(WasmMsg::Execute {
+            contract_addr: token.into(),
+            msg: to_json_binary(&cw20::Cw20ExecuteMsg::Transfer {
+                recipient: to.into(),
+                amount: Uint128::new(amount),
+            })?,
+            funds: vec![],
+        })
+    }
+
+    pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: Value) -> StdResult<Response> {
+        let token = TOKEN.load(deps.storage)?;
+        let price = PRICE.load(deps.storage)?;
+        let sender = info.sender.to_string();
+        if let Some(p) = msg.get("set_price") {
+            PRICE.save(deps.storage, &p.as_u64().unwrap().into())?;
+            return Ok(Response::new());
+        }
+        if let Some(swap) = msg.get("swap") {
+            let amount: u128 = swap["input_amount"].as_str().unwrap().parse().unwrap();
+            return Ok(if swap["input_token"] == "Token1" {
+                Response::new().add_message(send_token(&token, &sender, amount / price)?)
+            } else {
+                Response::new()
+                    .add_message(WasmMsg::Execute {
+                        contract_addr: token,
+                        msg: to_json_binary(&cw20::Cw20ExecuteMsg::TransferFrom {
+                            owner: sender.clone(),
+                            recipient: env.contract.address.to_string(),
+                            amount: Uint128::new(amount),
+                        })?,
+                        funds: vec![],
+                    })
+                    .add_message(BankMsg::Send {
+                        to_address: sender,
+                        amount: vec![coin(amount * price, "uaxm")],
+                    })
+            });
+        }
+        if let Some(place) = msg.get("place_native") {
+            let amount: u128 = place["amount"].as_str().unwrap().parse().unwrap();
+            let id = NEXT.load(deps.storage)?;
+            NEXT.save(deps.storage, &(id + 1))?;
+            ORDERS.save(deps.storage, id, &(sender, amount))?;
+            return Ok(Response::new().add_attribute("order_id", id.to_string()));
+        }
+        if let Some(exec) = msg.get("execute") {
+            let id = exec["id"].as_u64().unwrap();
+            let (owner, amount) = ORDERS.load(deps.storage, id)?;
+            ORDERS.remove(deps.storage, id);
+            return Ok(Response::new().add_message(send_token(&token, &owner, amount / price)?));
+        }
+        if let Some(cancel) = msg.get("cancel") {
+            let id = cancel["id"].as_u64().unwrap();
+            let (owner, amount) = ORDERS.load(deps.storage, id)?;
+            ORDERS.remove(deps.storage, id);
+            return Ok(Response::new().add_message(BankMsg::Send {
+                to_address: owner,
+                amount: vec![coin(amount, "uaxm")],
+            }));
+        }
+        panic!("unexpected message {msg}");
+    }
+
+    pub fn query(_: Deps, _: Env, _: Value) -> StdResult<Binary> {
+        to_json_binary(&())
+    }
+}
+
+#[test]
+fn track_record_profile_and_memory_move_with_the_nft() {
+    use agent_account::record::TrackRecord;
+    use agent_account::trade::{AssetInput, Side};
+    use cosmwasm_std::Int128;
+
+    let mut env = setup();
+    let mock_id = env.app.store_code(Box::new(ContractWrapper::new(
+        spot_mock::execute,
+        spot_mock::instantiate,
+        spot_mock::query,
+    )));
+    let cw20_id = env.app.store_code(cw20_code());
+    let admin = Addr::unchecked("admin");
+    let tok = env
+        .app
+        .instantiate_contract(
+            cw20_id,
+            admin.clone(),
+            &cw20_base::msg::InstantiateMsg {
+                name: "Token".into(),
+                symbol: "TOK".into(),
+                decimals: 6,
+                initial_balances: vec![cw20::Cw20Coin {
+                    address: "whale".into(),
+                    amount: Uint128::new(1_000_000),
+                }],
+                mint: None,
+                marketing: None,
+            },
+            &[],
+            "tok",
+            None,
+        )
+        .unwrap();
+    let pool = env
+        .app
+        .instantiate_contract(
+            mock_id,
+            admin.clone(),
+            &serde_json::json!({"token": tok.to_string(), "price": 10}),
+            &[],
+            "pool",
+            None,
+        )
+        .unwrap();
+    let orders = env
+        .app
+        .instantiate_contract(
+            mock_id,
+            admin,
+            &serde_json::json!({"token": tok.to_string(), "price": 10}),
+            &[],
+            "orders",
+            None,
+        )
+        .unwrap();
+    for to in [&pool, &orders] {
+        env.app
+            .execute_contract(
+                Addr::unchecked("whale"),
+                tok.clone(),
+                &cw20::Cw20ExecuteMsg::Transfer {
+                    recipient: to.to_string(),
+                    amount: Uint128::new(100_000),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    env.app
+        .send_tokens(Addr::unchecked(CAROL), pool.clone(), &coins(5_000, NATIVE_DENOM))
+        .unwrap();
+
+    // Агент Алисы: пара uaxm/TOK, пределы, рабочий ключ, стратегия.
+    let agent = env.create_agent(ALICE, 8_000);
+    let trade = |msg| agent_account::ExecuteMsg::Trade(msg);
+    env.agent_exec(
+        ALICE,
+        &agent,
+        &trade(Trade::SetPair {
+            pool: pool.to_string(),
+            orders: orders.to_string(),
+            token1: AssetInput::Native(NATIVE_DENOM.into()),
+            token2: AssetInput::Cw20(tok.to_string()),
+        }),
+    )
+    .unwrap();
+    for asset in [AssetInput::Native(NATIVE_DENOM.into()), AssetInput::Cw20(tok.to_string())] {
+        env.agent_exec(
+            ALICE,
+            &agent,
+            &trade(Trade::SetLimit {
+                asset,
+                per_trade: Uint128::new(5_000),
+                daily: Uint128::new(50_000),
+            }),
+        )
+        .unwrap();
+    }
+    set_runtime(&mut env, ALICE, &agent);
+    env.agent_exec(
+        ALICE,
+        &agent,
+        &agent_account::ExecuteMsg::SetProfile {
+            name: Some("Скальпер-1".into()),
+            strategy_version: Some("routes-v1".into()),
+            strategy_hash: Some("ab12".into()),
+        },
+    )
+    .unwrap();
+
+    let set_price = |env: &mut Env_, price: u64| {
+        env.app
+            .execute_contract(
+                Addr::unchecked("admin"),
+                pool.clone(),
+                &serde_json::json!({ "set_price": price }),
+                &[],
+            )
+            .unwrap();
+    };
+    let swap = |input, amount| {
+        trade(Trade::Swap {
+            pool: pool.to_string(),
+            input,
+            amount: Uint128::new(amount),
+            min_output: Uint128::new(1),
+        })
+    };
+
+    // Купил 100 TOK по 10, продал по 12: +200. Купил по 12, продал по 9: −300.
+    env.agent_exec(RUNTIME, &agent, &swap(Side::Token1, 1_000)).unwrap();
+    set_price(&mut env, 12);
+    env.agent_exec(RUNTIME, &agent, &swap(Side::Token2, 100)).unwrap();
+    env.agent_exec(RUNTIME, &agent, &swap(Side::Token1, 1_200)).unwrap();
+    set_price(&mut env, 9);
+    env.agent_exec(RUNTIME, &agent, &swap(Side::Token2, 100)).unwrap();
+
+    // Заявка: 1000 uaxm по 10 → 100 TOK.
+    env.agent_exec(
+        RUNTIME,
+        &agent,
+        &trade(Trade::PlaceOrder {
+            pool: pool.to_string(),
+            input: Side::Token1,
+            amount: Uint128::new(1_000),
+            min_output: Uint128::new(1),
+            expires: 0,
+        }),
+    )
+    .unwrap();
+    env.agent_exec(
+        RUNTIME,
+        &agent,
+        &trade(Trade::ExecuteOrder {
+            pool: pool.to_string(),
+            id: 1,
+        }),
+    )
+    .unwrap();
+
+    // Агент «выучил» новое: память обновляет рабочий ключ.
+    env.agent_exec(
+        RUNTIME,
+        &agent,
+        &agent_account::ExecuteMsg::UpdateMemory {
+            uri: "https://example.org/memory/1".into(),
+            hash: "m1".into(),
+        },
+    )
+    .unwrap();
+
+    let record = |env: &Env_| -> TrackRecord {
+        env.app
+            .wrap()
+            .query_wasm_smart(&agent, &agent_account::QueryMsg::TrackRecord {})
+            .unwrap()
+    };
+    let before_sale = record(&env);
+    let total = &before_sale.total;
+    assert_eq!(total.trades, 5);
+    assert_eq!(total.realized_pnl_uaxm, Int128::new(-100));
+    assert_eq!(total.peak_pnl_uaxm, Int128::new(200));
+    assert_eq!(total.max_drawdown_uaxm, Uint128::new(300));
+    assert_eq!((total.wins, total.losses), (1, 1));
+    assert_eq!(total.volume_uaxm, Uint128::new(1_000 + 1_200 + 1_200 + 900 + 1_000));
+    let (_, pool_record) = &before_sale.pools[0];
+    assert_eq!(pool_record.position, Uint128::new(100));
+    assert_eq!(pool_record.cost_uaxm, Uint128::new(1_000));
+    assert!(pool_record.open_order.is_none());
+
+    // Продажа токена, пришедшего со стороны, прибыли не добавляет:
+    // 50 TOK подарены, продано 150 по 9 — в счёт идут только 100 купленных.
+    env.app
+        .execute_contract(
+            Addr::unchecked("whale"),
+            tok.clone(),
+            &cw20::Cw20ExecuteMsg::Transfer {
+                recipient: agent.to_string(),
+                amount: Uint128::new(50),
+            },
+            &[],
+        )
+        .unwrap();
+    env.agent_exec(RUNTIME, &agent, &swap(Side::Token2, 150)).unwrap();
+    let after_gift = record(&env);
+    assert_eq!(after_gift.total.realized_pnl_uaxm, Int128::new(-200));
+    assert_eq!(after_gift.pools[0].1.position, Uint128::zero());
+
+    // Продажа: опыт, стратегия и память переходят к Бобу.
+    env.list_axm(ALICE, &agent, 5_000);
+    env.app
+        .execute_contract(
+            Addr::unchecked(BOB),
+            env.market.clone(),
+            &ExecuteMsg::Buy {
+                token_id: agent.to_string(),
+            },
+            &coins(5_000, NATIVE_DENOM),
+        )
+        .unwrap();
+    assert_eq!(record(&env), after_gift);
+    let profile: agent_account::Profile = env
+        .app
+        .wrap()
+        .query_wasm_smart(&agent, &agent_account::QueryMsg::Profile {})
+        .unwrap();
+    assert_eq!(profile.name.as_deref(), Some("Скальпер-1"));
+    assert_eq!(profile.strategy_version.as_deref(), Some("routes-v1"));
+    assert_eq!(profile.strategy_revision, 1);
+    assert_eq!(profile.memory_hash.as_deref(), Some("m1"));
+    assert_eq!(profile.memory_generation, 1);
+    assert!(profile.born_at.is_some());
+
+    // Ключ Алисы память не трогает; Боб назначает свой и учит агента дальше.
+    let stale = env.agent_exec(
+        RUNTIME,
+        &agent,
+        &agent_account::ExecuteMsg::UpdateMemory {
+            uri: "x".into(),
+            hash: "evil".into(),
+        },
+    );
+    assert!(err_text(stale).contains("active runtime or owner required"));
+    let expires_at = env.app.block_info().time.seconds() + 86_400;
+    env.agent_exec(
+        BOB,
+        &agent,
+        &agent_account::ExecuteMsg::SetRuntime {
+            address: "bob_runtime".into(),
+            expires_at,
+        },
+    )
+    .unwrap();
+    env.agent_exec(
+        "bob_runtime",
+        &agent,
+        &agent_account::ExecuteMsg::UpdateMemory {
+            uri: "https://example.org/memory/2".into(),
+            hash: "m2".into(),
+        },
+    )
+    .unwrap();
+    let profile: agent_account::Profile = env
+        .app
+        .wrap()
+        .query_wasm_smart(&agent, &agent_account::QueryMsg::Profile {})
+        .unwrap();
+    assert_eq!(profile.memory_generation, 2);
 }

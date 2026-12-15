@@ -7,12 +7,15 @@ use cw_storage_plus::Item;
 
 #[cfg(feature = "ica")]
 mod ica;
+pub mod record;
 pub mod trade;
 
 const DENOM: &str = "uaxm";
 const TOKEN_ID: &str = "1";
 pub(crate) const DAY: u64 = 86_400;
 const STATE: Item<Account> = Item::new("account");
+const PROFILE: Item<Profile> = Item::new("profile");
+const PROFILE_FIELD_MAX: usize = 512;
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -56,6 +59,17 @@ pub enum ExecuteMsg {
     Withdraw {
         amount: Uint128,
     },
+    /// Владелец: имя и стратегия агента. Смена стратегии увеличивает
+    /// `strategy_revision`: покупатель видит, на какой версии набран опыт.
+    SetProfile {
+        name: Option<String>,
+        strategy_version: Option<String>,
+        /// sha256 описания или промпта стратегии.
+        strategy_hash: Option<String>,
+    },
+    /// Владелец или рабочий ключ: агент выучил новое. Сама память лежит
+    /// вне цепочки (зашифрованной), здесь — адрес и sha256 снимка.
+    UpdateMemory { uri: String, hash: String },
     /// Владелец: вывести CW20, купленный агентом.
     WithdrawCw20 {
         token: String,
@@ -80,6 +94,11 @@ pub enum QueryMsg {
     CanReadResult { address: String },
     #[returns(trade::Policy)]
     TradePolicy {},
+    /// Послужной список: сделки, оборот, PnL, просадка по пулам.
+    #[returns(record::TrackRecord)]
+    TrackRecord {},
+    #[returns(Profile)]
+    Profile {},
 }
 
 #[cw_serde]
@@ -100,6 +119,32 @@ pub struct Account {
     /// Коллекция NFT, если сейф создан в режиме коллекции.
     #[serde(default)]
     pub collection: Option<Addr>,
+}
+
+/// Индивидуальность агента: что он такое и чему научился. Переходит
+/// вместе с NFT, как и послужной список.
+#[cw_serde]
+#[derive(Default)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub strategy_version: Option<String>,
+    pub strategy_hash: Option<String>,
+    /// Сколько раз менялась стратегия.
+    pub strategy_revision: u64,
+    pub memory_uri: Option<String>,
+    pub memory_hash: Option<String>,
+    /// Сколько раз агент обновлял память.
+    pub memory_generation: u64,
+    pub memory_updated_at: Option<u64>,
+    /// Когда агент создан (секунды UNIX); у сейфов до этой версии — нет.
+    pub born_at: Option<u64>,
+}
+
+fn check_field(value: &str) -> StdResult<()> {
+    if value.is_empty() || value.len() > PROFILE_FIELD_MAX {
+        return Err(bad("profile fields must be 1..512 bytes"));
+    }
+    Ok(())
 }
 
 #[cw_serde]
@@ -288,6 +333,13 @@ pub fn instantiate(
             collection,
         },
     )?;
+    PROFILE.save(
+        deps.storage,
+        &Profile {
+            born_at: Some(env.block.time.seconds()),
+            ..Profile::default()
+        },
+    )?;
     Ok(Response::new()
         .add_attribute("token_id", TOKEN_ID)
         .add_attribute("owner", owner))
@@ -320,6 +372,25 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     } = msg
     {
         return submit_job(deps, env, info, account, prompt_hash, prompt_uri, price);
+    }
+    if let ExecuteMsg::UpdateMemory { uri, hash } = msg {
+        if info.sender != account.owner
+            && !runtime_authorized(&account, &info.sender, env.block.time.seconds())
+        {
+            return Err(bad("active runtime or owner required"));
+        }
+        check_field(&uri)?;
+        check_field(&hash)?;
+        let mut profile = PROFILE.may_load(deps.storage)?.unwrap_or_default();
+        profile.memory_uri = Some(uri);
+        profile.memory_hash = Some(hash.clone());
+        profile.memory_generation += 1;
+        profile.memory_updated_at = Some(env.block.time.seconds());
+        PROFILE.save(deps.storage, &profile)?;
+        return Ok(Response::new()
+            .add_attribute("action", "update_memory")
+            .add_attribute("hash", hash)
+            .add_attribute("generation", profile.memory_generation.to_string()));
     }
     if info.sender != account.owner {
         return Err(bad("owner required"));
@@ -404,7 +475,34 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                 })
                 .add_attribute("action", "withdraw_cw20")
         }
-        ExecuteMsg::SubmitJob { .. } | ExecuteMsg::Trade(_) => unreachable!(),
+        ExecuteMsg::SetProfile {
+            name,
+            strategy_version,
+            strategy_hash,
+        } => {
+            let mut profile = PROFILE.may_load(deps.storage)?.unwrap_or_default();
+            if let Some(name) = name {
+                check_field(&name)?;
+                profile.name = Some(name);
+            }
+            let strategy_changed = strategy_version.is_some() || strategy_hash.is_some();
+            if let Some(version) = strategy_version {
+                check_field(&version)?;
+                profile.strategy_version = Some(version);
+            }
+            if let Some(hash) = strategy_hash {
+                check_field(&hash)?;
+                profile.strategy_hash = Some(hash);
+            }
+            if strategy_changed {
+                profile.strategy_revision += 1;
+            }
+            PROFILE.save(deps.storage, &profile)?;
+            Response::new().add_attribute("action", "set_profile")
+        }
+        ExecuteMsg::SubmitJob { .. } | ExecuteMsg::Trade(_) | ExecuteMsg::UpdateMemory { .. } => {
+            unreachable!()
+        }
         #[cfg(feature = "ica")]
         ExecuteMsg::Ica(_) => unreachable!(),
     };
@@ -485,6 +583,11 @@ fn submit_job(
 }
 
 #[entry_point]
+pub fn reply(deps: DepsMut, env: Env, reply: cosmwasm_std::Reply) -> StdResult<Response> {
+    record::reply(deps, env, reply)
+}
+
+#[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let account = resolve(deps, &env, STATE.load(deps.storage)?)?.account;
     match msg {
@@ -499,6 +602,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         }
         QueryMsg::Account {} => to_json_binary(&account),
         QueryMsg::TradePolicy {} => trade::query(deps),
+        QueryMsg::TrackRecord {} => to_json_binary(&record::query(deps)?),
+        QueryMsg::Profile {} => to_json_binary(&PROFILE.may_load(deps.storage)?.unwrap_or_default()),
         QueryMsg::CanReadResult { address } => {
             let address = deps.api.addr_validate(&address)?;
             to_json_binary(

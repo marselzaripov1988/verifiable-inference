@@ -19,10 +19,11 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
     coin, to_json_binary, Addr, Binary, CosmosMsg, Deps, DepsMut, Empty, Env, MessageInfo,
-    Response, StdError, StdResult, Uint128, WasmMsg,
+    Response, StdError, StdResult, SubMsg, Uint128, WasmMsg,
 };
 use cw_storage_plus::Map;
 
+use crate::record::{self, Action, TRADE_REPLY};
 use crate::{runtime_authorized, Account, DAY};
 
 const PAIRS: Map<&Addr, Pair> = Map::new("trade_pairs");
@@ -113,6 +114,10 @@ pub enum Execute {
     /// Владелец или рабочий ключ: отменить свою заявку; остаток вернётся
     /// в сейф.
     CancelOrder { pool: String, id: u64 },
+    /// Владелец или рабочий ключ: забыть открытую заявку пула, если её
+    /// исполнил или отменил кто-то мимо сейфа. В послужной список такая
+    /// сделка не попадает.
+    ForgetOrder { pool: String },
 }
 
 #[cw_serde]
@@ -294,8 +299,8 @@ pub fn execute(
             }
             let (pool, pair) = pair(deps.as_ref(), &pool)?;
             let given = match input {
-                Side::Token1 => pair.token1,
-                Side::Token2 => pair.token2,
+                Side::Token1 => pair.token1.clone(),
+                Side::Token2 => pair.token2.clone(),
             };
             spend(deps.branch(), env, &given, amount)?;
             let swap = PoolExecute::Swap {
@@ -306,10 +311,12 @@ pub fn execute(
                 input_amount: amount,
                 min_output,
             };
-            let messages = match &given {
-                Asset::Native(denom) => vec![wasm(&pool, &swap, vec![coin(amount.u128(), denom)])?],
-                Asset::Cw20(token) => vec![
-                    wasm(
+            record::before(deps.branch(), env, &pool, &pair, Action::Swap)?;
+            let mut response = Response::new();
+            let funds = match &given {
+                Asset::Native(denom) => vec![coin(amount.u128(), denom)],
+                Asset::Cw20(token) => {
+                    response = response.add_message(wasm(
                         token,
                         &Cw20Execute::IncreaseAllowance {
                             spender: pool.to_string(),
@@ -317,12 +324,12 @@ pub fn execute(
                             expires: None,
                         },
                         vec![],
-                    )?,
-                    wasm(&pool, &swap, vec![])?,
-                ],
+                    )?);
+                    vec![]
+                }
             };
-            Ok(Response::new()
-                .add_messages(messages)
+            Ok(response
+                .add_submessage(SubMsg::reply_on_success(wasm(&pool, &swap, funds)?, TRADE_REPLY))
                 .add_attribute("action", "swap")
                 .add_attribute("pool", pool)
                 .add_attribute("input", given.key())
@@ -341,12 +348,13 @@ pub fn execute(
             }
             let (pool, pair) = pair(deps.as_ref(), &pool)?;
             let (given, side) = match input {
-                Side::Token1 => (pair.token1, OrderSide::Token1),
-                Side::Token2 => (pair.token2, OrderSide::Token2),
+                Side::Token1 => (pair.token1.clone(), OrderSide::Token1),
+                Side::Token2 => (pair.token2.clone(), OrderSide::Token2),
             };
             let Asset::Native(denom) = &given else {
                 return Err(bad("orders with cw20 input are not supported yet"));
             };
+            record::before(deps.branch(), env, &pool, &pair, Action::PlaceOrder)?;
             spend(deps.branch(), env, &given, amount)?;
             let place = OrdersExecute::PlaceNative {
                 input: side,
@@ -357,7 +365,10 @@ pub fn execute(
                 execution_fee: None,
             };
             Ok(Response::new()
-                .add_message(wasm(&pair.orders, &place, vec![coin(amount.u128(), denom)])?)
+                .add_submessage(SubMsg::reply_on_success(
+                    wasm(&pair.orders, &place, vec![coin(amount.u128(), denom)])?,
+                    TRADE_REPLY,
+                ))
                 .add_attribute("action", "place_order")
                 .add_attribute("pool", pool)
                 .add_attribute("orders", pair.orders)
@@ -365,18 +376,33 @@ pub fn execute(
                 .add_attribute("min_output", min_output))
         }
         Execute::ExecuteOrder { pool, id } => {
-            let (_, pair) = pair(deps.as_ref(), &pool)?;
+            let (pool, pair) = pair(deps.as_ref(), &pool)?;
+            record::before(deps.branch(), env, &pool, &pair, Action::CloseOrder)?;
             Ok(Response::new()
-                .add_message(wasm(&pair.orders, &OrdersExecute::Execute { id }, vec![])?)
+                .add_submessage(SubMsg::reply_on_success(
+                    wasm(&pair.orders, &OrdersExecute::Execute { id }, vec![])?,
+                    TRADE_REPLY,
+                ))
                 .add_attribute("action", "execute_order")
                 .add_attribute("order_id", id.to_string()))
         }
         Execute::CancelOrder { pool, id } => {
-            let (_, pair) = pair(deps.as_ref(), &pool)?;
+            let (pool, pair) = pair(deps.as_ref(), &pool)?;
+            record::before(deps.branch(), env, &pool, &pair, Action::CloseOrder)?;
             Ok(Response::new()
-                .add_message(wasm(&pair.orders, &OrdersExecute::Cancel { id }, vec![])?)
+                .add_submessage(SubMsg::reply_on_success(
+                    wasm(&pair.orders, &OrdersExecute::Cancel { id }, vec![])?,
+                    TRADE_REPLY,
+                ))
                 .add_attribute("action", "cancel_order")
                 .add_attribute("order_id", id.to_string()))
+        }
+        Execute::ForgetOrder { pool } => {
+            let pool = deps.api.addr_validate(&pool)?;
+            record::forget_order(deps.branch(), &pool)?;
+            Ok(Response::new()
+                .add_attribute("action", "forget_order")
+                .add_attribute("pool", pool))
         }
     }
 }

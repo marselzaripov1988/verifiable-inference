@@ -315,6 +315,12 @@ mod spot {
     fn configure(deps: &mut cosmwasm_std::OwnedDeps<cosmwasm_std::MemoryStorage, cosmwasm_std::testing::MockApi, cosmwasm_std::testing::MockQuerier>, env: &Env) {
         setup(deps.as_mut());
         grant(deps.as_mut(), env);
+        // Сейф снимает балансы пары до и после сделки (послужной список).
+        deps.querier.update_wasm(|_| {
+            cosmwasm_std::SystemResult::Ok(cosmwasm_std::ContractResult::Ok(
+                to_json_binary(&serde_json::json!({"balance": "0"})).unwrap(),
+            ))
+        });
         call(
             deps.as_mut(),
             env,
@@ -342,7 +348,23 @@ mod spot {
         }
     }
 
-    fn swap(input: Side, amount: u128, min_output: u128) -> Trade {
+    /// Ответ на торговое сообщение, как его вызвал бы узел.
+    fn settle(deps: DepsMut, env: &Env) {
+        crate::reply(
+            deps,
+            env.clone(),
+            cosmwasm_std::Reply {
+                id: crate::record::TRADE_REPLY,
+                result: cosmwasm_std::SubMsgResult::Ok(cosmwasm_std::SubMsgResponse {
+                    events: vec![],
+                    data: None,
+                }),
+            },
+        )
+        .unwrap();
+    }
+
+        fn swap(input: Side, amount: u128, min_output: u128) -> Trade {
         Trade::Swap {
             pool: "pool".into(),
             input,
@@ -485,7 +507,11 @@ mod spot {
             min_output: Uint128::new(500),
             expires: 0,
         };
-        let res = call(deps.as_mut(), &env, "worker", place).unwrap();
+        let res = call(deps.as_mut(), &env, "worker", place.clone()).unwrap();
+        assert_eq!(res.messages[0].id, crate::record::TRADE_REPLY);
+        settle(deps.as_mut(), &env);
+        // Одна открытая заявка на пул.
+        assert!(call(deps.as_mut(), &env, "worker", place.clone()).is_err());
         let (to, msg, funds) = body(&res.messages[0].msg);
         assert_eq!(to, "orders");
         assert_eq!(
@@ -496,6 +522,16 @@ mod spot {
 
         let res = call(deps.as_mut(), &env, "worker", Trade::ExecuteOrder { pool: "pool".into(), id: 123 }).unwrap();
         assert_eq!(body(&res.messages[0].msg), ("orders".into(), r#"{"execute":{"id":123}}"#.into(), vec![]));
+        settle(deps.as_mut(), &env);
+        let again = Trade::PlaceOrder {
+            pool: "pool".into(),
+            input: Side::Token1,
+            amount: Uint128::new(400_000),
+            min_output: Uint128::new(200),
+            expires: 0,
+        };
+        call(deps.as_mut(), &env, "worker", again).unwrap();
+        settle(deps.as_mut(), &env);
         let res = call(deps.as_mut(), &env, "worker", Trade::CancelOrder { pool: "pool".into(), id: 123 }).unwrap();
         assert_eq!(body(&res.messages[0].msg), ("orders".into(), r#"{"cancel":{"id":123}}"#.into(), vec![]));
 

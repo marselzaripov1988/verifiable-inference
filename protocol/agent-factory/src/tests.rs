@@ -3,11 +3,14 @@ use cosmwasm_std::{coins, Addr, Empty};
 use cw_multi_test::{App, AppBuilder, Contract, ContractWrapper, Executor};
 
 fn account_code() -> Box<dyn Contract<Empty>> {
-    Box::new(ContractWrapper::new(
-        agent_account::execute,
-        agent_account::instantiate,
-        agent_account::query,
-    ))
+    Box::new(
+        ContractWrapper::new(
+            agent_account::execute,
+            agent_account::instantiate,
+            agent_account::query,
+        )
+        .with_reply(agent_account::reply),
+    )
 }
 
 fn factory_code() -> Box<dyn Contract<Empty>> {
