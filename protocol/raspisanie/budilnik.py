@@ -44,7 +44,24 @@ DEFAULTS = {
     # админам в Telegram: при газе 1,5 вопрос стоит ≈ 1 AXM газа.
     "wallets": {},
     "min_axm": 3,
+    # Не поднимать узлы, если у кого-то из кошельков меньше этого: запуск
+    # не сможет заплатить газ, а аренда уйдёт впустую.
+    "min_start_axm": 3,
 }
+
+
+def low_wallets(conf, s, balance=None):
+    """Кошельки с остатком меньше min_start_axm: [(имя, AXM)]. Не
+    прочитан — не мешает запуску (сбой LCD не повод стоять)."""
+    out = []
+    for name, addr in (s["wallets"] or {}).items():
+        try:
+            axm = (balance or balance_uaxm)(conf, addr) / 1e6
+        except Exception:  # noqa: BLE001
+            continue
+        if axm < float(s["min_start_axm"]):
+            out.append((name, axm))
+    return out
 
 
 def balance_uaxm(conf, address):
@@ -160,7 +177,7 @@ def note(st, key, text):
         say(text)
 
 
-def limit_reason(s, starts, now, pairs):
+def limit_reason(s, starts, now, pairs, conf=None):
     """Почему по сигналу нельзя поднять узлы сейчас (None — можно) и ключ
     причины, чтобы не повторять её в журнале."""
     gap = int(float(s["min_gap_h"]) * 3600)
@@ -171,6 +188,12 @@ def limit_reason(s, starts, now, pairs):
     if len(starts) >= int(s["max_per_day"]):
         return "day", (f"сигнал ({pairs}), но за сутки уже {len(starts)} "
                        f"запуска — предел {s['max_per_day']}")
+    low = low_wallets(conf, s) if conf is not None else []
+    if low:
+        who = ", ".join(f"{n} {a:.2f}" for n, a in low)
+        return "low", (f"сигнал ({pairs}), но мало AXM на газ ({who}; нужно "
+                       f"от {s['min_start_axm']}) — узлы не поднимаю, "
+                       "пополните кошельки")
     return None
 
 
@@ -191,7 +214,7 @@ def dry_tick(conf, s, st, sig, now):
         return
     pairs = ", ".join(sig["pairs"])
     starts = [t for t in st.get("starts", []) if now - t < 86400]
-    why = limit_reason(s, starts, now, pairs)
+    why = limit_reason(s, starts, now, pairs, conf)
     if why:
         say("проверка: " + why[1])
         return
@@ -229,7 +252,7 @@ def tick(conf, clock=time.time, run=run_vecher, dry=False):
     pairs = ", ".join(sig["pairs"])
     starts = [t for t in st.get("starts", []) if now - t < 86400]
     st["starts"] = starts
-    why = limit_reason(s, starts, now, pairs)
+    why = limit_reason(s, starts, now, pairs, conf)
     if why:
         note(st, *why)
         save(st)

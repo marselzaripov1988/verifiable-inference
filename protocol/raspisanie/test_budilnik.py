@@ -109,6 +109,22 @@ class Tick(unittest.TestCase):
         self.assertTrue(any("поднял бы узлы" in m for m in self.logs),
                         self.logs)
 
+    def test_low_balance_no_start(self):
+        from unittest import mock
+        self.conf["budilnik"]["wallets"] = {"node1": "a1", "агент": "a2"}
+        bal = {"a1": 120_000, "a2": 6_000_000}
+        with mock.patch.object(budilnik, "balance_uaxm",
+                               lambda c, a: bal[a]):
+            self.signal(T0, ["A"])
+            self.tick(T0)
+            self.tick(T0 + 300)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(sum("мало AXM" in m for m in self.logs), 1)
+            bal["a1"] = 5_000_000                 # пополнили
+            self.signal(T0 + 600, ["A"])
+            self.tick(T0 + 600)
+            self.assertEqual(self.calls, [("up",)])
+
     def test_wallets_daily_warning(self):
         s = dict(budilnik.DEFAULTS, wallets={"node1": "a1", "агент": "a2"})
         sent, st = [], {}
