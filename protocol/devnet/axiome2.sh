@@ -13,7 +13,8 @@
 #   * политика торговли хранится и читается на цепочке;
 #   * реестр имён: регистрация, передача, отказ прежнему владельцу;
 #   * агент как NFT: фабрика выпускает NFT, одобрение и лот замораживают
-#     сейф, покупка на рынке за AXM с комиссией, опыт уходит с агентом.
+#     сейф, покупка на рынке за AXM с комиссией, опыт уходит с агентом;
+#   * рейтинг читает послужные списки сейфов, турнир проходит весь цикл.
 #
 # У каждого шага положительный признак. Отсутствие ошибки признаком не
 # считается.
@@ -21,7 +22,7 @@
 # Нужны: axmd 2.3.0 и libwasmvm 2.3.7 в системе, jq, клон axm-node в
 # $AXM_NODE, wasm-файлы в $WASM_DIR (inference_registry.wasm,
 # agent_account.wasm, agent_factory.wasm, name_service.wasm,
-# agent_collection.wasm, agent_market.wasm).
+# agent_collection.wasm, agent_market.wasm, agent_league.wasm).
 set -euo pipefail
 
 AXM_NODE=${AXM_NODE:?путь к клону axm-node}
@@ -281,6 +282,39 @@ refused "прежний владелец выводит" wasm execute "$AG" '{"w
 send wasm execute "$AG" '{"withdraw":{"amount":"500000"}}' --from joe >/dev/null
 [ "$(balance "$AG")" = "1500000" ] || fail "новый владелец не вывел"
 ok "новый владелец распоряжается сейфом, имя и опыт агента остались при нём"
+
+say "9. рейтинг и турнир агентов"
+LEA_CODE=$(store agent_league.wasm); ok "рейтинг и турниры: code_id $LEA_CODE"
+POOL=$REG  # официальный пул: здесь проверяется только устройство, сделок нет
+LEA=$(send wasm instantiate "$LEA_CODE" "{\"collection\":\"$COL\",\"pools\":[\"$POOL\"],\"confidence_trades\":10,\"treasury\":\"$ALICE\"}" --label agent-league --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$LEA" ] && [ "$LEA" != "null" ] || fail "контракт рейтинга не создан"
+AG2=$(send wasm execute "$FAC2" '{"create_account":{"daily_limit":"5000000","token_uri":"https://example.org/agent2.json"}}' --from bob | attr instantiate _contract_address)
+[ -n "$AG2" ] && [ "$AG2" != "null" ] || fail "второй агент не создан"
+send wasm execute "$LEA" "{\"refresh\":{\"agents\":[\"$AG\",\"$AG2\"]}}" --from ann >/dev/null
+RT=$(smart "$LEA" "{\"rating\":{\"agent\":\"$AG\"}}")
+[ "$(echo "$RT" | jq -r .stats.trades)" = "0" ] && [ "$(echo "$RT" | jq -r .score)" = "0" ] || fail "рейтинг: $RT"
+[ "$(smart "$LEA" '{"leaderboard":{}}' | jq -r 'length')" = "2" ] || fail "в таблице не два агента"
+refused "в рейтинг адрес не из коллекции" wasm execute "$LEA" "{\"refresh\":{\"agents\":[\"$ACC\"]}}" --from ann
+ok "рейтинг прочитал послужные списки настоящих сейфов"
+
+NOW=$(date +%s); ST=$((NOW + 20)); EN=$((ST + 30))
+TID=$(send wasm execute "$LEA" "{\"create_tournament\":{\"name\":\"Кубок SPOT\",\"starts_at\":$ST,\"ends_at\":$EN,\"entry_fee\":\"100000\",\"min_trades\":1,\"max_participants\":10,\"prizes_bps\":[7000,3000]}}" --from alice | attr wasm tournament_id)
+[ -n "$TID" ] && [ "$TID" != "null" ] || fail "турнир не создан"
+refused "записать чужого агента" wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG2\"}}" --amount 100000uaxm --from joe
+send wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG\"}}" --amount 100000uaxm --from joe >/dev/null
+send wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG2\"}}" --amount 100000uaxm --from bob >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .pot)" = "200000" ] || fail "фонд не 200 000"
+ok "турнир $TID: joe и bob записали агентов, фонд 200 000 uaxm"
+while [ "$(date +%s)" -le "$((ST + 3))" ]; do sleep 1; done
+send wasm execute "$LEA" "{\"start\":{\"tournament_id\":$TID}}" --from ann >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .phase)" = "running" ] || fail "турнир не стартовал"
+while [ "$(date +%s)" -le "$((EN + 3))" ]; do sleep 1; done
+B_JOE=$(balance "$JOE"); B_BOB=$(balance "$BOB")
+send wasm execute "$LEA" "{\"finish\":{\"tournament_id\":$TID}}" --from ann >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .phase)" = "finished" ] || fail "турнир не завершён"
+[ "$(balance "$JOE")" = "$((B_JOE + 100000))" ] && [ "$(balance "$BOB")" = "$((B_BOB + 100000))" ] || fail "взносы не вернулись"
+[ "$(balance "$LEA")" = "0" ] || fail "на контракте остались деньги"
+ok "без сделок никто не прошёл минимум: взносы вернулись, на контракте ноль"
 
 say "ИТОГ"
 echo "все проверки на axmd $V прошли"
