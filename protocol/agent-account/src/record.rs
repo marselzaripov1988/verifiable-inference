@@ -38,6 +38,8 @@ const DENOM: &str = crate::DENOM;
 const PENDING: Item<Pending> = Item::new("record_pending");
 const POOLS: Map<&Addr, PoolRecord> = Map::new("record_pools");
 const TOTAL: Item<Totals> = Item::new("record_total");
+/// Маршруты: ключ — адреса пулов через запятую, в порядке шагов.
+const ROUTES: Map<&str, RouteRecord> = Map::new("record_routes");
 
 #[cw_serde]
 #[derive(Copy)]
@@ -99,10 +101,25 @@ pub struct Totals {
     pub last_trade_at: Option<u64>,
 }
 
+/// Маршруты считаются отдельно от пулов: рейтинг засчитывает маршрут,
+/// только если все его пулы официальные. PnL — для маршрутов по кругу
+/// из `uaxm` в `uaxm` (арбитраж): получено минус отдано.
+#[cw_serde]
+#[derive(Default)]
+pub struct RouteRecord {
+    pub trades: u64,
+    pub volume_uaxm: Uint128,
+    pub realized_pnl_uaxm: Int128,
+    pub wins: u64,
+    pub losses: u64,
+    pub last_trade_at: Option<u64>,
+}
+
 #[cw_serde]
 pub struct TrackRecord {
     pub total: Totals,
     pub pools: Vec<(Addr, PoolRecord)>,
+    pub routes: Vec<(String, RouteRecord)>,
 }
 
 fn bad(message: &str) -> StdError {
@@ -119,7 +136,7 @@ struct Cw20Balance {
     balance: Uint128,
 }
 
-fn balance(deps: Deps, env: &Env, asset: &Asset) -> StdResult<Uint128> {
+pub(crate) fn balance(deps: Deps, env: &Env, asset: &Asset) -> StdResult<Uint128> {
     Ok(match asset {
         Asset::Native(denom) => {
             deps.querier
@@ -286,35 +303,10 @@ pub fn reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     let mut response = Response::new();
     if let Some(fill) = fill {
         let pnl = apply_fill(&mut record, &fill, now)?;
-        let mut total = TOTAL.may_load(deps.storage)?.unwrap_or_default();
-        total.trades += 1;
-        total.first_trade_at.get_or_insert(now);
-        total.last_trade_at = Some(now);
-        if is_axm(fill.give_asset) {
-            total.volume_uaxm = total.volume_uaxm.checked_add(fill.give)?;
-        } else if is_axm(fill.get_asset) {
-            total.volume_uaxm = total.volume_uaxm.checked_add(fill.get)?;
-        }
+        add_to_total(deps.storage, &fill, pnl, now)?;
         if let Some(pnl) = pnl {
-            total.realized_pnl_uaxm = total.realized_pnl_uaxm.checked_add(pnl)?;
-            if pnl > Int128::zero() {
-                total.wins += 1;
-            } else if pnl < Int128::zero() {
-                total.losses += 1;
-            }
-            if total.realized_pnl_uaxm > total.peak_pnl_uaxm {
-                total.peak_pnl_uaxm = total.realized_pnl_uaxm;
-            }
-            let drop = total
-                .peak_pnl_uaxm
-                .checked_sub(total.realized_pnl_uaxm)?
-                .unsigned_abs();
-            if drop > total.max_drawdown_uaxm {
-                total.max_drawdown_uaxm = drop;
-            }
             response = response.add_attribute("realized_pnl", pnl.to_string());
         }
-        TOTAL.save(deps.storage, &total)?;
         response = response
             .add_attribute("action", "trade_recorded")
             .add_attribute("gave", fill.give)
@@ -324,10 +316,105 @@ pub fn reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     Ok(response)
 }
 
+fn volume(fill: &Fill) -> Uint128 {
+    if is_axm(fill.give_asset) {
+        fill.give
+    } else if is_axm(fill.get_asset) {
+        fill.get
+    } else {
+        Uint128::zero()
+    }
+}
+
+fn add_to_total(
+    storage: &mut dyn cosmwasm_std::Storage,
+    fill: &Fill,
+    pnl: Option<Int128>,
+    now: u64,
+) -> StdResult<()> {
+    let mut total = TOTAL.may_load(storage)?.unwrap_or_default();
+    total.trades += 1;
+    total.first_trade_at.get_or_insert(now);
+    total.last_trade_at = Some(now);
+    total.volume_uaxm = total.volume_uaxm.checked_add(volume(fill))?;
+    if let Some(pnl) = pnl {
+        total.realized_pnl_uaxm = total.realized_pnl_uaxm.checked_add(pnl)?;
+        if pnl > Int128::zero() {
+            total.wins += 1;
+        } else if pnl < Int128::zero() {
+            total.losses += 1;
+        }
+        if total.realized_pnl_uaxm > total.peak_pnl_uaxm {
+            total.peak_pnl_uaxm = total.realized_pnl_uaxm;
+        }
+        let drop = total
+            .peak_pnl_uaxm
+            .checked_sub(total.realized_pnl_uaxm)?
+            .unsigned_abs();
+        if drop > total.max_drawdown_uaxm {
+            total.max_drawdown_uaxm = drop;
+        }
+    }
+    TOTAL.save(storage, &total)
+}
+
+/// Учесть исполненный маршрут. Возвращает атрибуты для события.
+pub(crate) fn record_route(
+    deps: DepsMut,
+    now: u64,
+    pools: &[&Addr],
+    give_asset: &Asset,
+    give: Uint128,
+    get_asset: &Asset,
+    get: Uint128,
+) -> StdResult<Vec<(String, String)>> {
+    let key = pools
+        .iter()
+        .map(|pool| pool.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let fill = Fill {
+        give_asset,
+        give,
+        get_asset,
+        get,
+    };
+    let mut route = ROUTES.may_load(deps.storage, &key)?.unwrap_or_default();
+    route.trades += 1;
+    route.last_trade_at = Some(now);
+    route.volume_uaxm = route.volume_uaxm.checked_add(volume(&fill))?;
+    let pnl = if is_axm(give_asset) && is_axm(get_asset) {
+        let pnl = signed(get)?.checked_sub(signed(give)?)?;
+        route.realized_pnl_uaxm = route.realized_pnl_uaxm.checked_add(pnl)?;
+        if pnl > Int128::zero() {
+            route.wins += 1;
+        } else if pnl < Int128::zero() {
+            route.losses += 1;
+        }
+        Some(pnl)
+    } else {
+        None
+    };
+    ROUTES.save(deps.storage, &key, &route)?;
+    add_to_total(deps.storage, &fill, pnl, now)?;
+    let mut attrs = vec![
+        ("action".to_string(), "route_recorded".to_string()),
+        ("gave".to_string(), give.to_string()),
+        ("got".to_string(), get.to_string()),
+    ];
+    if let Some(pnl) = pnl {
+        attrs.push(("realized_pnl".to_string(), pnl.to_string()));
+    }
+    Ok(attrs)
+}
+
 pub fn query(deps: Deps) -> StdResult<TrackRecord> {
     Ok(TrackRecord {
         total: TOTAL.may_load(deps.storage)?.unwrap_or_default(),
         pools: POOLS
+            .range(deps.storage, None, None, Order::Ascending)
+            .collect::<StdResult<Vec<_>>>()?,
+        routes: ROUTES
             .range(deps.storage, None, None, Order::Ascending)
             .collect::<StdResult<Vec<_>>>()?,
     })

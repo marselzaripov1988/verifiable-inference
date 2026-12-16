@@ -118,6 +118,14 @@ pub enum Execute {
     /// исполнил или отменил кто-то мимо сейфа. В послужной список такая
     /// сделка не попадает.
     ForgetOrder { pool: String },
+    /// Владелец или рабочий ключ: маршрут из 2–4 свопов одной сделкой.
+    /// `amount` — сколько отдать в первый пул, `min_output` — сколько
+    /// должно прийти из последнего, иначе откат всей сделки.
+    Route {
+        hops: Vec<crate::route::Hop>,
+        amount: Uint128,
+        min_output: Uint128,
+    },
 }
 
 #[cw_serde]
@@ -127,7 +135,7 @@ pub struct Policy {
 }
 
 #[cw_serde]
-enum PoolExecute {
+pub(crate) enum PoolExecute {
     Swap {
         /// У пула селектор с заглавной: "Token1" / "Token2".
         input_token: String,
@@ -164,7 +172,7 @@ enum OrderSide {
 }
 
 #[cw_serde]
-enum Cw20Execute {
+pub(crate) enum Cw20Execute {
     IncreaseAllowance {
         spender: String,
         amount: Uint128,
@@ -184,7 +192,7 @@ fn asset(deps: Deps, input: AssetInput) -> StdResult<Asset> {
     })
 }
 
-fn pair(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
+pub(crate) fn pair(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
     let pool = deps.api.addr_validate(pool)?;
     let pair = PAIRS
         .may_load(deps.storage, &pool)?
@@ -192,7 +200,7 @@ fn pair(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
     Ok((pool, pair))
 }
 
-fn spend(deps: DepsMut, env: &Env, asset: &Asset, amount: Uint128) -> StdResult<()> {
+pub(crate) fn spend(deps: DepsMut, env: &Env, asset: &Asset, amount: Uint128) -> StdResult<()> {
     let key = asset.key();
     let mut limit = LIMITS
         .may_load(deps.storage, &key)?
@@ -212,7 +220,7 @@ fn spend(deps: DepsMut, env: &Env, asset: &Asset, amount: Uint128) -> StdResult<
     LIMITS.save(deps.storage, &key, &limit)
 }
 
-fn wasm(contract: &Addr, msg: &impl serde::Serialize, funds: Vec<cosmwasm_std::Coin>) -> StdResult<CosmosMsg> {
+pub(crate) fn wasm(contract: &Addr, msg: &impl serde::Serialize, funds: Vec<cosmwasm_std::Coin>) -> StdResult<CosmosMsg> {
     Ok(WasmMsg::Execute {
         contract_addr: contract.to_string(),
         msg: to_json_binary(msg)?,
@@ -397,6 +405,11 @@ pub fn execute(
                 .add_attribute("action", "cancel_order")
                 .add_attribute("order_id", id.to_string()))
         }
+        Execute::Route {
+            hops,
+            amount,
+            min_output,
+        } => crate::route::start(deps.branch(), env, hops, amount, min_output),
         Execute::ForgetOrder { pool } => {
             let pool = deps.api.addr_validate(&pool)?;
             record::forget_order(deps.branch(), &pool)?;

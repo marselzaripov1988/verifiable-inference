@@ -8,6 +8,7 @@ use cw_storage_plus::Item;
 #[cfg(feature = "ica")]
 mod ica;
 pub mod record;
+pub mod route;
 pub mod trade;
 
 const DENOM: &str = "uaxm";
@@ -584,6 +585,9 @@ fn submit_job(
 
 #[entry_point]
 pub fn reply(deps: DepsMut, env: Env, reply: cosmwasm_std::Reply) -> StdResult<Response> {
+    if reply.id == route::ROUTE_REPLY {
+        return route::reply(deps, env, reply);
+    }
     record::reply(deps, env, reply)
 }
 

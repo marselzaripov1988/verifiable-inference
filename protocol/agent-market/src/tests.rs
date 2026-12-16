@@ -670,12 +670,15 @@ mod spot_mock {
     use serde_json::Value;
 
     const TOKEN: Item<String> = Item::new("token");
+    /// Первый токен пары: "uaxm" или адрес CW20.
+    const TOKEN1: Item<String> = Item::new("token1");
     const PRICE: Item<u128> = Item::new("price");
     const ORDERS: Map<u64, (String, u128)> = Map::new("orders");
     const NEXT: Item<u64> = Item::new("next");
 
     pub fn instantiate(deps: DepsMut, _: Env, _: MessageInfo, msg: Value) -> StdResult<Response> {
         TOKEN.save(deps.storage, &msg["token"].as_str().unwrap().to_string())?;
+        TOKEN1.save(deps.storage, &msg["token1"].as_str().unwrap_or("uaxm").to_string())?;
         PRICE.save(deps.storage, &msg["price"].as_u64().unwrap().into())?;
         NEXT.save(deps.storage, &1)?;
         Ok(Response::new())
@@ -702,23 +705,34 @@ mod spot_mock {
         }
         if let Some(swap) = msg.get("swap") {
             let amount: u128 = swap["input_amount"].as_str().unwrap().parse().unwrap();
+            let token1 = TOKEN1.load(deps.storage)?;
+            let pull = |from_token: &str| -> StdResult<WasmMsg> {
+                Ok(WasmMsg::Execute {
+                    contract_addr: from_token.into(),
+                    msg: to_json_binary(&cw20::Cw20ExecuteMsg::TransferFrom {
+                        owner: sender.clone(),
+                        recipient: env.contract.address.to_string(),
+                        amount: Uint128::new(amount),
+                    })?,
+                    funds: vec![],
+                })
+            };
             return Ok(if swap["input_token"] == "Token1" {
-                Response::new().add_message(send_token(&token, &sender, amount / price)?)
+                let mut res = Response::new();
+                if token1 != "uaxm" {
+                    res = res.add_message(pull(&token1)?);
+                }
+                res.add_message(send_token(&token, &sender, amount / price)?)
             } else {
-                Response::new()
-                    .add_message(WasmMsg::Execute {
-                        contract_addr: token,
-                        msg: to_json_binary(&cw20::Cw20ExecuteMsg::TransferFrom {
-                            owner: sender.clone(),
-                            recipient: env.contract.address.to_string(),
-                            amount: Uint128::new(amount),
-                        })?,
-                        funds: vec![],
-                    })
-                    .add_message(BankMsg::Send {
-                        to_address: sender,
+                let res = Response::new().add_message(pull(&token)?);
+                if token1 == "uaxm" {
+                    res.add_message(BankMsg::Send {
+                        to_address: sender.clone(),
                         amount: vec![coin(amount * price, "uaxm")],
                     })
+                } else {
+                    res.add_message(send_token(&token1, &sender, amount * price)?)
+                }
             });
         }
         if let Some(place) = msg.get("place_native") {
@@ -1021,4 +1035,185 @@ fn track_record_profile_and_memory_move_with_the_nft() {
         .query_wasm_smart(&agent, &agent_account::QueryMsg::Profile {})
         .unwrap();
     assert_eq!(profile.memory_generation, 2);
+}
+
+#[test]
+fn route_through_three_pools_is_atomic_and_counts_as_arbitrage() {
+    use agent_account::record::TrackRecord;
+    use agent_account::route::Hop;
+    use agent_account::trade::{AssetInput, Side};
+    use cosmwasm_std::Int128;
+
+    let mut env = setup();
+    let mock_id = env.app.store_code(Box::new(ContractWrapper::new(
+        spot_mock::execute,
+        spot_mock::instantiate,
+        spot_mock::query,
+    )));
+    let cw20_id = env.app.store_code(cw20_code());
+    let admin = Addr::unchecked("admin");
+    let mut token = |symbol: &str| {
+        env.app
+            .instantiate_contract(
+                cw20_id,
+                admin.clone(),
+                &cw20_base::msg::InstantiateMsg {
+                    name: symbol.into(),
+                    symbol: symbol.into(),
+                    decimals: 6,
+                    initial_balances: vec![cw20::Cw20Coin {
+                        address: "whale".into(),
+                        amount: Uint128::new(1_000_000),
+                    }],
+                    mint: None,
+                    marketing: None,
+                },
+                &[],
+                symbol,
+                None,
+            )
+            .unwrap()
+    };
+    let a = token("AAA");
+    let b = token("BBB");
+    let mut pool = |token1: &str, token2: &Addr, price: u64| {
+        env.app
+            .instantiate_contract(
+                mock_id,
+                admin.clone(),
+                &serde_json::json!({"token1": token1, "token": token2.to_string(), "price": price}),
+                &[],
+                "pool",
+                None,
+            )
+            .unwrap()
+    };
+    // AXM→A по 10, A→B по 2, B→AXM по 22: круг даёт +10%.
+    let p1 = pool("uaxm", &a, 10);
+    let p2 = pool(a.as_str(), &b, 2);
+    let p3 = pool("uaxm", &b, 22);
+    for (tok, to) in [(&a, &p1), (&a, &p2), (&b, &p2), (&b, &p3)] {
+        env.app
+            .execute_contract(
+                Addr::unchecked("whale"),
+                tok.clone(),
+                &cw20::Cw20ExecuteMsg::Transfer {
+                    recipient: to.to_string(),
+                    amount: Uint128::new(100_000),
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    env.app
+        .send_tokens(Addr::unchecked(CAROL), p3.clone(), &coins(5_000, NATIVE_DENOM))
+        .unwrap();
+
+    let agent = env.create_agent(ALICE, 5_000);
+    let trade = |msg| agent_account::ExecuteMsg::Trade(msg);
+    for (p, t1, t2) in [
+        (&p1, AssetInput::Native(NATIVE_DENOM.into()), AssetInput::Cw20(a.to_string())),
+        (&p2, AssetInput::Cw20(a.to_string()), AssetInput::Cw20(b.to_string())),
+        (&p3, AssetInput::Native(NATIVE_DENOM.into()), AssetInput::Cw20(b.to_string())),
+    ] {
+        env.agent_exec(
+            ALICE,
+            &agent,
+            &trade(Trade::SetPair {
+                pool: p.to_string(),
+                orders: "orders".into(),
+                token1: t1,
+                token2: t2,
+            }),
+        )
+        .unwrap();
+    }
+    env.agent_exec(
+        ALICE,
+        &agent,
+        &trade(Trade::SetLimit {
+            asset: AssetInput::Native(NATIVE_DENOM.into()),
+            per_trade: Uint128::new(2_000),
+            daily: Uint128::new(10_000),
+        }),
+    )
+    .unwrap();
+    set_runtime(&mut env, ALICE, &agent);
+
+    let hops = || {
+        vec![
+            Hop { pool: p1.to_string(), input: Side::Token1 },
+            Hop { pool: p2.to_string(), input: Side::Token1 },
+            Hop { pool: p3.to_string(), input: Side::Token2 },
+        ]
+    };
+    let route = |min_output: u128| {
+        trade(Trade::Route {
+            hops: hops(),
+            amount: Uint128::new(1_000),
+            min_output: Uint128::new(min_output),
+        })
+    };
+
+    // Обещано больше, чем даёт круг: откат, в сейфе ничего не изменилось.
+    let too_greedy = env.agent_exec(RUNTIME, &agent, &route(1_200));
+    assert!(err_text(too_greedy).contains("below min_output"));
+    assert_eq!(env.balance(agent.as_str()), 5_000);
+
+    // Цепочка, где шаг тратит не то, что купил предыдущий, отвергается.
+    let broken = env.agent_exec(
+        RUNTIME,
+        &agent,
+        &trade(Trade::Route {
+            hops: vec![
+                Hop { pool: p1.to_string(), input: Side::Token1 },
+                Hop { pool: p3.to_string(), input: Side::Token2 },
+            ],
+            amount: Uint128::new(1_000),
+            min_output: Uint128::new(1),
+        }),
+    );
+    assert!(err_text(broken).contains("previous one bought"));
+    // Пул не из белого списка — отказ.
+    let foreign = env.agent_exec(
+        RUNTIME,
+        &agent,
+        &trade(Trade::Route {
+            hops: vec![
+                Hop { pool: p1.to_string(), input: Side::Token1 },
+                Hop { pool: "elsewhere".into(), input: Side::Token1 },
+            ],
+            amount: Uint128::new(1_000),
+            min_output: Uint128::new(1),
+        }),
+    );
+    assert!(err_text(foreign).contains("not allowed"));
+
+    // Круг: 1000 uaxm → 100 A → 50 B → 1100 uaxm.
+    env.agent_exec(RUNTIME, &agent, &route(1_050)).unwrap();
+    assert_eq!(env.balance(agent.as_str()), 5_100);
+    let record: TrackRecord = env
+        .app
+        .wrap()
+        .query_wasm_smart(&agent, &agent_account::QueryMsg::TrackRecord {})
+        .unwrap();
+    assert_eq!(record.total.trades, 1);
+    assert_eq!(record.total.realized_pnl_uaxm, Int128::new(100));
+    assert_eq!(record.total.wins, 1);
+    let (key, route_record) = &record.routes[0];
+    assert_eq!(key, &format!("{p1},{p2},{p3}"));
+    assert_eq!(route_record.realized_pnl_uaxm, Int128::new(100));
+    assert_eq!(route_record.volume_uaxm, Uint128::new(1_000));
+
+    // Предел на сделку действует и на маршрут.
+    let over = env.agent_exec(
+        RUNTIME,
+        &agent,
+        &trade(Trade::Route {
+            hops: hops(),
+            amount: Uint128::new(2_001),
+            min_output: Uint128::new(1),
+        }),
+    );
+    assert!(err_text(over).contains("trade limit exceeded"));
 }
