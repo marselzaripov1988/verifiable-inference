@@ -89,6 +89,8 @@ say "1. сеть"
 bash "$AXM_NODE/scripts/init-testchain.sh" > /tmp/init.log 2>&1 || { tail -30 /tmp/init.log; fail "генезис не собрался"; }
 axmd genesis validate-genesis > /tmp/validate.log 2>&1 || { tail -20 /tmp/validate.log; fail "генезис не прошёл проверку"; }
 sed -i 's/^timeout_commit = .*/timeout_commit = "1s"/' ~/.axmd/config/config.toml
+# REST для шага 10 (скрипт выкладки ходит через LCD, как в основной сети).
+sed -i '/^\[api\]/,/^\[/ s/^enable = .*/enable = true/' ~/.axmd/config/app.toml
 axmd start --minimum-gas-prices 0uaxm > /tmp/node.log 2>&1 &
 NODE=$!
 trap 'kill $NODE 2>/dev/null || true' EXIT
@@ -315,6 +317,23 @@ send wasm execute "$LEA" "{\"finish\":{\"tournament_id\":$TID}}" --from ann >/de
 [ "$(balance "$JOE")" = "$((B_JOE + 100000))" ] && [ "$(balance "$BOB")" = "$((B_BOB + 100000))" ] || fail "взносы не вернулись"
 [ "$(balance "$LEA")" = "0" ] || fail "на контракте остались деньги"
 ok "без сделок никто не прошёл минимум: взносы вернулись, на контракте ноль"
+
+say "10. скрипт выкладки в основную сеть — на этом узле"
+# Тот же deploy_agents.py, что пойдёт в axiome-3, с ключом alice: проверяет
+# подпись cosmpy на axmd 2.3.0, загрузку пяти кодов и связку контрактов.
+for i in $(seq 1 30); do curl -sf http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/node_info >/dev/null && break; sleep 1; done
+umask 077
+printf 'privkey_hex=%s\n' "$(axmd keys export alice --unarmored-hex --unsafe -y --keyring-backend test 2>/dev/null | tail -1)" > /tmp/alice.key
+python3 "$(dirname "$0")/../agent-league/deploy/deploy_agents.py" --key-file /tmp/alice.key --wasm-dir "$WASM_DIR" \
+  --lcd http://127.0.0.1:1317 --chain-id "$CH" --gas-price 1 --admin "$ALICE" --treasury "$JOE" \
+  --bartr "$NS" --registry "$REG" --pools "$POOL" --state /tmp/deployed.json || fail "скрипт выкладки упал"
+rm -f /tmp/alice.key
+[ "$(jq -r .checked /tmp/deployed.json)" = "true" ] || fail "скрипт не дошёл до проверок"
+DF=$(jq -r .factory /tmp/deployed.json); DM=$(jq -r .market /tmp/deployed.json)
+DAG=$(send wasm execute "$DF" '{"create_account":{"daily_limit":"1000","token_uri":"https://example.org/a.json"}}' --from bob | attr instantiate _contract_address)
+[ "$(smart "$(jq -r .collection /tmp/deployed.json)" "{\"owner_of\":{\"token_id\":\"$DAG\"}}" | jq -r .owner)" = "$BOB" ] || fail "фабрика из скрипта не выпустила NFT"
+[ "$(smart "$DM" '{"config":{}}' | jq -r .fee_collector)" = "$JOE" ] || fail "казна рынка не та"
+ok "скрипт выложил 5 кодов и 4 контракта, фабрика выпускает NFT, казна на месте"
 
 say "ИТОГ"
 echo "все проверки на axmd $V прошли"

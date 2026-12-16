@@ -71,6 +71,9 @@ jobs:
           echo "$REGISTRY_SHA256  $RUNNER_TEMP/wasm/inference_registry.wasm" | sha256sum -c -
           ls -la "$RUNNER_TEMP/wasm"
 
+      - name: cosmpy для скрипта выкладки
+        run: python3 -m pip install --user --break-system-packages cosmpy==0.12.2
+
       - name: прогон
         run: |
           AXM_NODE="$RUNNER_TEMP/axm-node" WASM_DIR="$RUNNER_TEMP/wasm" \
