@@ -84,7 +84,9 @@ def main():
 
     client = LedgerClient(NetworkConfig(
         chain_id=a.chain_id, fee_minimum_gas_price=a.gas_price,
-        fee_denomination="uaxm", staking_denomination="uaxm", url="rest+" + a.lcd.rstrip("/")))
+        fee_denomination="uaxm", staking_denomination="uaxm", url="rest+" + a.lcd.rstrip("/")),
+        # axm-lcd включает сделку в блок за минуты: ждать дольше умолчания.
+        query_timeout_secs=1200)
     with urllib.request.urlopen(a.lcd.rstrip("/") + "/cosmos/base/tendermint/v1beta1/node_info",
                                 timeout=30) as r:
         raw = r.read()
@@ -117,7 +119,9 @@ def main():
         need += gas
         wasm[name] = path
         print(f"  {name}.wasm sha256 {hashlib.sha256(body).hexdigest()[:16]}…  ~{gas:,} газа")
-    need = int((need + 6 * 450_000) * a.gas_price * 1.3)
+    # cosmpy ставит лимит газа в 1,65 раза выше оценки, а сеть берёт плату
+    # за весь лимит: загрузка agent_account в axiome-3 стоила 5,04 AXM.
+    need = int((need + 6 * 450_000) * a.gas_price * 1.65 * 1.15)
     balance = client.query_bank_balance(Address(sender), "uaxm")
     print(f"баланс {balance / 1e6:.2f} AXM, нужно с запасом ~{need / 1e6:.2f} AXM")
     if balance < need:
