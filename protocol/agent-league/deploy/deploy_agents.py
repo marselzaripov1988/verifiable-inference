@@ -109,6 +109,8 @@ def main():
             pools = [p["pool"] for p in json.load(f)["official"]]
     print(f"официальных пулов: {len(pools)}")
 
+    state = load_state(a.state)
+    stored = state.get("codes", {})
     wasm, need = {}, 0
     for name in CODES:
         path = os.path.join(a.wasm_dir, name + ".wasm")
@@ -116,12 +118,14 @@ def main():
             body = f.read()
         size = len(gzip.compress(body, 9))
         gas = int(GAS_PER_BYTE * size)
-        need += gas
+        if name not in stored:  # уже загруженный код не тратит газ
+            need += gas
         wasm[name] = path
         print(f"  {name}.wasm sha256 {hashlib.sha256(body).hexdigest()[:16]}…  ~{gas:,} газа")
     # cosmpy ставит лимит газа в 1,65 раза выше оценки, а сеть берёт плату
     # за весь лимит: загрузка agent_account в axiome-3 стоила 5,04 AXM.
-    need = int((need + 6 * 450_000) * a.gas_price * 1.65 * 1.15)
+    steps = sum(k not in state for k in ("factory", "collection", "market", "league")) + 1
+    need = int((need + steps * 450_000) * a.gas_price * 1.65 * 1.15)
     balance = client.query_bank_balance(Address(sender), "uaxm")
     print(f"баланс {balance / 1e6:.2f} AXM, нужно с запасом ~{need / 1e6:.2f} AXM")
     if balance < need:
@@ -130,7 +134,6 @@ def main():
         print("проверки прошли, --dry-run: сделок не было")
         return
 
-    state = load_state(a.state)
     state.setdefault("chain_id", a.chain_id)
     state.setdefault("codes", {})
 
