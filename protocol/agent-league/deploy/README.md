@@ -23,3 +23,19 @@ jq -c '[.official[].pool]' pools-axiome3.json   # → pools для agent-league
 ```
 
 Список в контракте меняет администратор: `{"update_config":{"pools":[…]}}`.
+
+## Выложено в axiome-3, 17 декабря 2026
+
+| Контракт | Адрес | code_id |
+|---|---|---|
+| Фабрика (`FACTORY`) | `axm1z4n0utw0vg86v34gfadhfq5nt3gx789sc2jlhlwj0cjvd8vhp9wsr8ewyx` | 424 (сейф — 423) |
+| Коллекция (`COLLECTION`) | `axm157h8hyl5hn9r3rpg0yunkekp5pcdwpucdr84k640upeupa24kjrqkmu074` | 425 |
+| Рынок (`MARKET`) | `axm1mn4q4q7vtud0fyd7nmvw46mdqf2cpl6tq4wyeepffat5zkp58xzsvp8a86` | 426 |
+| Рейтинг (`LEAGUE`) | `axm12ss25q587g5gkzgwrssgkwax5z9r0uxr0m2tcc7fwpju82x0ekmst4s0mv` | 427 |
+
+Администратор всех четырёх — `axm1e4r6zyrwj5xltetdm0eap5zxldh577lh564l67`.
+Настройки сверены запросами к сети после выкладки: фабрика знает коллекцию
+и код сейфа 423, минтер коллекции — фабрика, рынок 2% в казну и BARTR,
+рейтинг 33 пула и та же казна. Выкладка стоила около 19 AXM газа: cosmpy
+ставит лимит в 1,65 раза выше расхода, а сеть берёт плату за весь лимит.
+Состояние скрипта — `deployed-axiome3.json`.
