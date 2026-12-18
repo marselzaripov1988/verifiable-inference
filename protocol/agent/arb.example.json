@@ -1,0 +1,34 @@
+{
+  "_comment": "Арбитражный бот сейфа агента. Пулов здесь нет: при universe all бот сам обходит все пулы кодов, разрешённых сейфом (set_route_codes [2]), и выбирает активы и путь. Перед dry_run: false новый код сейфа с route загружен и сейф мигрирован, владелец задал set_route_codes и предел на AXM set_limit.",
+  "rest": "http://127.0.0.1:1317",
+  "chain_id": "axiome-3",
+  "gas_prices": "0.05uaxm",
+  "dry_run": true,
+  "interval": 30,
+
+  "account": "axm1<адрес сейфа агента>",
+  "key_file": "/run/secrets/runtime.key",
+
+  "max_trade": "5000000",
+  "min_profit": "20000",
+  "max_hops": 4,
+  "slippage_bps": 50,
+  "max_routes_day": 50,
+
+  "mode": "agent",
+  "universe": "all",
+  "min_liquidity_axm": 500,
+  "signal_file": "/root/arb-live/signal.json",
+  "reask_after": 21600,
+  "agent_routes": 4,
+  "lot_fractions": [1.0, 0.5],
+
+  "mandate": "static",
+  "model_hours": null,
+  "model_gate": "/opt/vecher/nodes-ready",
+  "model_url": "http://127.0.0.1:8080/v1/chat/completions",
+  "model_token": "<API_TOKEN прокси агента>",
+
+  "state": "arb-state.json",
+  "journal": "arb-journal.jsonl"
+}

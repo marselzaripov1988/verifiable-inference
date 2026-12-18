@@ -286,6 +286,14 @@ fn creator_can_name_another_owner() {
     assert!(legacy.owner.is_none());
 }
 
+#[test]
+fn migrate_keeps_state() {
+    let mut deps = mock_dependencies();
+    setup(deps.as_mut());
+    let res = migrate(deps.as_mut(), mock_env(), cosmwasm_std::Empty {}).unwrap();
+    assert_eq!(res.attributes[1].value, "alice");
+}
+
 mod spot {
     use super::*;
     use crate::trade::{AssetInput, Execute as Trade, Side};
@@ -547,5 +555,353 @@ mod spot {
             body(&res.messages[0].msg),
             ("ausd".into(), r#"{"transfer":{"recipient":"alice","amount":"5"}}"#.into(), vec![])
         );
+    }
+
+    mod route {
+        use super::*;
+        use crate::trade::Hop;
+        use cosmwasm_std::{testing::MOCK_CONTRACT_ADDR, WasmQuery};
+        use std::collections::HashMap;
+
+        type Deps_ = cosmwasm_std::OwnedDeps<
+            cosmwasm_std::MemoryStorage,
+            cosmwasm_std::testing::MockApi,
+            cosmwasm_std::testing::MockQuerier,
+        >;
+
+        /// Балансы сейфа: AXM в банке, CW20 — ответом токена на `balance`.
+        fn hold(deps: &mut Deps_, axm: u128, cw20: &[(&str, u128)]) {
+            deps.querier
+                .update_balance(MOCK_CONTRACT_ADDR, vec![cosmwasm_std::coin(axm, "uaxm")]);
+            let map: HashMap<String, u128> =
+                cw20.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            deps.querier.update_wasm(move |q| match q {
+                WasmQuery::Smart { contract_addr, .. } => SystemResult::Ok(ContractResult::Ok(
+                    to_json_binary(&serde_json::json!({
+                        "balance": map.get(contract_addr).copied().unwrap_or(0).to_string()
+                    }))
+                    .unwrap(),
+                )),
+                // Пул вне белого списка: код не из разрешённых.
+                WasmQuery::ContractInfo { .. } => SystemResult::Ok(ContractResult::Ok(
+                    to_json_binary(&serde_json::json!({
+                        "code_id": 9, "creator": "x", "admin": null, "pinned": false, "ibc_port": null
+                    }))
+                    .unwrap(),
+                )),
+                _ => panic!("unexpected query"),
+            });
+        }
+
+        /// Круг AXM → A → B → AXM: пулы AXM/A, A/B, AXM/B.
+        fn configure3(deps: &mut Deps_, env: &Env) {
+            setup(deps.as_mut());
+            grant(deps.as_mut(), env);
+            for (pool, t1, t2) in [
+                ("pool_a", AssetInput::Native("uaxm".into()), AssetInput::Cw20("tok_a".into())),
+                ("pool_ab", AssetInput::Cw20("tok_a".into()), AssetInput::Cw20("tok_b".into())),
+                ("pool_b", AssetInput::Native("uaxm".into()), AssetInput::Cw20("tok_b".into())),
+            ] {
+                call(
+                    deps.as_mut(),
+                    env,
+                    "alice",
+                    Trade::SetPair {
+                        pool: pool.into(),
+                        orders: "orders".into(),
+                        token1: t1,
+                        token2: t2,
+                    },
+                )
+                .unwrap();
+            }
+            call(
+                deps.as_mut(),
+                env,
+                "alice",
+                Trade::SetLimit {
+                    asset: AssetInput::Native("uaxm".into()),
+                    per_trade: Uint128::new(1_000_000),
+                    daily: Uint128::new(1_500_000),
+                },
+            )
+            .unwrap();
+        }
+
+        fn hops3() -> Vec<Hop> {
+            vec![
+                Hop { pool: "pool_a".into(), input: Side::Token1 },
+                Hop { pool: "pool_ab".into(), input: Side::Token1 },
+                Hop { pool: "pool_b".into(), input: Side::Token2 },
+            ]
+        }
+
+        fn route(hops: Vec<Hop>, amount: u128, min_return: u128) -> Trade {
+            Trade::Route {
+                hops,
+                amount: Uint128::new(amount),
+                min_return: Uint128::new(min_return),
+            }
+        }
+
+        fn internal(deps: DepsMut, env: &Env, action: Trade) -> StdResult<Response> {
+            call(deps, env, MOCK_CONTRACT_ADDR, action)
+        }
+
+        #[test]
+        fn three_hop_cycle_runs_atomically() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            configure3(&mut deps, &env);
+            // До маршрута: 5 AXM, 7 A и 0 B уже лежат в сейфе.
+            hold(&mut deps, 5_000_000, &[("tok_a", 7), ("tok_b", 0)]);
+            let res = call(deps.as_mut(), &env, "worker", route(hops3(), 1_000_000, 1_010_000)).unwrap();
+            assert_eq!(res.messages.len(), 4);
+            assert_eq!(
+                body(&res.messages[0].msg),
+                (
+                    "pool_a".into(),
+                    r#"{"swap":{"input_token":"Token1","input_amount":"1000000","min_output":"1"}}"#.into(),
+                    vec![cosmwasm_std::coin(1_000_000, "uaxm")]
+                )
+            );
+            let step = (MOCK_CONTRACT_ADDR.to_string(), r#"{"trade":{"route_step":{}}}"#.to_string(), vec![]);
+            assert_eq!(body(&res.messages[1].msg), step);
+            assert_eq!(body(&res.messages[2].msg), step);
+            assert_eq!(
+                body(&res.messages[3].msg),
+                (MOCK_CONTRACT_ADDR.to_string(), r#"{"trade":{"route_check":{}}}"#.to_string(), vec![])
+            );
+
+            // Шаг 0 исполнен: AXM ушли, пришло 500 A (было 7).
+            hold(&mut deps, 4_000_000, &[("tok_a", 507), ("tok_b", 0)]);
+            let res = internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            assert_eq!(
+                body(&res.messages[0].msg),
+                ("tok_a".into(), r#"{"increase_allowance":{"spender":"pool_ab","amount":"500","expires":null}}"#.into(), vec![])
+            );
+            assert_eq!(
+                body(&res.messages[1].msg).1,
+                r#"{"swap":{"input_token":"Token1","input_amount":"500","min_output":"1"}}"#
+            );
+            // Шаг 1: ушли 500 A, пришло 300 B; в пул AXM/B B входит как Token2.
+            hold(&mut deps, 4_000_000, &[("tok_a", 7), ("tok_b", 300)]);
+            let res = internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            assert_eq!(
+                body(&res.messages[1].msg),
+                (
+                    "pool_b".into(),
+                    r#"{"swap":{"input_token":"Token2","input_amount":"300","min_output":"1"}}"#.into(),
+                    vec![]
+                )
+            );
+            assert!(internal(deps.as_mut(), &env, Trade::RouteStep {}).is_err());
+            // Вернулось 1 009 999 — на единицу меньше min_return: откат.
+            hold(&mut deps, 5_009_999, &[("tok_a", 7), ("tok_b", 0)]);
+            assert!(internal(deps.as_mut(), &env, Trade::RouteCheck {}).is_err());
+            hold(&mut deps, 5_010_000, &[("tok_a", 7), ("tok_b", 0)]);
+            internal(deps.as_mut(), &env, Trade::RouteCheck {}).unwrap();
+            // Маршрут закрыт: ещё одна проверка без маршрута — ошибка.
+            assert!(internal(deps.as_mut(), &env, Trade::RouteCheck {}).is_err());
+        }
+
+        #[test]
+        fn route_rules() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            configure3(&mut deps, &env);
+            hold(&mut deps, 5_000_000, &[]);
+            let worker = |deps: &mut Deps_, t| call(deps.as_mut(), &env, "worker", t);
+            // Без прибыли маршрут не принимается.
+            assert!(worker(&mut deps, route(hops3(), 1_000_000, 1_000_000)).is_err());
+            // Не круг: кончается в B.
+            assert!(worker(&mut deps, route(hops3()[..2].to_vec(), 1_000, 2_000)).is_err());
+            // Шаги не стыкуются: из AXM/A в A/B со стороны B.
+            let mut broken = hops3();
+            broken[1].input = Side::Token2;
+            assert!(worker(&mut deps, route(broken, 1_000, 2_000)).is_err());
+            // Пул не в белом списке.
+            let mut foreign = hops3();
+            foreign[1].pool = "elsewhere".into();
+            assert!(worker(&mut deps, route(foreign, 1_000, 2_000)).is_err());
+            // Один шаг и пять шагов — нельзя.
+            assert!(worker(&mut deps, route(hops3()[..1].to_vec(), 1_000, 2_000)).is_err());
+            let mut five = hops3();
+            five.extend(hops3()[..2].to_vec());
+            assert!(worker(&mut deps, route(five, 1_000, 2_000)).is_err());
+            // Предел на сделку по стартовому активу.
+            assert!(worker(&mut deps, route(hops3(), 1_000_001, 2_000_000)).is_err());
+            // Посторонний не ведёт маршрут; рабочий ключ не зовёт внутренние шаги.
+            assert!(call(deps.as_mut(), &env, "mallory", route(hops3(), 1_000, 2_000)).is_err());
+            assert!(worker(&mut deps, Trade::RouteStep {}).is_err());
+            assert!(worker(&mut deps, Trade::RouteCheck {}).is_err());
+            // Верный круг на весь предел проходит.
+            worker(&mut deps, route(hops3(), 1_000_000, 1_000_001)).unwrap();
+        }
+
+        #[test]
+        fn route_counts_against_daily_limit() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            configure3(&mut deps, &env);
+            hold(&mut deps, 5_000_000, &[]);
+            call(deps.as_mut(), &env, "worker", route(hops3(), 1_000_000, 1_000_001)).unwrap();
+            hold(&mut deps, 4_000_000, &[("tok_a", 5)]);
+            internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            hold(&mut deps, 4_000_000, &[("tok_b", 5)]);
+            internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            hold(&mut deps, 5_000_001, &[]);
+            internal(deps.as_mut(), &env, Trade::RouteCheck {}).unwrap();
+            // Суточный предел: 1 000 000 + 600 000 > 1 500 000.
+            let again = route(hops3(), 600_000, 600_001);
+            assert!(call(deps.as_mut(), &env, "worker", again).is_err());
+        }
+
+        #[test]
+        fn two_pools_of_one_pair_and_four_hops() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            configure3(&mut deps, &env);
+            for (pool, t1, t2) in [
+                ("pool_a2", AssetInput::Native("uaxm".into()), AssetInput::Cw20("tok_a".into())),
+                ("pool_bc", AssetInput::Cw20("tok_b".into()), AssetInput::Cw20("tok_c".into())),
+                ("pool_c", AssetInput::Native("uaxm".into()), AssetInput::Cw20("tok_c".into())),
+            ] {
+                call(
+                    deps.as_mut(),
+                    &env,
+                    "alice",
+                    Trade::SetPair { pool: pool.into(), orders: "orders".into(), token1: t1, token2: t2 },
+                )
+                .unwrap();
+            }
+            hold(&mut deps, 5_000_000, &[]);
+            // AXM → A в одном пуле, A → AXM в другом.
+            let two = vec![
+                Hop { pool: "pool_a".into(), input: Side::Token1 },
+                Hop { pool: "pool_a2".into(), input: Side::Token2 },
+            ];
+            let res = call(deps.as_mut(), &env, "worker", route(two, 1_000, 1_001)).unwrap();
+            assert_eq!(res.messages.len(), 3);
+            // Незакрытый маршрут не даёт начать новый (в цепочке он откатится).
+            let four = vec![
+                Hop { pool: "pool_a".into(), input: Side::Token1 },
+                Hop { pool: "pool_ab".into(), input: Side::Token1 },
+                Hop { pool: "pool_bc".into(), input: Side::Token1 },
+                Hop { pool: "pool_c".into(), input: Side::Token2 },
+            ];
+            assert!(call(deps.as_mut(), &env, "worker", route(four.clone(), 1_000, 1_001)).is_err());
+            let mut deps = mock_dependencies();
+            configure3(&mut deps, &env);
+            for (pool, t1, t2) in [
+                ("pool_bc", AssetInput::Cw20("tok_b".into()), AssetInput::Cw20("tok_c".into())),
+                ("pool_c", AssetInput::Native("uaxm".into()), AssetInput::Cw20("tok_c".into())),
+            ] {
+                call(
+                    deps.as_mut(),
+                    &env,
+                    "alice",
+                    Trade::SetPair { pool: pool.into(), orders: "orders".into(), token1: t1, token2: t2 },
+                )
+                .unwrap();
+            }
+            hold(&mut deps, 5_000_000, &[]);
+            let res = call(deps.as_mut(), &env, "worker", route(four, 1_000, 1_001)).unwrap();
+            assert_eq!(res.messages.len(), 5);
+            // Круг, где актив встречается дважды, не принимается.
+            let mut deps = mock_dependencies();
+            configure3(&mut deps, &env);
+            hold(&mut deps, 5_000_000, &[]);
+            let twice = vec![
+                Hop { pool: "pool_a".into(), input: Side::Token1 },
+                Hop { pool: "pool_ab".into(), input: Side::Token1 },
+                Hop { pool: "pool_ab".into(), input: Side::Token2 },
+                Hop { pool: "pool_a".into(), input: Side::Token2 },
+            ];
+            assert!(call(deps.as_mut(), &env, "worker", route(twice, 1_000, 1_001)).is_err());
+        }
+
+        /// Пулы вне белого списка: код контракта и токены отвечает «цепочка».
+        fn chain(deps: &mut Deps_, axm: u128) {
+            deps.querier
+                .update_balance(MOCK_CONTRACT_ADDR, vec![cosmwasm_std::coin(axm, "uaxm")]);
+            deps.querier.update_wasm(|q| {
+                let ok = |v: serde_json::Value| {
+                    SystemResult::Ok(ContractResult::Ok(to_json_binary(&v).unwrap()))
+                };
+                let denom = |t: &str| {
+                    if t == "uaxm" {
+                        serde_json::json!({"native": "uaxm"})
+                    } else {
+                        serde_json::json!({"cw20": t})
+                    }
+                };
+                match q {
+                    WasmQuery::ContractInfo { contract_addr } => {
+                        let code = if contract_addr.starts_with("spot_") { 2 } else { 9 };
+                        ok(serde_json::json!({"code_id": code, "creator": "spot", "admin": null, "pinned": false, "ibc_port": null}))
+                    }
+                    WasmQuery::Smart { contract_addr, msg } => {
+                        let msg = String::from_utf8(msg.to_vec()).unwrap();
+                        if msg.contains("balance") {
+                            return ok(serde_json::json!({"balance": "0"}));
+                        }
+                        let (t1, t2) = match contract_addr.trim_start_matches("spot_").trim_start_matches("fake_") {
+                            "x" => ("uaxm", "tok_x"),
+                            "xy" => ("tok_x", "tok_y"),
+                            "y" => ("uaxm", "tok_y"),
+                            other => panic!("unknown pool {other}"),
+                        };
+                        ok(serde_json::json!({
+                            "token1_denom": denom(t1), "token1_reserve": "1",
+                            "token2_denom": denom(t2), "token2_reserve": "1",
+                            "lp_token": "lp"
+                        }))
+                    }
+                    _ => panic!("unexpected query"),
+                }
+            });
+        }
+
+        #[test]
+        fn route_through_any_spot_pool() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            setup(deps.as_mut());
+            grant(deps.as_mut(), &env);
+            call(
+                deps.as_mut(),
+                &env,
+                "alice",
+                Trade::SetLimit {
+                    asset: AssetInput::Native("uaxm".into()),
+                    per_trade: Uint128::new(1_000_000),
+                    daily: Uint128::new(1_500_000),
+                },
+            )
+            .unwrap();
+            chain(&mut deps, 5_000_000);
+            let hops = |p: &str| {
+                vec![
+                    Hop { pool: format!("{p}x"), input: Side::Token1 },
+                    Hop { pool: format!("{p}xy"), input: Side::Token1 },
+                    Hop { pool: format!("{p}y"), input: Side::Token2 },
+                ]
+            };
+            // Коды не разрешены — пулы вне белого списка не годятся.
+            assert!(call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).is_err());
+            // Рабочий ключ не может разрешить коды.
+            assert!(call(deps.as_mut(), &env, "worker", Trade::SetRouteCodes { codes: vec![2] }).is_err());
+            call(deps.as_mut(), &env, "alice", Trade::SetRouteCodes { codes: vec![2, 2] }).unwrap();
+            // Пул чужого кода (9) — нет, даже с теми же токенами.
+            assert!(call(deps.as_mut(), &env, "worker", route(hops("fake_"), 1_000, 2_000)).is_err());
+            let res = call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).unwrap();
+            assert_eq!(res.messages.len(), 4);
+            assert_eq!(body(&res.messages[0].msg).0, "spot_x");
+            let policy: crate::trade::Policy =
+                from_json(query(deps.as_ref(), env.clone(), QueryMsg::TradePolicy {}).unwrap()).unwrap();
+            assert_eq!(policy.route_codes, vec![2]);
+            assert!(policy.pairs.is_empty());
+        }
     }
 }
