@@ -3,11 +3,14 @@ use cosmwasm_std::{coins, Addr, Empty};
 use cw_multi_test::{App, AppBuilder, Contract, ContractWrapper, Executor};
 
 fn account_code() -> Box<dyn Contract<Empty>> {
-    Box::new(ContractWrapper::new(
-        agent_account::execute,
-        agent_account::instantiate,
-        agent_account::query,
-    ))
+    Box::new(
+        ContractWrapper::new(
+            agent_account::execute,
+            agent_account::instantiate,
+            agent_account::query,
+        )
+        .with_reply(agent_account::reply),
+    )
 }
 
 fn factory_code() -> Box<dyn Contract<Empty>> {
@@ -49,6 +52,7 @@ fn create(app: &mut App, factory: &Addr, sender: &str, funds: &[cosmwasm_std::Co
                 daily_limit: Uint128::new(21_000),
                 registry: None,
                 label: None,
+                token_uri: None,
             },
             funds,
         )
@@ -173,6 +177,7 @@ fn only_admin_updates_config_and_labels_are_checked() {
         account_code_id: None,
         registry: Some("registry2".into()),
         admin: None,
+        collection: None,
     };
     assert!(app
         .execute_contract(Addr::unchecked("alice"), factory.clone(), &update, &[])
@@ -194,6 +199,7 @@ fn only_admin_updates_config_and_labels_are_checked() {
                 daily_limit: Uint128::new(1),
                 registry: None,
                 label: Some("  ".into()),
+                token_uri: None,
             },
             &[],
         )

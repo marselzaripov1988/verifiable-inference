@@ -7,12 +7,15 @@ use cw_storage_plus::Item;
 
 #[cfg(feature = "ica")]
 mod ica;
-mod trade;
+pub mod record;
+pub mod trade;
 
 const DENOM: &str = "uaxm";
 const TOKEN_ID: &str = "1";
 pub(crate) const DAY: u64 = 86_400;
 const STATE: Item<Account> = Item::new("account");
+const PROFILE: Item<Profile> = Item::new("profile");
+const PROFILE_FIELD_MAX: usize = 512;
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -21,6 +24,10 @@ pub struct InstantiateMsg {
     /// Владелец аккаунта. Без поля — тот, кто создаёт. Фабрика передаёт
     /// сюда адрес пользователя: создаёт она, а владеет он.
     pub owner: Option<String>,
+    /// Коллекция NFT агентов (`agent-collection`). С ней владельцем сейфа
+    /// считается держатель токена с `token_id` = адрес сейфа, а передача
+    /// и продажа идут через коллекцию. Без поля — прежний режим «токена №1».
+    pub collection: Option<String>,
 }
 
 #[cw_serde]
@@ -52,6 +59,17 @@ pub enum ExecuteMsg {
     Withdraw {
         amount: Uint128,
     },
+    /// Владелец: имя и стратегия агента. Смена стратегии увеличивает
+    /// `strategy_revision`: покупатель видит, на какой версии набран опыт.
+    SetProfile {
+        name: Option<String>,
+        strategy_version: Option<String>,
+        /// sha256 описания или промпта стратегии.
+        strategy_hash: Option<String>,
+    },
+    /// Владелец или рабочий ключ: агент выучил новое. Сама память лежит
+    /// вне цепочки (зашифрованной), здесь — адрес и sha256 снимка.
+    UpdateMemory { uri: String, hash: String },
     /// Владелец: вывести CW20, купленный агентом.
     WithdrawCw20 {
         token: String,
@@ -76,6 +94,11 @@ pub enum QueryMsg {
     CanReadResult { address: String },
     #[returns(trade::Policy)]
     TradePolicy {},
+    /// Послужной список: сделки, оборот, PnL, просадка по пулам.
+    #[returns(record::TrackRecord)]
+    TrackRecord {},
+    #[returns(Profile)]
+    Profile {},
 }
 
 #[cw_serde]
@@ -93,6 +116,35 @@ pub struct Account {
     pub daily_limit: Uint128,
     pub spending_day: u64,
     pub spent: Uint128,
+    /// Коллекция NFT, если сейф создан в режиме коллекции.
+    #[serde(default)]
+    pub collection: Option<Addr>,
+}
+
+/// Индивидуальность агента: что он такое и чему научился. Переходит
+/// вместе с NFT, как и послужной список.
+#[cw_serde]
+#[derive(Default)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub strategy_version: Option<String>,
+    pub strategy_hash: Option<String>,
+    /// Сколько раз менялась стратегия.
+    pub strategy_revision: u64,
+    pub memory_uri: Option<String>,
+    pub memory_hash: Option<String>,
+    /// Сколько раз агент обновлял память.
+    pub memory_generation: u64,
+    pub memory_updated_at: Option<u64>,
+    /// Когда агент создан (секунды UNIX); у сейфов до этой версии — нет.
+    pub born_at: Option<u64>,
+}
+
+fn check_field(value: &str) -> StdResult<()> {
+    if value.is_empty() || value.len() > PROFILE_FIELD_MAX {
+        return Err(bad("profile fields must be 1..512 bytes"));
+    }
+    Ok(())
 }
 
 #[cw_serde]
@@ -150,6 +202,89 @@ enum RegistryHook {
     },
 }
 
+#[cw_serde]
+enum CollectionQuery {
+    OwnerOf {
+        token_id: String,
+        include_expired: Option<bool>,
+    },
+    AllOperators {
+        owner: String,
+        include_expired: Option<bool>,
+        start_after: Option<String>,
+        limit: Option<u32>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct CollectionOwner {
+    owner: String,
+    approvals: Vec<Grant>,
+}
+
+#[derive(serde::Deserialize)]
+struct CollectionOperators {
+    operators: Vec<Grant>,
+}
+
+/// Поля разрешения не нужны: важно только, есть ли оно.
+#[derive(serde::Deserialize)]
+struct Grant {}
+
+/// Состояние сейфа с учётом коллекции.
+pub(crate) struct Resolved {
+    pub account: Account,
+    /// Владелец в коллекции не тот, что записан в сейфе: продажа или
+    /// перевод. Рабочий ключ прежнего владельца уже снят.
+    pub changed: bool,
+    /// На токен выдан `approve` или у владельца есть оператор: агент
+    /// выставлен на стороннем рынке, и сейф заморожен.
+    pub frozen: bool,
+}
+
+/// В режиме коллекции владелец — держатель NFT, а не записанный адрес.
+/// Смена держателя снимает рабочий ключ: ключ выдавал прежний владелец.
+pub(crate) fn resolve(deps: Deps, env: &Env, mut account: Account) -> StdResult<Resolved> {
+    let Some(collection) = account.collection.clone() else {
+        return Ok(Resolved {
+            account,
+            changed: false,
+            frozen: false,
+        });
+    };
+    let token: CollectionOwner = deps.querier.query_wasm_smart(
+        &collection,
+        &CollectionQuery::OwnerOf {
+            token_id: env.contract.address.to_string(),
+            include_expired: Some(false),
+        },
+    )?;
+    let operators: CollectionOperators = deps.querier.query_wasm_smart(
+        &collection,
+        &CollectionQuery::AllOperators {
+            owner: token.owner.clone(),
+            include_expired: Some(false),
+            start_after: None,
+            limit: Some(1),
+        },
+    )?;
+    let holder = deps.api.addr_validate(&token.owner)?;
+    let changed = holder != account.owner;
+    if changed {
+        account.owner = holder;
+        account.runtime = None;
+        account.ownership_epoch = account
+            .ownership_epoch
+            .checked_add(1)
+            .ok_or_else(|| bad("ownership epoch overflow"))?;
+    }
+    Ok(Resolved {
+        account,
+        changed,
+        frozen: !token.approvals.is_empty() || !operators.operators.is_empty(),
+    })
+}
+
 fn bad(message: &str) -> StdError {
     StdError::generic_err(message)
 }
@@ -181,6 +316,10 @@ pub fn instantiate(
         Some(owner) => deps.api.addr_validate(&owner)?,
         None => info.sender,
     };
+    let collection = msg
+        .collection
+        .map(|addr| deps.api.addr_validate(&addr))
+        .transpose()?;
     STATE.save(
         deps.storage,
         &Account {
@@ -191,6 +330,14 @@ pub fn instantiate(
             daily_limit: msg.daily_limit,
             spending_day: env.block.time.seconds() / DAY,
             spent: Uint128::zero(),
+            collection,
+        },
+    )?;
+    PROFILE.save(
+        deps.storage,
+        &Profile {
+            born_at: Some(env.block.time.seconds()),
+            ..Profile::default()
         },
     )?;
     Ok(Response::new()
@@ -203,7 +350,14 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     if !info.funds.is_empty() {
         return Err(bad("fund the account with a bank transfer"));
     }
-    let mut account = STATE.load(deps.storage)?;
+    let resolved = resolve(deps.as_ref(), &env, STATE.load(deps.storage)?)?;
+    if resolved.frozen {
+        return Err(bad("agent is approved for sale: the account is frozen"));
+    }
+    let mut account = resolved.account;
+    if resolved.changed {
+        STATE.save(deps.storage, &account)?;
+    }
     #[cfg(feature = "ica")]
     if let ExecuteMsg::Ica(action) = msg {
         return ica::execute(deps, &env, &info.sender, &account, action);
@@ -219,6 +373,25 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
     {
         return submit_job(deps, env, info, account, prompt_hash, prompt_uri, price);
     }
+    if let ExecuteMsg::UpdateMemory { uri, hash } = msg {
+        if info.sender != account.owner
+            && !runtime_authorized(&account, &info.sender, env.block.time.seconds())
+        {
+            return Err(bad("active runtime or owner required"));
+        }
+        check_field(&uri)?;
+        check_field(&hash)?;
+        let mut profile = PROFILE.may_load(deps.storage)?.unwrap_or_default();
+        profile.memory_uri = Some(uri);
+        profile.memory_hash = Some(hash.clone());
+        profile.memory_generation += 1;
+        profile.memory_updated_at = Some(env.block.time.seconds());
+        PROFILE.save(deps.storage, &profile)?;
+        return Ok(Response::new()
+            .add_attribute("action", "update_memory")
+            .add_attribute("hash", hash)
+            .add_attribute("generation", profile.memory_generation.to_string()));
+    }
     if info.sender != account.owner {
         return Err(bad("owner required"));
     }
@@ -228,6 +401,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             token_id,
         } => {
             check_token(&token_id)?;
+            if account.collection.is_some() {
+                return Err(bad("transfer the agent NFT in its collection"));
+            }
             let recipient = deps.api.addr_validate(&recipient)?;
             if recipient == env.contract.address || recipient == account.owner {
                 return Err(bad("invalid recipient"));
@@ -299,7 +475,34 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
                 })
                 .add_attribute("action", "withdraw_cw20")
         }
-        ExecuteMsg::SubmitJob { .. } | ExecuteMsg::Trade(_) => unreachable!(),
+        ExecuteMsg::SetProfile {
+            name,
+            strategy_version,
+            strategy_hash,
+        } => {
+            let mut profile = PROFILE.may_load(deps.storage)?.unwrap_or_default();
+            if let Some(name) = name {
+                check_field(&name)?;
+                profile.name = Some(name);
+            }
+            let strategy_changed = strategy_version.is_some() || strategy_hash.is_some();
+            if let Some(version) = strategy_version {
+                check_field(&version)?;
+                profile.strategy_version = Some(version);
+            }
+            if let Some(hash) = strategy_hash {
+                check_field(&hash)?;
+                profile.strategy_hash = Some(hash);
+            }
+            if strategy_changed {
+                profile.strategy_revision += 1;
+            }
+            PROFILE.save(deps.storage, &profile)?;
+            Response::new().add_attribute("action", "set_profile")
+        }
+        ExecuteMsg::SubmitJob { .. } | ExecuteMsg::Trade(_) | ExecuteMsg::UpdateMemory { .. } => {
+            unreachable!()
+        }
         #[cfg(feature = "ica")]
         ExecuteMsg::Ica(_) => unreachable!(),
     };
@@ -390,8 +593,13 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: cosmwasm_std::Empty) -> StdResult
 }
 
 #[entry_point]
+pub fn reply(deps: DepsMut, env: Env, reply: cosmwasm_std::Reply) -> StdResult<Response> {
+    record::reply(deps, env, reply)
+}
+
+#[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
-    let account = STATE.load(deps.storage)?;
+    let account = resolve(deps, &env, STATE.load(deps.storage)?)?.account;
     match msg {
         #[cfg(feature = "ica")]
         QueryMsg::IcaPolicy {} => to_json_binary(&ica::query(deps)?),
@@ -404,6 +612,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
         }
         QueryMsg::Account {} => to_json_binary(&account),
         QueryMsg::TradePolicy {} => trade::query(deps),
+        QueryMsg::TrackRecord {} => to_json_binary(&record::query(deps)?),
+        QueryMsg::Profile {} => to_json_binary(&PROFILE.may_load(deps.storage)?.unwrap_or_default()),
         QueryMsg::CanReadResult { address } => {
             let address = deps.api.addr_validate(&address)?;
             to_json_binary(

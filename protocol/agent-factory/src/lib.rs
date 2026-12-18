@@ -19,6 +19,8 @@ use cw_storage_plus::{Bound, Item, Map};
 const CONFIG: Item<Config> = Item::new("config");
 /// Кто вызывает create_account в текущей сделке — для reply.
 const PENDING: Item<Addr> = Item::new("pending");
+/// `token_uri` будущего NFT агента — для reply.
+const PENDING_URI: Item<Option<String>> = Item::new("pending_uri");
 /// Все созданные аккаунты: адрес аккаунта -> кто создал.
 const ACCOUNTS: Map<&Addr, Addr> = Map::new("accounts");
 /// Индекс по создателю.
@@ -28,6 +30,7 @@ const COUNT: Item<u64> = Item::new("count");
 const CREATE_REPLY: u64 = 1;
 const PAGE_MAX: u32 = 30;
 const LABEL_MAX: usize = 128;
+const URI_MAX: usize = 512;
 
 #[cw_serde]
 pub struct Config {
@@ -36,6 +39,11 @@ pub struct Config {
     pub account_code_id: u64,
     /// Реестр по умолчанию для новых аккаунтов.
     pub registry: Addr,
+    /// Коллекция NFT агентов. Задана — фабрика создаёт сейф в режиме
+    /// коллекции и в той же сделке минтит его NFT создателю. Фабрика
+    /// должна быть минтером коллекции.
+    #[serde(default)]
+    pub collection: Option<Addr>,
 }
 
 #[cw_serde]
@@ -55,11 +63,14 @@ pub enum ExecuteMsg {
         /// Без поля — реестр фабрики.
         registry: Option<String>,
         label: Option<String>,
+        /// Ссылка на JSON карточки агента (имя, картинка, описание) для NFT.
+        token_uri: Option<String>,
     },
     UpdateConfig {
         account_code_id: Option<u64>,
         registry: Option<String>,
         admin: Option<String>,
+        collection: Option<String>,
     },
 }
 
@@ -96,6 +107,18 @@ struct AccountInstantiate {
     registry: String,
     daily_limit: Uint128,
     owner: Option<String>,
+    collection: Option<String>,
+}
+
+/// `Mint` коллекции CW721 (cw721-base 0.18).
+#[cw_serde]
+enum CollectionExecute {
+    Mint {
+        token_id: String,
+        owner: String,
+        token_uri: Option<String>,
+        extension: Option<Empty>,
+    },
 }
 
 fn bad(message: &str) -> StdError {
@@ -119,6 +142,7 @@ pub fn instantiate(
             admin,
             account_code_id: msg.account_code_id,
             registry: deps.api.addr_validate(&msg.registry)?,
+            collection: None,
         },
     )?;
     COUNT.save(deps.storage, &0)?;
@@ -133,7 +157,14 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
             daily_limit,
             registry,
             label,
+            token_uri,
         } => {
+            if matches!(token_uri, Some(ref uri) if uri.is_empty() || uri.len() > URI_MAX) {
+                return Err(bad("token_uri must be 1..512 bytes"));
+            }
+            if token_uri.is_some() && config.collection.is_none() {
+                return Err(bad("token_uri needs a collection"));
+            }
             let registry = match registry {
                 Some(registry) => deps.api.addr_validate(&registry)?.into_string(),
                 None => config.registry.into_string(),
@@ -147,6 +178,7 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
                 None => format!("agent-account {}", count + 1),
             };
             PENDING.save(deps.storage, &info.sender)?;
+            PENDING_URI.save(deps.storage, &token_uri)?;
             let create = WasmMsg::Instantiate {
                 admin: None,
                 code_id: config.account_code_id,
@@ -154,6 +186,7 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
                     registry,
                     daily_limit,
                     owner: Some(info.sender.to_string()),
+                    collection: config.collection.map(Addr::into_string),
                 })?,
                 funds: info.funds,
                 label,
@@ -167,6 +200,7 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
             account_code_id,
             registry,
             admin,
+            collection,
         } => {
             if info.sender != config.admin {
                 return Err(bad("admin required"));
@@ -182,6 +216,9 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
             }
             if let Some(admin) = admin {
                 config.admin = deps.api.addr_validate(&admin)?;
+            }
+            if let Some(collection) = collection {
+                config.collection = Some(deps.api.addr_validate(&collection)?);
             }
             CONFIG.save(deps.storage, &config)?;
             Ok(Response::new().add_attribute("action", "update_config"))
@@ -208,10 +245,27 @@ pub fn reply(deps: DepsMut, _env: Env, reply: Reply) -> StdResult<Response> {
     let account = deps.api.addr_validate(&address)?;
     let creator = PENDING.load(deps.storage)?;
     PENDING.remove(deps.storage);
+    let token_uri = PENDING_URI.may_load(deps.storage)?.flatten();
+    PENDING_URI.remove(deps.storage);
     ACCOUNTS.save(deps.storage, &account, &creator)?;
     BY_CREATOR.save(deps.storage, (&creator, &account), &Empty {})?;
     COUNT.update(deps.storage, |count| -> StdResult<u64> { Ok(count + 1) })?;
-    Ok(Response::new()
+    let mut response = Response::new();
+    // NFT минтится в той же сделке: сейф без NFT в режиме коллекции не
+    // откроется ни для кого, поэтому сбой минта откатывает и создание.
+    if let Some(collection) = CONFIG.load(deps.storage)?.collection {
+        response = response.add_message(WasmMsg::Execute {
+            contract_addr: collection.into_string(),
+            msg: to_json_binary(&CollectionExecute::Mint {
+                token_id: account.to_string(),
+                owner: creator.to_string(),
+                token_uri,
+                extension: None,
+            })?,
+            funds: vec![],
+        });
+    }
+    Ok(response
         .set_data(to_json_binary(&account)?)
         .add_attribute("account", account))
 }
