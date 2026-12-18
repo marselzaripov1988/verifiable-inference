@@ -86,10 +86,12 @@ details summary { cursor: pointer; color: var(--link); font-size: 13px; margin-t
   <div class="tabs" id="tabs">
     <button data-tab="mine" class="on">Мои узлы</button>
     <button data-tab="connect">Подключить</button>
+    <button data-tab="names">Имена .axm</button>
   </div>
 
   <section id="mine"></section>
   <section id="connect" class="hidden"></section>
+  <section id="names" class="hidden"></section>
   <section id="detail" class="hidden"></section>
 </main>
 <div class="toast" id="toast"></div>
@@ -130,7 +132,7 @@ document.addEventListener("click", e => {
 
 function show(name) {
   view = name;
-  for (const s of ["mine", "connect", "detail"]) $("#" + s).classList.toggle("hidden", s !== name);
+  for (const s of ["mine", "connect", "names", "detail"]) $("#" + s).classList.toggle("hidden", s !== name);
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === name);
   $("#tabs").classList.toggle("hidden", name === "detail");
   if (tg) name === "detail" ? tg.BackButton.show() : tg.BackButton.hide();
@@ -142,10 +144,15 @@ if (tg) tg.BackButton.onClick(() => { show("mine"); renderMine(); });
 // --- действия: строка для Axiome Connect и команда axmd -------------------
 
 async function actionBlock(el, registry, kind, args = {}) {
+  return showAction(el, "/api/action?" + new URLSearchParams({ registry, kind, ...args }));
+}
+async function nameAction(el, kind, args = {}) {
+  return showAction(el, "/api/names/action?" + new URLSearchParams({ kind, ...args }));
+}
+async function showAction(el, url) {
   el.innerHTML = `<p class="muted">Готовлю сделку…</p>`;
   try {
-    const q = new URLSearchParams({ registry, kind, ...args });
-    const a = await api("GET", "/api/action?" + q);
+    const a = await api("GET", url);
     let h = `<div><b>${esc(a.title)}</b></div>`;
     if (a.note) h += `<p class="muted">${esc(a.note)}</p>`;
     if (a.axiomesign) {
@@ -325,6 +332,99 @@ function renderConnect(prefill = "") {
   dockBtn.onclick = () => actionBlock(dockBtn.nextElementSibling, $("#reg").value, "docker", { endpoint: $("#cep").value.trim() });
   const g = $("#guide"); if (g) g.onclick = () => tg ? tg.openLink(guide) : window.open(guide);
 }
+
+
+// --- имена .axm -------------------------------------------------------------
+
+const dateOf = ns => ns ? new Date(Number(BigInt(ns) / 1000000n)).toLocaleDateString("ru-RU") : "—";
+const STATES = { available: ["свободно", "ok"], active: ["занято", "bad"], grace: ["занято, льготный период", "warn"], reserved: ["зарезервировано", "warn"] };
+let zoneInfo = null;
+
+async function renderNames() {
+  const el = $("#names");
+  el.innerHTML = `<p class="empty">Загружаю зону…</p>`;
+  try { zoneInfo = await api("GET", "/api/names/info"); }
+  catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  const z = zoneInfo, years = Array.from({ length: Number(z.max_years) }, (_, i) => `<option>${i + 1}</option>`).join("");
+  el.innerHTML = `
+  <h2>Найти имя</h2>
+  <div class="card"><p class="muted">Имя .${esc(z.zone)} — NFT на Axiome: ведёт на кошелёк и на сервис агента. В год: ${esc(z.prices.base)} AXM, из 4 знаков ${esc(z.prices.four)} AXM, из 1–3 знаков ${esc(z.prices.short)} AXM.</p>
+    <input id="nq" placeholder="agent" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button class="main" id="nfind">Проверить</button><div id="nres"></div></div>
+  <h2>Мои имена</h2>
+  <div class="card"><label class="muted">Кошелёк Axiome, на который куплены имена</label>
+    <input id="nwallet" placeholder="axm1…" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(localStorage.getItem("axmWallet") || "")}">
+    <button class="sec" id="nload">Показать</button></div>
+  <div id="nmine"></div>`;
+  $("#nfind").onclick = findName;
+  $("#nq").onkeydown = e => { if (e.key === "Enter") findName(); };
+  $("#nload").onclick = loadMyNames;
+  if ($("#nwallet").value) loadMyNames();
+
+  async function findName() {
+    const out = $("#nres"), q = $("#nq").value.trim().toLowerCase();
+    if (!q) return;
+    out.innerHTML = `<p class="muted">Ищу…</p>`;
+    let d;
+    try { d = await api("GET", "/api/names/lookup?" + new URLSearchParams({ name: q })); }
+    catch (e) { out.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+    const [txt, cls] = STATES[d.state] || [d.state, ""];
+    let h = `<div class="action"><div class="row"><b>${esc(d.name)}</b><span class="badge ${cls}">${esc(txt)}</span></div>`;
+    if (d.owner) h += `<div class="muted">Владелец <span class="addr">${esc(short(d.owner))}</span> · до ${dateOf(d.expires)}</div>`;
+    if (d.record && d.record.endpoint) h += `<div class="muted addr">https://${esc(d.record.endpoint.host + d.record.endpoint.path)}</div>`;
+    if (d.state === "available" && d.price) {
+      h += `<p class="muted">${esc(d.price_text)} AXM в год</p>
+        <label class="muted">Срок, лет</label><select id="nyears">${years}</select>
+        <label class="muted">Адрес сервиса агента (необязательно)</label>
+        <input id="nep" placeholder="https://agent.example.org/v1" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button class="main" id="nbuy">Купить</button><div id="nbuyout"></div>`;
+    }
+    out.innerHTML = h + `</div>`;
+    const buy = $("#nbuy");
+    if (buy) buy.onclick = () => nameAction($("#nbuyout"), "register", { name: d.name, years: $("#nyears").value, endpoint: $("#nep").value.trim() });
+  }
+
+  async function loadMyNames() {
+    const w = $("#nwallet").value.trim().toLowerCase(), box = $("#nmine");
+    box.innerHTML = `<p class="empty">Загружаю из цепочки…</p>`;
+    let d;
+    try { d = await api("GET", "/api/names/of/" + encodeURIComponent(w)); }
+    catch (e) { box.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+    localStorage.setItem("axmWallet", w);
+    if (!d.names.length) { box.innerHTML = `<p class="empty">На этом кошельке имён нет. Найдите свободное выше.</p>`; return; }
+    box.innerHTML = (d.primary ? `<p class="muted">Основное имя кошелька: <b>${esc(d.primary)}</b></p>` : "") + d.names.map(n => `
+      <div class="card" data-name="${esc(n.name)}">
+        <div class="row"><b>${esc(n.name)}</b><span class="badge ok">до ${dateOf(n.expires)}</span></div>
+        <div class="muted">Кошелёк: <span class="addr">${esc(short(n.address))}</span></div>
+        ${n.endpoint ? `<div class="muted addr">https://${esc(n.endpoint.host + n.endpoint.path)}</div>` : ""}
+        ${n.subdomains.length ? `<div class="muted">Поддомены: ${n.subdomains.map(s => esc(s.name)).join(", ")}</div>` : ""}
+        <details><summary>Продлить</summary>
+          <select data-f="years">${years}</select><button class="sec" data-k="renew">Получить сделку</button></details>
+        <details><summary>Записи: кошелёк, сервис агента, Telegram</summary>
+          <input data-f="address" placeholder="кошелёк axm1… (пусто — владелец)" value="${n.address !== w ? esc(n.address) : ""}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <input data-f="endpoint" placeholder="https://agent.example.org/v1" value="${n.endpoint ? esc("https://" + n.endpoint.host + n.endpoint.path) : ""}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <input data-f="telegram" placeholder="@username" value="${esc(n.texts.telegram || "")}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="sec" data-k="records">Получить сделку</button></details>
+        <details><summary>Поддомен для агента</summary>
+          <input data-f="label" placeholder="bot1" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <input data-f="owner" placeholder="кошелёк агента axm1…" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="sec" data-k="subdomain">Получить сделку</button></details>
+        <details><summary>Сделать основным именем кошелька</summary>
+          <button class="sec" data-k="primary">Получить сделку</button></details>
+        <details><summary>Передать или продать</summary>
+          <input data-f="recipient" placeholder="кошелёк покупателя axm1…" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <button class="sec" data-k="transfer">Получить сделку</button></details>
+        <div data-out></div>
+      </div>`).join("");
+    box.querySelectorAll("[data-name]").forEach(card => card.querySelectorAll("[data-k]").forEach(b => b.onclick = () => {
+      const args = { name: card.dataset.name };
+      b.parentElement.querySelectorAll("[data-f]").forEach(f => { args[f.dataset.f] = f.value.trim(); });
+      if (b.dataset.k === "subdomain") args.parent = card.dataset.name;
+      nameAction(card.querySelector("[data-out]"), b.dataset.k, args);
+    }));
+  }
+}
+document.querySelector('#tabs [data-tab="names"]').addEventListener("click", () => { if (!zoneInfo) renderNames(); });
 
 (async () => {
   renderMine();

@@ -1,0 +1,26 @@
+{
+ "chain_id": "axiome-3",
+ "wasm_sha256": "d10aad8bab9a36e11f97954d2d5c6e32ec6349f79c9e08ef0a7be3ae1768fbeb",
+ "code_id": 429,
+ "zone": "axm1ujt8ahf9sjk770advk7688k6xfwkphyhvr5hfhf00feu28p5c8rqe9ttd2",
+ "reserved": [
+  "admin",
+  "artery",
+  "axiome",
+  "axm",
+  "bartr",
+  "collexium",
+  "cosmos",
+  "crossfi",
+  "cubik",
+  "evm",
+  "ibc",
+  "kubik",
+  "lstb",
+  "spot",
+  "ton",
+  "treasury",
+  "xfi"
+ ],
+ "checked": true
+}

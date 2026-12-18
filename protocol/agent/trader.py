@@ -70,6 +70,9 @@ DEFAULTS = {
     # Пределы цикла. Сейф проверяет свои пределы сам, эти строже.
     "max_trade": "1000000",        # самая крупная заявка или обмен, мин. ед.
     "price_band_bps": 1000,        # заявка не дальше 10 % от рынка
+    # Наценка варианта не ниже этого: при крупном лоте малая наценка не
+    # окупает запуск (≈ 165 AXM на заявку, docs/анализ-размера-лота.md).
+    "min_markup_bps": 0,
     "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
     "order_expiry": 86400,         # срок заявки, с
     # Открытых своих заявок в одной паре. 1 — новая заявка в паре только
@@ -343,8 +346,9 @@ def trade_options(pairs, snaps, prices, now, cfg, orders):
                    f"за сутки цена выше текущей не поднималась больше "
                    f"+{up:.2f} %")
         size = int(p["max_trade"])
+        low = int(cfg.get("min_markup_bps") or 0) / 100
         for pct, sz in ((pcts[0], size), (pcts[1], size // 2)):
-            pct = min(round(pct, 2), band)
+            pct = min(max(round(pct, 2), low), band)
             if sz <= 0 or pct <= 0:
                 continue
             out.append({"pair": p["name"], "size": human(sz),
@@ -621,6 +625,8 @@ class Trader:
         self.asked = state.get("asked") or {}
         #: пары, о которых есть что решать (сигнал будильнику).
         self.signal = list(state.get("signal") or [])
+        #: сутки (UTC), за которые уже записано «предел исчерпан».
+        self._limit_day = None
         #: номер заявки → когда поставлена (для снятия по сроку).
         self.placed = {int(k): int(v)
                        for k, v in (state.get("placed") or {}).items()}
@@ -730,6 +736,71 @@ class Trader:
         while hist and now - hist[0][0] > 48 * 3600:
             hist.pop(0)
 
+    def axm_left(self, now, t1=None):
+        """Сколько token1 сейф ещё даст продать сегодня (сутки UTC, как
+        считает контракт). None — не прочитано: тогда не ограничиваем.
+
+        14.12 ночью модель трижды выбирала заявку, которую сейф отверг
+        («daily trading limit exceeded»): вопрос модели и газ узлов были
+        оплачены впустую. Варианты больше остатка теперь не предлагаются,
+        а без вариантов нет ни сигнала, ни вопроса."""
+        # token1 — у каждой пары свой (в корне настроек его может не быть,
+        # если пары заданы списком `pairs`: 15.12 тут был KeyError).
+        t1 = t1 if t1 is not None else self.cfg["token1"]
+        key = (f"native:{t1['native']}" if "native" in t1
+               else f"cw20:{t1.get('cw20')}")
+        try:
+            pol = self.lcd.smart(self.cfg["account"], {"trade_policy": {}})
+            lim = dict(pol["limits"]).get(key)
+        except Exception as e:  # noqa: BLE001 — предел подождёт
+            log.warning("предел сейфа не прочитан: %s", e)
+            return None
+        if not lim:
+            return None
+        spent = int(lim["spent"]) if int(lim["day"]) == now // 86400 else 0
+        return max(int(lim["daily"]) - spent, 0)
+
+    def feasible(self, opts, now):
+        if not opts:
+            return opts
+        t1s = {p["name"]: p["token1"] for p in self.pairs}
+        accts = {p["name"]: p.get("account") or self.cfg.get("account")
+                 for p in self.pairs}
+        lefts = {}
+
+        def left_for(o):
+            """Меньшее из остатка дневного предела и того, что лежит в
+            сейфе: заявка на 5 000 AXM при 5 AXM в сейфе — та же пустая
+            трата вопроса модели, что и сверх предела."""
+            t1 = t1s.get(o["pair"]) or self.cfg.get("token1")
+            acct = accts.get(o["pair"])
+            k = json.dumps([t1, acct], sort_keys=True)
+            if k not in lefts:
+                lim = self.axm_left(now, t1) if t1 else None
+                try:
+                    have = int(self.lcd.balance(acct, t1)) if t1 and acct \
+                        else None
+                except Exception as e:  # noqa: BLE001 — не ограничиваем
+                    log.warning("остаток сейфа не прочитан: %s", e)
+                    have = None
+                known = [v for v in (lim, have) if v is not None]
+                lefts[k] = min(known) if known else None
+            return lefts[k]
+
+        # Размер варианта — в целых токенах («0.5»), предел — в микро.
+        def units(o):
+            return Decimal(str(o["size"])) * 1_000_000
+        ok = [o for o in opts
+              if left_for(o) is None or units(o) <= left_for(o)]
+        known = [v for v in lefts.values() if v is not None]
+        left = min(known) if known else 0
+        if opts and not ok and self._limit_day != now // 86400:
+            self._limit_day = now // 86400
+            self.journal("skip", reason=f"дневной предел сейфа исчерпан или в сейфе не хватает: "
+                         f"осталось {left / 1e6:g}, а меньший вариант "
+                         f"{min(Decimal(str(o['size'])) for o in opts):g}")
+        return ok
+
     def model_window(self, now):
         return (in_hours(self.cfg.get("model_hours"), now) and gate_open(
             self.cfg.get("model_gate"), now,
@@ -753,8 +824,8 @@ class Trader:
         if not self.cfg.get("signal_file"):
             return
         pairs = [p for p in self.pairs if p["name"] in snaps]
-        opts = trade_options(pairs, snaps, self.prices, now, self.cfg,
-                             self.orders)
+        opts = self.feasible(trade_options(pairs, snaps, self.prices, now,
+                                           self.cfg, self.orders), now)
         bps = int(self.cfg.get("min_move_bps") or 0)
         sig, why = [], {}
         for name in dict.fromkeys(o["pair"] for o in opts):
@@ -912,8 +983,8 @@ class Trader:
                 log.warning("баланс кошелька: %s", e)
         opts = None
         if self.cfg.get("options"):
-            opts = trade_options(shown, snaps, self.prices, now, self.cfg,
-                                 self.orders)
+            opts = self.feasible(trade_options(shown, snaps, self.prices, now,
+                                               self.cfg, self.orders), now)
             if not opts:
                 self.journal("skip", reason="вариантов нет: у показанных "
                              "пар цена за сутки стоит или заявки на пределе")
