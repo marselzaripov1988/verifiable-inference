@@ -624,6 +624,65 @@ def main():
     check("аренда: сумма по факту, а не часы × цену",
           abs(rr["usd"] - 0.53) < 1e-9 and rr["axm"] == 1060000, rr)
 
+    # --- обратный выкуп: продажа исполнена → токен2 обратно в AXM с прибылью
+    tmp8 = tempfile.mkdtemp()
+    c8 = cfg(tmp8, dry_run=False, buyback=True, buyback_profit_bps=100,
+             model_gate=os.path.join(tmp8, "нет-узлов"))
+    lcd8 = FakeLcd(rate=2.2)
+    w8 = FakeWallet()
+    m8 = FakeModel({"action": "hold"})
+    clk8 = [86400 * 40]
+    t8 = trader.Trader(c8, lcd=lcd8, model=m8, wallet=w8,
+                       clock=lambda: clk8[0])
+    lcd8.orders[21] = {"amount": "1000000", "input": "token1",
+                       "kind": "limit", "min_output": "2100000",
+                       "expires": 0, "owner": ACCOUNT}
+    t8.orders[POOL].add(21)
+    t8.placed[21] = clk8[0] - 3600
+    t8.step()
+    sent8 = [m for _, m in w8.sent]
+    check("выкуп: заявка исполнена циклом",
+          {"trade": {"execute_order": {"pool": POOL, "id": 21}}} in sent8,
+          sent8)
+    check("выкуп: нога открыта по котировке исполнения",
+          t8.legs == [{"pair": "AXM/TOK", "sold": 1000000, "got": 2200000,
+                       "t": clk8[0], "id": 21}], t8.legs)
+    check("выкуп: пока пул даёт меньше цели — обмена нет",
+          not any("swap" in m["trade"] for m in sent8), sent8)
+    check("выкуп: модель не спрошена", not m8.prompts)
+    del lcd8.orders[21]
+    t9 = trader.Trader(c8, lcd=lcd8, model=m8, wallet=w8,
+                       clock=lambda: clk8[0])
+    check("выкуп: нога пережила перезапуск", t9.legs == t8.legs, t9.legs)
+    lcd8.rate = 2.1                         # AXM подешевел: 2.2 → 1.047 AXM
+    clk8[0] += 300
+    t9.step()
+    sw = [m["trade"]["swap"] for _, m in w8.sent if "swap" in m["trade"]]
+    check("выкуп: токен2 → AXM с min_output = проданное + 1 %",
+          sw == [{"pool": POOL, "input": "token2", "amount": "2200000",
+                  "min_output": "1010000"}], sw)
+    check("выкуп: нога закрыта и записана",
+          t9.legs == [] and any(r["kind"] == "buyback"
+                                and r["profit_min"] == 10000
+                                for r in journal(c8)), t9.legs)
+    n8 = len(w8.sent)
+    clk8[0] += 300
+    t9.step()
+    check("выкуп: повторного обмена нет", len(w8.sent) == n8,
+          w8.sent[n8:])
+    # выключен — ноги не открываются
+    tmp10 = tempfile.mkdtemp()
+    c10 = cfg(tmp10, dry_run=False, model_gate=os.path.join(tmp10, "x"))
+    lcd10 = FakeLcd(rate=2.2)
+    t10 = trader.Trader(c10, lcd=lcd10, model=m8, wallet=FakeWallet(),
+                        clock=lambda: clk8[0])
+    lcd10.orders[22] = dict(lcd8.orders.get(21) or {
+        "amount": "1000000", "input": "token1", "kind": "limit",
+        "min_output": "2100000", "expires": 0, "owner": ACCOUNT})
+    t10.orders[POOL].add(22)
+    t10.step()
+    check("выкуп выключен: ноги нет", t10.legs == [], t10.legs)
+
     # --- настройки
     p = os.path.join(tmp, "cfg.json")
     with open(p, "w") as f:

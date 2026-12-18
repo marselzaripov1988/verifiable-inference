@@ -21,6 +21,8 @@
   "price_band_bps": 1000,
   "max_slippage_bps": 100,
   "order_expiry": 86400,
+  "buyback": false,
+  "buyback_profit_bps": 100,
   "max_open_orders": 4,
 
   "bartr": {

@@ -14,6 +14,9 @@
      заявку и вызывает `execute_order`, когда пул даёт не меньше
      `min_output`. Просроченные заявки снимаются.
   3. Докупка BARTR для оплаты инференса, если его меньше порога.
+  3а. Обратный выкуп (`buyback`): токен пары от исполненной продажи
+     меняется обратно на AXM, как только пул даёт проданное плюс
+     `buyback_profit_bps`. Без модели и видеокарт.
   4. Решение модели: поставить заявку, снять заявку, обменять по рынку
      или ничего не делать. Ответ модели проверяется здесь же: сумма не
      больше предела, цена заявки не дальше заданного коридора от рынка,
@@ -110,6 +113,14 @@ DEFAULTS = {
     # размер, наценка по размаху цены за сутки), а не придумывает числа
     # сама. Нет вариантов (пулы стоят) — модель не спрашивается.
     "options": True,
+    # Обратный выкуп. Заявка сейфа продаёт AXM за токен пары; когда её
+    # исполняет цикл, полученный токен2 помнится как «нога». Как только
+    # пул даёт за него AXM не меньше проданного плюс buyback_profit_bps,
+    # цикл сам (без модели и видеокарт) меняет токен2 обратно на AXM с
+    # min_output = эта цель. Круг закрыт с прибылью в AXM. Сейфу нужен
+    # предел по токену2 (`set_limit` владельцем), иначе обмен он отвергнет.
+    "buyback": False,
+    "buyback_profit_bps": 100,
     "state": "trader-state.json",
     "journal": "trader-journal.jsonl",
 }
@@ -559,10 +570,12 @@ def tx_fee(res):
                if c.get("denom") == "uaxm")
 
 
-def keeper_actions(lcd, market, cfg, orders, now, placed=None):
+def keeper_actions(lcd, market, cfg, orders, now, placed=None, seen=None):
     """Что сделать со своими заявками: исполнить, снять или забыть.
     `placed` — {номер: когда поставлена}: по нему цикл снимает заявки
-    старше `order_expiry`. Возвращает (сообщения сейфу, ушедшие номера)."""
+    старше `order_expiry`. В `seen` (если передан) — номер → (заявка,
+    сколько пул даёт за неё сейчас) для исполняемых заявок. Возвращает
+    (сообщения сейфу, ушедшие номера)."""
     placed = placed or {}
     ttl = int(cfg.get("order_expiry") or 0)
     msgs, gone = [], []
@@ -582,7 +595,36 @@ def keeper_actions(lcd, market, cfg, orders, now, placed=None):
         out = market.quote(o["input"], int(o["amount"]))
         if out >= int(o["min_output"]):
             msgs.append({"execute_order": {"pool": cfg["pool"], "id": oid}})
+            if seen is not None:
+                seen[oid] = (o, out)
     return msgs, gone
+
+
+def open_leg(pair, order, out, now):
+    """Нога выкупа после исполненной продажи: сколько AXM продано и
+    сколько токена2 получено. Получено не меньше `min_output` заявки;
+    `out` — котировка пула в момент исполнения."""
+    got = max(int(order["min_output"]), 0)
+    if out and int(out) > got:
+        got = int(out)
+    return {"pair": pair["name"], "sold": int(order["amount"]),
+            "got": got, "t": int(now)}
+
+
+def buyback_action(leg, market, have, cfg):
+    """Обмен токена2 ноги обратно на AXM, если пул даёт не меньше цели.
+    `have` — сколько токена2 в сейфе. Возвращает (сообщение, цель) или
+    (None, цель)."""
+    target = leg["sold"] * (10000 + int(cfg.get("buyback_profit_bps")
+                                        or 0)) // 10000
+    amount = min(int(leg["got"]), int(have))
+    if amount <= 0:
+        return None, target
+    if market.quote("token2", amount) < target:
+        return None, target
+    return {"swap": {"pool": cfg["pool"], "input": "token2",
+                     "amount": str(amount), "min_output": str(target)}}, \
+        target
 
 
 def topup_bartr(lcd, cfg):
@@ -630,6 +672,8 @@ class Trader:
         #: номер заявки → когда поставлена (для снятия по сроку).
         self.placed = {int(k): int(v)
                        for k, v in (state.get("placed") or {}).items()}
+        #: ноги выкупа: проданный AXM ждёт обмена токена2 обратно.
+        self.legs = list(state.get("legs") or [])
         saved = state.get("orders", [])
         if isinstance(saved, list):
             # Состояние одной пары из прежней версии.
@@ -655,6 +699,7 @@ class Trader:
                        "prices": self.prices,
                        "asked": self.asked,
                        "signal": self.signal,
+                       "legs": self.legs,
                        "placed": {str(k): v for k, v in self.placed.items()
                                   if any(k in o for o in
                                          self.orders.values())}}, f)
@@ -801,6 +846,40 @@ class Trader:
                          f"{min(Decimal(str(o['size'])) for o in opts):g}")
         return ok
 
+    def buyback(self, now):
+        """Закрыть ноги, у которых пул уже даёт AXM не меньше цели."""
+        by_name = {p["name"]: p for p in self.pairs}
+        keep = []
+        for leg in self.legs:
+            p = by_name.get(leg["pair"])
+            if not p:
+                keep.append(leg)
+                continue
+            try:
+                have = self.lcd.balance(self.cfg["account"], p["token2"])
+                m, target = buyback_action(leg, self.markets[p["name"]],
+                                           have, p)
+            except Exception as e:  # noqa: BLE001 — следующий круг
+                log.warning("выкуп %s: %s", p["name"], e)
+                keep.append(leg)
+                continue
+            if not m:
+                keep.append(leg)
+                continue
+            try:
+                self.send(m, "buyback", p)
+            except Exception as e:  # noqa: BLE001 — нога остаётся
+                self.journal("error", text=f"выкуп {p['name']}: {e}"[:400])
+                keep.append(leg)
+                continue
+            if self.cfg["dry_run"]:
+                keep.append(leg)
+                continue
+            self.journal("buyback", pair=p["name"], sold=leg["sold"],
+                         back_min=target, spent2=m["swap"]["amount"],
+                         profit_min=target - leg["sold"], id=leg.get("id"))
+        self.legs = keep
+
     def model_window(self, now):
         return (in_hours(self.cfg.get("model_hours"), now) and gate_open(
             self.cfg.get("model_gate"), now,
@@ -932,8 +1011,9 @@ class Trader:
         # 1–2. свои заявки в каждой паре
         for p in self.pairs:
             own = self.orders[p["pool"]]
+            seen = {}
             msgs, gone = keeper_actions(self.lcd, self.markets[p["name"]], p,
-                                        own, now, self.placed)
+                                        own, now, self.placed, seen)
             for oid in gone:
                 acted = True
                 own.discard(oid)
@@ -942,7 +1022,18 @@ class Trader:
                 acted = True
                 self.send(m, "keeper", p)
                 if not self.cfg["dry_run"]:
-                    own.discard(next(iter(m.values()))["id"])
+                    oid = next(iter(m.values()))["id"]
+                    own.discard(oid)
+                    if "execute_order" in m and oid in seen and \
+                            self.cfg.get("buyback") and \
+                            seen[oid][0].get("input") == "token1":
+                        leg = open_leg(p, *seen[oid], now)
+                        leg["id"] = oid
+                        self.legs.append(leg)
+                        self.journal("leg_open", **leg)
+        # обратный выкуп: без модели, по котировке пула
+        if self.cfg.get("buyback"):
+            self.buyback(now)
         self.update_signal(now)
         if not self.model_window(now):
             # Вне окна модели: только свои заявки (выше), история цен и
