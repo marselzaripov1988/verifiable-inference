@@ -78,6 +78,10 @@ DEFAULTS = {
     "universe": "all",
     # Пулы мельче этого (обе стороны в AXM) не участвуют в связках.
     "min_liquidity_axm": 500,
+    # Коды пулов для обхода, если сейф их не разрешил (старый код сейфа):
+    # бот ищет связки и пишет журнал, но отправить их сейф не даст —
+    # годится только для dry_run.
+    "pool_codes": [],
     "reask_after": 21600,          # снова спросить о той же связке, с
     "agent_routes": 4,             # связок в одном вопросе к модели
     "lot_fractions": [1.0, 0.5],   # лоты: доли лучшего объёма
@@ -255,6 +259,12 @@ class ArbBot:
         self.limit = next((l for k, l in pol.get("limits", []) if k == key), None)
         codes = pol.get("route_codes") or []
         if self.cfg["universe"] == "all":
+            if not codes and self.cfg.get("pool_codes"):
+                codes = list(self.cfg["pool_codes"])
+                if not self.cfg["dry_run"]:
+                    self.journal("warn", text="сейф не разрешил коды пулов "
+                                 "(set_route_codes): круги вне белого списка "
+                                 "он не пропустит")
             if not codes:
                 self.journal("warn", text="сейф не разрешил коды пулов для "
                              "маршрутов (set_route_codes): смотрю только белый список")

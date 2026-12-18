@@ -389,6 +389,15 @@ class Bot(unittest.TestCase):
             bot.step()
             self.assertEqual([r["kind"] for r in self.journal(d)], ["warn"])
 
+    def test_pool_codes_for_old_vault_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            lcd = FakeLcd(snap_triangle())
+            lcd.codes = []                          # старый сейф без route_codes
+            bot = arb_bot.ArbBot(self.cfg(d, pool_codes=[2]), lcd=lcd,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual([r["kind"] for r in self.journal(d)], ["dry_run"])
+
     def test_shallow_pools_are_skipped(self):
         with tempfile.TemporaryDirectory() as d:
             bot = arb_bot.ArbBot(self.cfg(d, min_liquidity_axm=5000),
