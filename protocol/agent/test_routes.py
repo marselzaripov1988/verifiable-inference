@@ -232,13 +232,13 @@ class Bot(unittest.TestCase):
             w = FakeWallet()
             lcd = FakeLcd(snap_triangle(), balance=50_000_000,
                           limit={"per_trade": "2000000", "daily": "30000000",
-                                 "day": 3, "spent": "29500000"})
+                                 "day": 3, "spent": "29000000"})
             bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=lcd,
                                  wallet=w, clock=lambda: 86400 * 3 + 5)
             bot.step()
             self.assertEqual(len(w.sent), 1)
             amount = int(w.sent[0]["trade"]["route"]["amount"])
-            self.assertEqual(amount, 500_000)               # остаток суток
+            self.assertEqual(amount, 1_000_000)             # остаток суток
             self.assertEqual(self.journal(d)[-1]["kind"], "sent")
             self.assertEqual(bot.stats["sent"], 1)
 
