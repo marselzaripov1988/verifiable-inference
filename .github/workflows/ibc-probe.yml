@@ -41,6 +41,56 @@ jobs:
           # Итог ещё и пометкой прогона: её читает API GitHub без скачивания логов.
           python3 -c 'import sys; t=open("probe.md").read()[:3900]; print("::notice title=IBC::" + t.replace("%","%25").replace("\r","").replace("\n","%0A"))'
 
+      - name: ICA, PFM и хуки — через RPC и сам бинарник
+        # LCD-шлюз может не публиковать REST-пути модуля, даже если модуль
+        # есть. Здесь спрашиваем узел по gRPC-пути через RPC (abci_query) и
+        # смотрим, какие модули вшиты в официальный axmd 2.3.0.
+        continue-on-error: true
+        env:
+          RPC: https://api-chain.axiomechain.org:443
+          AXMD_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/axmd-linux-amd64-2.3.0
+          AXMD_SHA256: dca2355e1e6cb1fd636523325a8010be99c3fb8fad63ed6a509685dd03653bd9
+          WASMVM_URL: https://axiome.fra1.cdn.digitaloceanspaces.com/axmd/libwasmvm.x86_64.so-2.3.7
+          WASMVM_SHA256: 359d90f8f3bc06793f634566b8c0f784b4ce50e1bf6a2f66dd0388dc6ba4f59f
+        run: |
+          set -u
+          out=rpc.md
+          echo "# Через RPC $RPC" > $out
+          for q in \
+            /ibc.applications.interchain_accounts.controller.v1.Query/Params \
+            /ibc.applications.interchain_accounts.host.v1.Query/Params \
+            /packetforward.v1.Query/Params \
+            /ibc.applications.packetforward.v1.Query/Params \
+            /ibc.applications.transfer.v1.Query/Params \
+            /ibc.core.channel.v1.Query/Channels ; do
+            r=$(curl -s -m 20 "$RPC/abci_query?path=%22$q%22")
+            echo "- \`$q\`: $(echo "$r" | python3 -c 'import sys,json,base64
+          try:
+              x=json.load(sys.stdin)["result"]["response"]
+              v=base64.b64decode(x.get("value") or "")
+              print("code", x.get("code",0), (x.get("log") or "")[:120], "bytes", len(v), v.hex()[:80])
+          except Exception as e: print("ошибка", e)')" >> $out
+          done
+          curl -fsSL "$WASMVM_URL" -o libwasmvm.x86_64.so && echo "$WASMVM_SHA256  libwasmvm.x86_64.so" | sha256sum -c - \
+            && sudo cp libwasmvm.x86_64.so /usr/lib/ && sudo ldconfig
+          curl -fsSL "$AXMD_URL" -o axmd && echo "$AXMD_SHA256  axmd" | sha256sum -c - && chmod +x axmd
+          {
+            echo; echo "# axmd 2.3.0"
+            echo '```'
+            ./axmd query --help 2>&1 | sed -n '/Available Commands/,/Flags/p'
+            echo "--- ica:"; ./axmd query interchain-accounts --help 2>&1 | head -15
+            for m in "interchain-accounts host params" "interchain-accounts controller params"; do
+              echo "--- $m:"; ./axmd query $m --node "$RPC" -o json 2>&1 | head -10
+            done
+            echo "--- строки в бинарнике:"
+            for w in packetforward ibc-hooks ibchooks icahost icacontroller ibc-rate-limit wasm.IBC callbacks; do
+              echo "$w: $(strings axmd | grep -ci "$w")"
+            done
+            echo '```'
+          } >> $out
+          cat $out >> "$GITHUB_STEP_SUMMARY"
+          python3 -c 'import sys; t=open("rpc.md").read()[:3900]; print("::notice title=RPC::" + t.replace("%","%25").replace("\r","").replace("\n","%0A"))'
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
