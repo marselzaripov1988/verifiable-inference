@@ -70,6 +70,9 @@ DEFAULTS = {
     # Пределы цикла. Сейф проверяет свои пределы сам, эти строже.
     "max_trade": "1000000",        # самая крупная заявка или обмен, мин. ед.
     "price_band_bps": 1000,        # заявка не дальше 10 % от рынка
+    # Наценка варианта не ниже этого: при крупном лоте малая наценка не
+    # окупает запуск (≈ 165 AXM на заявку, docs/анализ-размера-лота.md).
+    "min_markup_bps": 0,
     "max_slippage_bps": 100,       # обмен по рынку: не хуже рынка на 1 %
     "order_expiry": 86400,         # срок заявки, с
     # Открытых своих заявок в одной паре. 1 — новая заявка в паре только
@@ -343,8 +346,9 @@ def trade_options(pairs, snaps, prices, now, cfg, orders):
                    f"за сутки цена выше текущей не поднималась больше "
                    f"+{up:.2f} %")
         size = int(p["max_trade"])
+        low = int(cfg.get("min_markup_bps") or 0) / 100
         for pct, sz in ((pcts[0], size), (pcts[1], size // 2)):
-            pct = min(round(pct, 2), band)
+            pct = min(max(round(pct, 2), low), band)
             if sz <= 0 or pct <= 0:
                 continue
             out.append({"pair": p["name"], "size": human(sz),
@@ -760,13 +764,27 @@ class Trader:
         if not opts:
             return opts
         t1s = {p["name"]: p["token1"] for p in self.pairs}
+        accts = {p["name"]: p.get("account") or self.cfg.get("account")
+                 for p in self.pairs}
         lefts = {}
 
         def left_for(o):
+            """Меньшее из остатка дневного предела и того, что лежит в
+            сейфе: заявка на 5 000 AXM при 5 AXM в сейфе — та же пустая
+            трата вопроса модели, что и сверх предела."""
             t1 = t1s.get(o["pair"]) or self.cfg.get("token1")
-            k = json.dumps(t1, sort_keys=True)
+            acct = accts.get(o["pair"])
+            k = json.dumps([t1, acct], sort_keys=True)
             if k not in lefts:
-                lefts[k] = self.axm_left(now, t1) if t1 else None
+                lim = self.axm_left(now, t1) if t1 else None
+                try:
+                    have = int(self.lcd.balance(acct, t1)) if t1 and acct \
+                        else None
+                except Exception as e:  # noqa: BLE001 — не ограничиваем
+                    log.warning("остаток сейфа не прочитан: %s", e)
+                    have = None
+                known = [v for v in (lim, have) if v is not None]
+                lefts[k] = min(known) if known else None
             return lefts[k]
 
         # Размер варианта — в целых токенах («0.5»), предел — в микро.
@@ -778,7 +796,7 @@ class Trader:
         left = min(known) if known else 0
         if opts and not ok and self._limit_day != now // 86400:
             self._limit_day = now // 86400
-            self.journal("skip", reason=f"дневной предел сейфа исчерпан: "
+            self.journal("skip", reason=f"дневной предел сейфа исчерпан или в сейфе не хватает: "
                          f"осталось {left / 1e6:g}, а меньший вариант "
                          f"{min(Decimal(str(o['size'])) for o in opts):g}")
         return ok
