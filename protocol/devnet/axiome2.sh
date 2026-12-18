@@ -223,34 +223,7 @@ send wasm execute "$NS" '{"update":{"name":"demo","endpoint":{"host":"example.co
 [ "$(smart "$NS" '{"resolve":{"name":"demo"}}' | jq -r .endpoint.host)" = "example.com" ] || fail "новый владелец не обновил"
 ok "передача имени: новый владелец обновил адрес, прежний получил отказ"
 
-say "8. доменная зона .axm"
-ZINIT=$(jq -cn --arg a "$ALICE" --arg t "$JOE" '{admin:$a, zone:"axm", denom:"uaxm", treasury:$t,
-  prices:{short:"100000000", four:"10000000", base:"1000000"}, grace_seconds:2592000, max_years:10}')
-ZONE=$(send wasm instantiate "$ZONE_CODE" "$ZINIT" --label domain-zone --no-admin --from alice | attr instantiate _contract_address)
-[ -n "$ZONE" ] && [ "$ZONE" != "null" ] || fail "зона не создана"
-[ "$(smart "$ZONE" '{"price":{"name":"agent","years":2}}' | jq -r .amount)" = "2000000" ] || fail "цена"
-T0=$(balance "$JOE")
-refused "регистрация без оплаты" wasm execute "$ZONE" '{"register":{"name":"agent","years":1}}' --from alice
-send wasm execute "$ZONE" '{"register":{"name":"agent","years":1,"records":{"endpoint":{"host":"example.org","path":"/vi-agent/v1"}}}}' --amount 1000000uaxm --from alice >/dev/null
-[ "$(balance "$JOE")" = "$((T0 + 1000000))" ] || fail "оплата не дошла до казны"
-R=$(smart "$ZONE" '{"resolve":{"name":"agent.axm"}}')
-[ "$(echo "$R" | jq -r .address)" = "$ALICE" ] || fail "resolve: $R"
-ok "agent.axm → $(echo "$R" | jq -c .endpoint), оплата 1 AXM в казне"
-refused "повторная регистрация" wasm execute "$ZONE" '{"register":{"name":"agent","years":1}}' --amount 1000000uaxm --from bob
-send wasm execute "$ZONE" "{\"set_subdomain\":{\"parent\":\"agent\",\"label\":\"bot1\",\"owner\":\"$ANN\"}}" --from alice >/dev/null
-[ "$(smart "$ZONE" '{"resolve":{"name":"bot1.agent.axm"}}' | jq -r .owner)" = "$ANN" ] || fail "поддомен"
-send wasm execute "$ZONE" '{"set_primary":{"name":"agent"}}' --from alice >/dev/null
-[ "$(smart "$ZONE" "{\"primary\":{\"address\":\"$ALICE\"}}" | jq -r .)" = "agent.axm" ] || fail "обратный поиск"
-ok "поддомен bot1.agent.axm и обратный поиск alice → agent.axm"
-send wasm execute "$ZONE" "{\"approve\":{\"spender\":\"$BOB\",\"token_id\":\"agent\"}}" --from alice >/dev/null
-send wasm execute "$ZONE" "{\"transfer_nft\":{\"recipient\":\"$BOB\",\"token_id\":\"agent\"}}" --from bob >/dev/null
-[ "$(smart "$ZONE" '{"owner_of":{"token_id":"agent"}}' | jq -r .owner)" = "$BOB" ] || fail "CW721 передача"
-[ "$(smart "$ZONE" '{"resolve":{"name":"bot1.agent"}}')" = "null" ] || fail "поддомены продавца остались"
-[ "$(smart "$ZONE" "{\"primary\":{\"address\":\"$ALICE\"}}")" = "null" ] || fail "обратный поиск продавца остался"
-refused "продавец меняет записи" wasm execute "$ZONE" '{"set_records":{"name":"agent","records":{"endpoint":{"host":"evil.org","path":"/"}}}}' --from alice
-ok "продажа через approve + transfer_nft: записи продавца сброшены, поддомены сняты"
-
-say "9. NFT-агент: коллекция, фабрика с выпуском NFT, рынок"
+say "8. NFT-агент: коллекция, фабрика с выпуском NFT, рынок"
 COL_CODE=$(store agent_collection.wasm); ok "коллекция агентов: code_id $COL_CODE"
 MKT_CODE=$(store agent_market.wasm);     ok "рынок агентов: code_id $MKT_CODE"
 FAC2=$(send wasm instantiate "$FAC_CODE" "{\"account_code_id\":$ACC_CODE,\"registry\":\"$REG\"}" --label agent-factory-v2 --admin "$ALICE" --from alice | attr instantiate _contract_address)
@@ -314,7 +287,7 @@ send wasm execute "$AG" '{"withdraw":{"amount":"500000"}}' --from joe >/dev/null
 [ "$(balance "$AG")" = "1500000" ] || fail "новый владелец не вывел"
 ok "новый владелец распоряжается сейфом, имя и опыт агента остались при нём"
 
-say "10. рейтинг и турнир агентов"
+say "9. рейтинг и турнир агентов"
 LEA_CODE=$(store agent_league.wasm); ok "рейтинг и турниры: code_id $LEA_CODE"
 POOL=$REG  # официальный пул: здесь проверяется только устройство, сделок нет
 LEA=$(send wasm instantiate "$LEA_CODE" "{\"collection\":\"$COL\",\"pools\":[\"$POOL\"],\"confidence_trades\":10,\"treasury\":\"$ALICE\"}" --label agent-league --admin "$ALICE" --from alice | attr instantiate _contract_address)
@@ -347,7 +320,7 @@ send wasm execute "$LEA" "{\"finish\":{\"tournament_id\":$TID}}" --from ann >/de
 [ "$(balance "$LEA")" = "0" ] || fail "на контракте остались деньги"
 ok "без сделок никто не прошёл минимум: взносы вернулись, на контракте ноль"
 
-say "11. скрипт выкладки в основную сеть — на этом узле"
+say "10. скрипт выкладки в основную сеть — на этом узле"
 # Тот же deploy_agents.py, что пойдёт в axiome-3, с ключом alice: проверяет
 # подпись cosmpy на axmd 2.3.0, загрузку пяти кодов и связку контрактов.
 for i in $(seq 1 30); do curl -sf http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/node_info >/dev/null && break; sleep 1; done
@@ -363,6 +336,33 @@ DAG=$(send wasm execute "$DF" '{"create_account":{"daily_limit":"1000","token_ur
 [ "$(smart "$(jq -r .collection /tmp/deployed.json)" "{\"owner_of\":{\"token_id\":\"$DAG\"}}" | jq -r .owner)" = "$BOB" ] || fail "фабрика из скрипта не выпустила NFT"
 [ "$(smart "$DM" '{"config":{}}' | jq -r .fee_collector)" = "$JOE" ] || fail "казна рынка не та"
 ok "скрипт выложил 5 кодов и 4 контракта, фабрика выпускает NFT, казна на месте"
+
+say "11. доменная зона .axm"
+ZINIT=$(jq -cn --arg a "$ALICE" --arg t "$JOE" '{admin:$a, zone:"axm", denom:"uaxm", treasury:$t,
+  prices:{short:"100000000", four:"10000000", base:"1000000"}, grace_seconds:2592000, max_years:10}')
+ZONE=$(send wasm instantiate "$ZONE_CODE" "$ZINIT" --label domain-zone --no-admin --from alice | attr instantiate _contract_address)
+[ -n "$ZONE" ] && [ "$ZONE" != "null" ] || fail "зона не создана"
+[ "$(smart "$ZONE" '{"price":{"name":"agent","years":2}}' | jq -r .amount)" = "2000000" ] || fail "цена"
+T0=$(balance "$JOE")
+refused "регистрация без оплаты" wasm execute "$ZONE" '{"register":{"name":"agent","years":1}}' --from alice
+send wasm execute "$ZONE" '{"register":{"name":"agent","years":1,"records":{"endpoint":{"host":"example.org","path":"/vi-agent/v1"}}}}' --amount 1000000uaxm --from alice >/dev/null
+[ "$(balance "$JOE")" = "$((T0 + 1000000))" ] || fail "оплата не дошла до казны"
+R=$(smart "$ZONE" '{"resolve":{"name":"agent.axm"}}')
+[ "$(echo "$R" | jq -r .address)" = "$ALICE" ] || fail "resolve: $R"
+ok "agent.axm → $(echo "$R" | jq -c .endpoint), оплата 1 AXM в казне"
+refused "повторная регистрация" wasm execute "$ZONE" '{"register":{"name":"agent","years":1}}' --amount 1000000uaxm --from bob
+send wasm execute "$ZONE" "{\"set_subdomain\":{\"parent\":\"agent\",\"label\":\"bot1\",\"owner\":\"$ANN\"}}" --from alice >/dev/null
+[ "$(smart "$ZONE" '{"resolve":{"name":"bot1.agent.axm"}}' | jq -r .owner)" = "$ANN" ] || fail "поддомен"
+send wasm execute "$ZONE" '{"set_primary":{"name":"agent"}}' --from alice >/dev/null
+[ "$(smart "$ZONE" "{\"primary\":{\"address\":\"$ALICE\"}}" | jq -r .)" = "agent.axm" ] || fail "обратный поиск"
+ok "поддомен bot1.agent.axm и обратный поиск alice → agent.axm"
+send wasm execute "$ZONE" "{\"approve\":{\"spender\":\"$BOB\",\"token_id\":\"agent\"}}" --from alice >/dev/null
+send wasm execute "$ZONE" "{\"transfer_nft\":{\"recipient\":\"$BOB\",\"token_id\":\"agent\"}}" --from bob >/dev/null
+[ "$(smart "$ZONE" '{"owner_of":{"token_id":"agent"}}' | jq -r .owner)" = "$BOB" ] || fail "CW721 передача"
+[ "$(smart "$ZONE" '{"resolve":{"name":"bot1.agent"}}')" = "null" ] || fail "поддомены продавца остались"
+[ "$(smart "$ZONE" "{\"primary\":{\"address\":\"$ALICE\"}}")" = "null" ] || fail "обратный поиск продавца остался"
+refused "продавец меняет записи" wasm execute "$ZONE" '{"set_records":{"name":"agent","records":{"endpoint":{"host":"evil.org","path":"/"}}}}' --from alice
+ok "продажа через approve + transfer_nft: записи продавца сброшены, поддомены сняты"
 
 say "ИТОГ"
 echo "все проверки на axmd $V прошли"

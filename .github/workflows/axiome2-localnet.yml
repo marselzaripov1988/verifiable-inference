@@ -55,10 +55,10 @@ jobs:
           cp protocol/agent-account/target/wasm32-unknown-unknown/release/agent_account.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/name-service/target/wasm32-unknown-unknown/release/name_service.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/agent-factory/target/wasm32-unknown-unknown/release/agent_factory.wasm "$RUNNER_TEMP/wasm/"
-          cp protocol/domain-zone/target/wasm32-unknown-unknown/release/domain_zone.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/agent-collection/target/wasm32-unknown-unknown/release/agent_collection.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/agent-market/target/wasm32-unknown-unknown/release/agent_market.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/agent-league/target/wasm32-unknown-unknown/release/agent_league.wasm "$RUNNER_TEMP/wasm/"
+          cp protocol/domain-zone/target/wasm32-unknown-unknown/release/domain_zone.wasm "$RUNNER_TEMP/wasm/"
           cp protocol/contract/deploy/instantiate-test.json "$RUNNER_TEMP/wasm/"
           ls -la "$RUNNER_TEMP/wasm"
 
