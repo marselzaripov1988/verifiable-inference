@@ -21,6 +21,7 @@
 рядом с vecher.json. Настройки — раздел "budilnik" в vecher.json.
 """
 
+import gzip
 import json
 import os
 import subprocess
@@ -51,13 +52,16 @@ DEFAULTS = {
 
 
 def low_wallets(conf, s, balance=None):
-    """Кошельки с остатком меньше min_start_axm: [(имя, AXM)]. Не
-    прочитан — не мешает запуску (сбой LCD не повод стоять)."""
+    """Кошельки с остатком меньше min_start_axm: [(имя, AXM)]. Остаток
+    не прочитан — тоже не запускать (AXM = None): 18.12 сбой чтения
+    пропустил запуск при 0,27 AXM у node2, узел не смог платить газ, и
+    вопрос модели не получил ответа, а аренда ушла."""
     out = []
     for name, addr in (s["wallets"] or {}).items():
         try:
             axm = (balance or balance_uaxm)(conf, addr) / 1e6
         except Exception:  # noqa: BLE001
+            out.append((name, None))
             continue
         if axm < float(s["min_start_axm"]):
             out.append((name, axm))
@@ -67,8 +71,13 @@ def low_wallets(conf, s, balance=None):
 def balance_uaxm(conf, address):
     url = (f"{conf['rest'].rstrip('/')}/cosmos/bank/v1beta1/balances/"
            f"{address}/by_denom?denom=uaxm")
-    with vecher.urllib.request.urlopen(url, timeout=20) as r:
-        return int(json.loads(r.read())["balance"]["amount"])
+    req = vecher.urllib.request.Request(url, headers={
+        "Accept-Encoding": "identity"})
+    with vecher.urllib.request.urlopen(req, timeout=20) as r:
+        raw = r.read()
+    if raw[:2] == b"\x1f\x8b":            # публичный LCD сжимает без спроса
+        raw = gzip.decompress(raw)
+    return int(json.loads(raw)["balance"]["amount"])
 
 
 def check_wallets(conf, s, st, now, force=False, balance=balance_uaxm,
@@ -190,7 +199,8 @@ def limit_reason(s, starts, now, pairs, conf=None):
                        f"запуска — предел {s['max_per_day']}")
     low = low_wallets(conf, s) if conf is not None else []
     if low:
-        who = ", ".join(f"{n} {a:.2f}" for n, a in low)
+        who = ", ".join(f"{n} {a:.2f}" if a is not None
+                        else f"{n} не прочитан" for n, a in low)
         return "low", (f"сигнал ({pairs}), но мало AXM на газ ({who}; нужно "
                        f"от {s['min_start_axm']}) — узлы не поднимаю, "
                        "пополните кошельки")
