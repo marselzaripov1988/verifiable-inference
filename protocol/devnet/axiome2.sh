@@ -11,14 +11,18 @@
 #   * аккаунт агента вызывает реестр со своего баланса (вложенный вызов с
 #     монетами), передача NFT отзывает рабочий ключ;
 #   * политика торговли хранится и читается на цепочке;
-#   * реестр имён: регистрация, передача, отказ прежнему владельцу.
+#   * реестр имён: регистрация, передача, отказ прежнему владельцу;
+#   * агент как NFT: фабрика выпускает NFT, одобрение и лот замораживают
+#     сейф, покупка на рынке за AXM с комиссией, опыт уходит с агентом;
+#   * рейтинг читает послужные списки сейфов, турнир проходит весь цикл.
 #
 # У каждого шага положительный признак. Отсутствие ошибки признаком не
 # считается.
 #
 # Нужны: axmd 2.3.0 и libwasmvm 2.3.7 в системе, jq, клон axm-node в
 # $AXM_NODE, wasm-файлы в $WASM_DIR (inference_registry.wasm,
-# agent_account.wasm, agent_factory.wasm, name_service.wasm, domain_zone.wasm).
+# agent_account.wasm, agent_factory.wasm, name_service.wasm, domain_zone.wasm,
+# agent_collection.wasm, agent_market.wasm, agent_league.wasm).
 set -euo pipefail
 
 AXM_NODE=${AXM_NODE:?путь к клону axm-node}
@@ -85,6 +89,8 @@ say "1. сеть"
 bash "$AXM_NODE/scripts/init-testchain.sh" > /tmp/init.log 2>&1 || { tail -30 /tmp/init.log; fail "генезис не собрался"; }
 axmd genesis validate-genesis > /tmp/validate.log 2>&1 || { tail -20 /tmp/validate.log; fail "генезис не прошёл проверку"; }
 sed -i 's/^timeout_commit = .*/timeout_commit = "1s"/' ~/.axmd/config/config.toml
+# REST для шага 10 (скрипт выкладки ходит через LCD, как в основной сети).
+sed -i '/^\[api\]/,/^\[/ s/^enable = .*/enable = true/' ~/.axmd/config/app.toml
 axmd start --minimum-gas-prices 0uaxm > /tmp/node.log 2>&1 &
 NODE=$!
 trap 'kill $NODE 2>/dev/null || true' EXIT
@@ -243,6 +249,120 @@ send wasm execute "$ZONE" "{\"transfer_nft\":{\"recipient\":\"$BOB\",\"token_id\
 [ "$(smart "$ZONE" "{\"primary\":{\"address\":\"$ALICE\"}}")" = "null" ] || fail "обратный поиск продавца остался"
 refused "продавец меняет записи" wasm execute "$ZONE" '{"set_records":{"name":"agent","records":{"endpoint":{"host":"evil.org","path":"/"}}}}' --from alice
 ok "продажа через approve + transfer_nft: записи продавца сброшены, поддомены сняты"
+
+say "9. NFT-агент: коллекция, фабрика с выпуском NFT, рынок"
+COL_CODE=$(store agent_collection.wasm); ok "коллекция агентов: code_id $COL_CODE"
+MKT_CODE=$(store agent_market.wasm);     ok "рынок агентов: code_id $MKT_CODE"
+FAC2=$(send wasm instantiate "$FAC_CODE" "{\"account_code_id\":$ACC_CODE,\"registry\":\"$REG\"}" --label agent-factory-v2 --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$FAC2" ] && [ "$FAC2" != "null" ] || fail "фабрика v2 не создана"
+COL=$(send wasm instantiate "$COL_CODE" "{\"name\":\"Axiome SPOT agents\",\"symbol\":\"AGENT\",\"minter\":\"$FAC2\"}" --label agents --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$COL" ] && [ "$COL" != "null" ] || fail "коллекция не создана"
+send wasm execute "$FAC2" "{\"update_config\":{\"collection\":\"$COL\"}}" --from alice >/dev/null
+MKT=$(send wasm instantiate "$MKT_CODE" "{\"collection\":\"$COL\",\"fee_bps\":200,\"fee_collector\":\"$ALICE\",\"cw20_tokens\":[]}" --label agent-market --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$MKT" ] && [ "$MKT" != "null" ] || fail "рынок не создан"
+ok "коллекция $COL (выпускает только фабрика $FAC2), рынок $MKT с комиссией 2%"
+
+AG=$(send wasm execute "$FAC2" '{"create_account":{"daily_limit":"5000000","token_uri":"https://example.org/agent.json"}}' --amount 3000000uaxm --from bob | attr instantiate _contract_address)
+[ -n "$AG" ] && [ "$AG" != "null" ] || fail "фабрика v2 не создала агента"
+[ "$(smart "$COL" "{\"owner_of\":{\"token_id\":\"$AG\"}}" | jq -r .owner)" = "$BOB" ] || fail "NFT агента не у bob"
+[ "$(smart "$COL" "{\"nft_info\":{\"token_id\":\"$AG\"}}" | jq -r .token_uri)" = "https://example.org/agent.json" ] || fail "token_uri не сохранился"
+[ "$(balance "$AG")" = "3000000" ] || fail "3 AXM не дошли до сейфа агента"
+ok "bob одним execute создал агента $AG с 3 AXM и получил его NFT (token_id = адрес сейфа)"
+
+send wasm execute "$AG" '{"set_profile":{"name":"spot-arb-1","strategy_version":"1.0","strategy_hash":"'"$HASH"'"}}' --from bob >/dev/null
+EXP=$(( $(date +%s) + 3600 ))
+send wasm execute "$AG" "{\"set_runtime\":{\"address\":\"$ANN\",\"expires_at\":$EXP}}" --from bob >/dev/null
+send wasm execute "$AG" '{"update_memory":{"uri":"https://example.org/memory/1","hash":"'"$HASH"'"}}' --from ann >/dev/null
+PR=$(smart "$AG" '{"profile":{}}')
+[ "$(echo "$PR" | jq -r .name)" = "spot-arb-1" ] || fail "профиль: $PR"
+[ "$(echo "$PR" | jq -r .memory_generation)" = "1" ] || fail "память не записана: $PR"
+TR=$(smart "$AG" '{"track_record":{}}')
+[ "$(echo "$TR" | jq -r .total.trades)" = "0" ] || fail "послужной список: $TR"
+ok "профиль, память (поколение 1) и послужной список читаются с цепочки"
+refused "сжечь NFT агента" wasm execute "$COL" "{\"burn\":{\"token_id\":\"$AG\"}}" --from bob
+refused "передать агента мимо коллекции" wasm execute "$AG" "{\"transfer_nft\":{\"recipient\":\"$JOE\",\"token_id\":\"1\"}}" --from bob
+
+# Одобрение чужому рынку замораживает сейф: продавец не выведет деньги
+# из агента, которого уже можно купить.
+send wasm execute "$COL" "{\"approve\":{\"spender\":\"$JOE\",\"token_id\":\"$AG\"}}" --from bob >/dev/null
+refused "вывод из сейфа, пока агент одобрен к продаже" wasm execute "$AG" '{"withdraw":{"amount":"1"}}' --from bob
+send wasm execute "$COL" "{\"revoke\":{\"spender\":\"$JOE\",\"token_id\":\"$AG\"}}" --from bob >/dev/null
+send wasm execute "$AG" '{"withdraw":{"amount":"1000000"}}' --from bob >/dev/null
+[ "$(balance "$AG")" = "2000000" ] || fail "после отзыва одобрения вывод не прошёл"
+ok "одобрение заморозило сейф, отзыв разморозил"
+
+LIST=$(echo -n "{\"list\":{\"price\":\"1000000\",\"denom\":\"uaxm\"}}" | base64 -w0)
+send wasm execute "$COL" "{\"send_nft\":{\"contract\":\"$MKT\",\"token_id\":\"$AG\",\"msg\":\"$LIST\"}}" --from bob >/dev/null
+[ "$(smart "$COL" "{\"owner_of\":{\"token_id\":\"$AG\"}}" | jq -r .owner)" = "$MKT" ] || fail "NFT не на рынке"
+[ "$(smart "$MKT" "{\"listing\":{\"token_id\":\"$AG\"}}" | jq -r .seller)" = "$BOB" ] || fail "лот не найден"
+ok "агент выставлен за 1 AXM, NFT на хранении у рынка"
+refused "продавец выводит из выставленного агента" wasm execute "$AG" '{"withdraw":{"amount":"1"}}' --from bob
+refused "прежний рабочий ключ пишет память" wasm execute "$AG" '{"update_memory":{"uri":"https://example.org/memory/2","hash":"'"$HASH"'"}}' --from ann
+refused "покупка с неверной суммой" wasm execute "$MKT" "{\"buy\":{\"token_id\":\"$AG\"}}" --amount 999999uaxm --from joe
+
+B_BOB=$(balance "$BOB"); B_ALICE=$(balance "$ALICE")
+send wasm execute "$MKT" "{\"buy\":{\"token_id\":\"$AG\"}}" --amount 1000000uaxm --from joe >/dev/null
+[ "$(smart "$COL" "{\"owner_of\":{\"token_id\":\"$AG\"}}" | jq -r .owner)" = "$JOE" ] || fail "NFT не перешёл к joe"
+[ "$(smart "$MKT" "{\"listing\":{\"token_id\":\"$AG\"}}")" = "null" ] || fail "лот не закрылся"
+[ "$(balance "$BOB")" = "$((B_BOB + 980000))" ] || fail "продавец получил не 98%: $(balance "$BOB") против $B_BOB"
+[ "$(balance "$ALICE")" = "$((B_ALICE + 20000))" ] || fail "комиссия 2% не дошла"
+ok "joe купил агента: bob получил 980 000 uaxm, комиссия 20 000 uaxm"
+
+[ "$(smart "$AG" '{"profile":{}}' | jq -r .name)" = "spot-arb-1" ] || fail "профиль не перешёл с агентом"
+refused "прежний владелец выводит" wasm execute "$AG" '{"withdraw":{"amount":"1"}}' --from bob
+send wasm execute "$AG" '{"withdraw":{"amount":"500000"}}' --from joe >/dev/null
+[ "$(balance "$AG")" = "1500000" ] || fail "новый владелец не вывел"
+ok "новый владелец распоряжается сейфом, имя и опыт агента остались при нём"
+
+say "10. рейтинг и турнир агентов"
+LEA_CODE=$(store agent_league.wasm); ok "рейтинг и турниры: code_id $LEA_CODE"
+POOL=$REG  # официальный пул: здесь проверяется только устройство, сделок нет
+LEA=$(send wasm instantiate "$LEA_CODE" "{\"collection\":\"$COL\",\"pools\":[\"$POOL\"],\"confidence_trades\":10,\"treasury\":\"$ALICE\"}" --label agent-league --admin "$ALICE" --from alice | attr instantiate _contract_address)
+[ -n "$LEA" ] && [ "$LEA" != "null" ] || fail "контракт рейтинга не создан"
+AG2=$(send wasm execute "$FAC2" '{"create_account":{"daily_limit":"5000000","token_uri":"https://example.org/agent2.json"}}' --from bob | attr instantiate _contract_address)
+[ -n "$AG2" ] && [ "$AG2" != "null" ] || fail "второй агент не создан"
+send wasm execute "$LEA" "{\"refresh\":{\"agents\":[\"$AG\",\"$AG2\"]}}" --from ann >/dev/null
+RT=$(smart "$LEA" "{\"rating\":{\"agent\":\"$AG\"}}")
+[ "$(echo "$RT" | jq -r .stats.trades)" = "0" ] && [ "$(echo "$RT" | jq -r .score)" = "0" ] || fail "рейтинг: $RT"
+[ "$(smart "$LEA" '{"leaderboard":{}}' | jq -r 'length')" = "2" ] || fail "в таблице не два агента"
+refused "в рейтинг адрес не из коллекции" wasm execute "$LEA" "{\"refresh\":{\"agents\":[\"$ACC\"]}}" --from ann
+ok "рейтинг прочитал послужные списки настоящих сейфов"
+
+NOW=$(date +%s); ST=$((NOW + 20)); EN=$((ST + 30))
+TID=$(send wasm execute "$LEA" "{\"create_tournament\":{\"name\":\"Кубок SPOT\",\"starts_at\":$ST,\"ends_at\":$EN,\"entry_fee\":\"100000\",\"min_trades\":1,\"max_participants\":10,\"prizes_bps\":[7000,3000]}}" --from alice | attr wasm tournament_id)
+[ -n "$TID" ] && [ "$TID" != "null" ] || fail "турнир не создан"
+refused "записать чужого агента" wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG2\"}}" --amount 100000uaxm --from joe
+send wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG\"}}" --amount 100000uaxm --from joe >/dev/null
+send wasm execute "$LEA" "{\"join\":{\"tournament_id\":$TID,\"agent\":\"$AG2\"}}" --amount 100000uaxm --from bob >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .pot)" = "200000" ] || fail "фонд не 200 000"
+ok "турнир $TID: joe и bob записали агентов, фонд 200 000 uaxm"
+while [ "$(date +%s)" -le "$((ST + 3))" ]; do sleep 1; done
+send wasm execute "$LEA" "{\"start\":{\"tournament_id\":$TID}}" --from ann >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .phase)" = "running" ] || fail "турнир не стартовал"
+while [ "$(date +%s)" -le "$((EN + 3))" ]; do sleep 1; done
+B_JOE=$(balance "$JOE"); B_BOB=$(balance "$BOB")
+send wasm execute "$LEA" "{\"finish\":{\"tournament_id\":$TID}}" --from ann >/dev/null
+[ "$(smart "$LEA" "{\"tournament\":{\"tournament_id\":$TID}}" | jq -r .phase)" = "finished" ] || fail "турнир не завершён"
+[ "$(balance "$JOE")" = "$((B_JOE + 100000))" ] && [ "$(balance "$BOB")" = "$((B_BOB + 100000))" ] || fail "взносы не вернулись"
+[ "$(balance "$LEA")" = "0" ] || fail "на контракте остались деньги"
+ok "без сделок никто не прошёл минимум: взносы вернулись, на контракте ноль"
+
+say "11. скрипт выкладки в основную сеть — на этом узле"
+# Тот же deploy_agents.py, что пойдёт в axiome-3, с ключом alice: проверяет
+# подпись cosmpy на axmd 2.3.0, загрузку пяти кодов и связку контрактов.
+for i in $(seq 1 30); do curl -sf http://127.0.0.1:1317/cosmos/base/tendermint/v1beta1/node_info >/dev/null && break; sleep 1; done
+umask 077
+printf 'privkey_hex=%s\n' "$(axmd keys export alice --unarmored-hex --unsafe -y --keyring-backend test 2>/dev/null | tail -1)" > /tmp/alice.key
+python3 "$(dirname "$0")/../agent-league/deploy/deploy_agents.py" --key-file /tmp/alice.key --wasm-dir "$WASM_DIR" \
+  --lcd http://127.0.0.1:1317 --chain-id "$CH" --gas-price 1 --admin "$ALICE" --treasury "$JOE" \
+  --bartr "$NS" --registry "$REG" --pools "$POOL" --state /tmp/deployed.json || fail "скрипт выкладки упал"
+rm -f /tmp/alice.key
+[ "$(jq -r .checked /tmp/deployed.json)" = "true" ] || fail "скрипт не дошёл до проверок"
+DF=$(jq -r .factory /tmp/deployed.json); DM=$(jq -r .market /tmp/deployed.json)
+DAG=$(send wasm execute "$DF" '{"create_account":{"daily_limit":"1000","token_uri":"https://example.org/a.json"}}' --from bob | attr instantiate _contract_address)
+[ "$(smart "$(jq -r .collection /tmp/deployed.json)" "{\"owner_of\":{\"token_id\":\"$DAG\"}}" | jq -r .owner)" = "$BOB" ] || fail "фабрика из скрипта не выпустила NFT"
+[ "$(smart "$DM" '{"config":{}}' | jq -r .fee_collector)" = "$JOE" ] || fail "казна рынка не та"
+ok "скрипт выложил 5 кодов и 4 контракта, фабрика выпускает NFT, казна на месте"
 
 say "ИТОГ"
 echo "все проверки на axmd $V прошли"

@@ -1,0 +1,8 @@
+[Unit]
+Description=Суточное обновление рейтинга агентов (agent-league refresh)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/vi/protocol/agent-league/deploy
+ExecStart=/usr/bin/python3 refresh_league.py --key-file /run/secrets/league.key

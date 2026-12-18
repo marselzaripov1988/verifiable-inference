@@ -39,3 +39,6 @@ protocol/agent-account/target/
 protocol/name-service/target/
 protocol/agent-factory/target/
 protocol/domain-zone/target/
+protocol/agent-collection/target/
+protocol/agent-market/target/
+protocol/agent-league/target/
