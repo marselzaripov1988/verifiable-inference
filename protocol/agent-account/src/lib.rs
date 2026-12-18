@@ -379,6 +379,16 @@ fn submit_job(
         .add_attribute("total", total))
 }
 
+/// Обновление кода сейфа (нужен admin контракта). Состояние совместимо:
+/// новые записи (маршрут, коды пулов) появляются пустыми.
+#[entry_point]
+pub fn migrate(deps: DepsMut, _env: Env, _msg: cosmwasm_std::Empty) -> StdResult<Response> {
+    let account = STATE.load(deps.storage)?;
+    Ok(Response::new()
+        .add_attribute("action", "migrate")
+        .add_attribute("owner", account.owner))
+}
+
 #[entry_point]
 pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> StdResult<Binary> {
     let account = STATE.load(deps.storage)?;

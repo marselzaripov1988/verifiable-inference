@@ -286,6 +286,14 @@ fn creator_can_name_another_owner() {
     assert!(legacy.owner.is_none());
 }
 
+#[test]
+fn migrate_keeps_state() {
+    let mut deps = mock_dependencies();
+    setup(deps.as_mut());
+    let res = migrate(deps.as_mut(), mock_env(), cosmwasm_std::Empty {}).unwrap();
+    assert_eq!(res.attributes[1].value, "alice");
+}
+
 mod spot {
     use super::*;
     use crate::trade::{AssetInput, Execute as Trade, Side};
