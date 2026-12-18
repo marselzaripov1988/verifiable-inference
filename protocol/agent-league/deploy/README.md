@@ -57,3 +57,15 @@ jq -c '[.official[].pool]' pools-axiome3.json   # → pools для agent-league
 AXM на газ, прав у него нет. На сервере: файл ключа в
 `/run/secrets/league.key`, `league-refresh.service` и `league-refresh.timer`
 в `/etc/systemd/system/`, затем `systemctl enable --now league-refresh.timer`.
+
+## Проверка на основной сети пройдена, 18 декабря 2026
+
+Первый агент: `axm1xyus9mq0gugegw739q4af7cx2kzrn8fyjnah2wlxlpg2dhkcq5jq05h9cp`.
+Шесть шагов прошли с `code 0` (create_account `86D1B660…`, свопы
+`A91D1EB7…` и `E9171731…`). `track_record`: 2 сделки, оборот 744 036 uaxm,
+PnL −5 963 uaxm (комиссия пула AXM/BARTR на круге). `refresh` лиги дал
+score −3 974, клиентский расчёт «Кубика» совпал до единицы.
+
+Газ в axiome-3: `refresh` на одного агента 398 321 (≈0,44 AXM при 1,1
+uaxm), `set_pair` ≈250 тыс., своп 635–825 тыс., `create_account` ≈421 тыс.
+Сеть берёт плату за весь лимит газа; сделка входит в блок за 3–10 минут.
