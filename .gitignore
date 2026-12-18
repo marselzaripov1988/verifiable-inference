@@ -38,3 +38,4 @@ protocol/devnet/.stand*/
 protocol/agent-account/target/
 protocol/name-service/target/
 protocol/agent-factory/target/
+protocol/domain-zone/target/
