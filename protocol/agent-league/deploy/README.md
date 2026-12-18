@@ -39,3 +39,21 @@ jq -c '[.official[].pool]' pools-axiome3.json   # → pools для agent-league
 рейтинг 33 пула и та же казна. Выкладка стоила около 19 AXM газа: cosmpy
 ставит лимит в 1,65 раза выше расхода, а сеть берёт плату за весь лимит.
 Состояние скрипта — `deployed-axiome3.json`.
+
+## Проверка на основной сети (делает «Кубик», небольшие суммы)
+
+1. `create_account` у фабрики с 2 AXM и `token_uri`: сейф получает 2 AXM, создатель — NFT с `token_id` = адрес сейфа.
+2. В сейфе `set_pair` для AXM/BARTR (`orders` — контракт кода 394, в конце `label` адрес пула).
+3. `set_limit` на `{"native":"uaxm"}`, например 1 AXM на сделку.
+4. `set_limit` на `{"cw20":"BARTR"}` с запасом: сейф требует предел на тот актив, который тратит, без него своп обратно упадёт с `asset has no trading limit`.
+5. Своп 0,5 AXM в BARTR (`input: token1`), затем половину BARTR обратно (`input: token2`).
+6. `{"track_record":{}}`: 2 сделки, оборот и реализованный PnL. Заодно замерить газ `refresh` лиги на одного агента.
+
+## Рейтинг в сети: раз в сутки
+
+Таблицу в приложении «Кубик» считает сам из `track_record` по формуле лиги,
+бесплатно. В сети `refresh` раз в сутки делает `refresh_league.py`: только
+агенты, у которых выросло число сделок, пачками по 50. Ключ — любой адрес с
+AXM на газ, прав у него нет. На сервере: файл ключа в
+`/run/secrets/league.key`, `league-refresh.service` и `league-refresh.timer`
+в `/etc/systemd/system/`, затем `systemctl enable --now league-refresh.timer`.
