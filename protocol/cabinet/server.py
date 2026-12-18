@@ -151,19 +151,23 @@ def tg_user(init_data, bot_token, now=None, max_age=86400):
 
 # --- сделки -----------------------------------------------------------------
 
-def axiomesign(contract, msg, memo="", chain_id=CHAIN_ID):
+def axiomesign(contract, msg, memo="", chain_id=CHAIN_ID, funds=None):
     """Строка Axiome Connect: исполнить `msg` у `contract`. Формат тот же,
-    что у оплаты в боте (`bot.pay_link`)."""
+    что у оплаты в боте (`bot.pay_link`). `funds` — монеты к вызову
+    ([{"denom", "amount"}]), например оплата имени в зоне .axm."""
     body = {"type": "cosmwasm_execute", "network": chain_id,
-            "contract_addr": contract, "funds": [], "msg": msg,
+            "contract_addr": contract, "funds": list(funds or []), "msg": msg,
             "memo": memo}
     raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
     return "axiomesign://" + base64.b64encode(raw.encode()).decode()
 
 
-def axmd_line(contract, msg, frm="$KEY"):
+def axmd_line(contract, msg, frm="$KEY", funds=None):
     j = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
-    return (f"axmd tx wasm execute {contract} '{j}' --from {frm} "
+    amount = ",".join(f"{c['amount']}{c['denom']}" for c in funds or [])
+    if amount:
+        amount = f"--amount {amount} "
+    return (f"axmd tx wasm execute {contract} '{j}' {amount}--from {frm} "
             f"--chain-id {CHAIN_ID} --node {RPC} --gas auto "
             f"--gas-adjustment 1.3 --gas-prices 1uaxm -y")
 
@@ -253,10 +257,11 @@ def action(params, registry, kind, args):
 
 def render_action(a):
     """Дополнить действие строкой и командой из (contract, msg)."""
-    out = {k: v for k, v in a.items() if k not in ("contract", "msg")}
+    out = {k: v for k, v in a.items() if k not in ("contract", "msg", "funds")}
     if "msg" in a:
-        out["axiomesign"] = axiomesign(a["contract"], a["msg"])
-        out["axmd"] = axmd_line(a["contract"], a["msg"])
+        out["axiomesign"] = axiomesign(a["contract"], a["msg"],
+                                       funds=a.get("funds"))
+        out["axmd"] = axmd_line(a["contract"], a["msg"], funds=a.get("funds"))
     return out
 
 
@@ -401,7 +406,8 @@ class Store:
 
 class Cabinet:
     def __init__(self, rest, registries, store, chainmod=chain,
-                 ping=reachable, max_nodes=20):
+                 ping=reachable, max_nodes=20, names=None):
+        self.names = names  # names.Names — экран «Имена», если задана зона
         self.rest, self.registries = rest, list(registries)
         self.store, self.chain, self.ping = store, chainmod, ping
         self.max_nodes = max_nodes
@@ -581,9 +587,29 @@ def make_handler(cab, bot_token, dev=False):
                 if not valid_address(m.group(1)):
                     return self._send(400, {"error": "адрес с ошибкой"})
                 return self._send(200, cab.node(m.group(1)))
+            if path.startswith("/api/names/"):
+                return self._names(method, path, qs)
             if method == "GET" and path == "/api/action":
                 return self._send(200, cab.action(qs.get("registry"),
                                                   qs.get("kind"), qs))
+            return self._send(404, {"error": "нет такого пути"})
+
+        def _names(self, method, path, qs):
+            n = cab.names
+            if n is None:
+                return self._send(404, {"error": "зона имён не подключена"})
+            if method != "GET":
+                return self._send(404, {"error": "нет такого пути"})
+            if path == "/api/names/info":
+                return self._send(200, n.info())
+            if path == "/api/names/lookup":
+                return self._send(200, n.lookup(qs.get("name")))
+            m = re.fullmatch(r"/api/names/of/([a-z0-9]+)", path)
+            if m:
+                return self._send(200, n.of(m.group(1)))
+            if path == "/api/names/action":
+                return self._send(200, render_action(
+                    n.action(qs.get("kind"), qs)))
             return self._send(404, {"error": "нет такого пути"})
 
         def _safe(self, method):
@@ -631,7 +657,12 @@ def main():
         raise SystemExit(f"ОТКАЗ: в REGISTRIES адреса с ошибкой: {bad}")
     store = Store(os.environ.get("DB", "./cabinet.sqlite"),
                   os.environ.get("BOT_DB") or None)
-    cab = Cabinet(rest, regs, store)
+    import names  # noqa: E402 — names импортирует этот модуль
+    zone = os.environ.get("ZONE", names.ZONE).strip()
+    if zone and not valid_address(zone):
+        raise SystemExit(f"ОТКАЗ: в ZONE адрес с ошибкой: {zone}")
+    cab = Cabinet(rest, regs, store,
+                  names=names.Names(rest, zone) if zone else None)
     for info in cab.registries_info():
         print(f"реестр {info['contract'][:16]}…: "
               f"{info.get('card', info.get('error'))}", file=sys.stderr)
