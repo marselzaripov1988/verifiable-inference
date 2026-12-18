@@ -438,6 +438,21 @@ def main():
           and trader.gate_open(None, 0, 1))
     lcd.rate = 2.0
 
+    # --- крупный лот: наценка не ниже min_markup_bps, и не больше, чем в сейфе
+    c7 = cfg(tempfile.mkdtemp(), options=True, max_trade="5000000000",
+             min_markup_bps=500)
+    t7 = trader.Trader(c7, lcd=FakeLcd(), model=FakeModel({"action": "hold"}),
+                       clock=lambda: 86400 * 40)
+    p7 = t7.pairs[0]
+    o7 = trader.trade_options([p7], {p7["name"]: {"out2": 2_000_000}}, {},
+                              86400 * 40, c7, t7.orders)
+    check("наценка не ниже 5 %",
+          o7 and all(float(o["price_pct"]) >= 5 for o in o7), o7)
+    check("варианты 5 000 и 2 500 AXM",
+          [o["size"] for o in o7] == ["5000", "2500"], o7)
+    check("в сейфе 5 AXM — лоты 5 000/2 500 не предлагаются",
+          t7.feasible(o7, 86400 * 40) == [], t7.feasible(o7, 86400 * 40))
+
     # --- дневной предел сейфа исчерпан: ни сигнала, ни вопроса
     tmp6 = tempfile.mkdtemp()
     sig6 = os.path.join(tmp6, "signal.json")
