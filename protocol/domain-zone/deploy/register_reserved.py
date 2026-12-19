@@ -12,6 +12,7 @@ keygen.py (строка privkey_hex) и нигде не печатается. Д
 """
 
 import argparse
+import datetime
 import json
 import os
 import sys
@@ -84,7 +85,8 @@ def main():
     print("сделка:", tx.tx_hash)
     r = zone.query({"resolve": {"name": a.name}})
     assert r and r["owner"] == owner, r
-    print(f"готово: {r['name']} → владелец {r['owner']}, до {r['expires']}")
+    until = datetime.datetime.fromtimestamp(int(r["expires"]) // 10**9, datetime.timezone.utc)
+    print(f"готово: {r['name']} → владелец {r['owner']}, до {until:%Y-%m-%d %H:%M} UTC")
 
 
 if __name__ == "__main__":
