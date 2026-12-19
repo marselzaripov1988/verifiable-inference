@@ -1,0 +1,14 @@
+[Unit]
+Description=Лента торговли агента в Telegram-канал
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/vi-tg.env
+Environment=FEED_STATE=/var/lib/vi-feed/state.json
+ExecStart=/usr/bin/python3 /opt/vi-feed/feed.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
