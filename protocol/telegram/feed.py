@@ -19,7 +19,8 @@
     FEED_INTERVAL=30                 как часто смотреть журналы, с
     FEED_FROM_START=0                1 — опубликовать и старые записи
     FEED_VERBOSE=0                   1 — ещё отказы и ошибки (для внутреннего канала)
-    FEED_TX_URL=                     ссылка на сделку, {tx} подставится
+    FEED_TX_URL=https://axiomechain.org/transactions/{tx}   ссылка на сделку
+                                     (по умолчанию — обозреватель Axiome)
 
 Запуск:
 
@@ -43,6 +44,8 @@ import urllib.request
 log = logging.getLogger("feed")
 
 AXM = 1_000_000
+TG_LIMIT = 4000          # Telegram режет на 4096 символах
+TX_URL = "https://axiomechain.org/transactions/{tx}"
 
 
 def axm(v, digits=2):
@@ -62,11 +65,19 @@ def signed(v):
     return ("+" if n >= 0 else "−") + axm(abs(n))
 
 
+def tx_url(h):
+    url = os.environ.get("FEED_TX_URL")
+    url = TX_URL if url is None else url
+    return url.format(tx=h) if url else h
+
+
 def tx_link(h):
-    url = os.environ.get("FEED_TX_URL") or ""
-    if not h:
-        return ""
-    return f"\nСделка: {url.format(tx=h)}" if url else f"\nСделка: {h}"
+    return f"\nСделка: {tx_url(h)}" if h else ""
+
+
+def sym2(pair):
+    p = str(pair or "")
+    return p.split("/", 1)[1] if "/" in p else "токена"
 
 
 def job_of(rec):
@@ -74,7 +85,9 @@ def job_of(rec):
         (rec.get("decision") or {}).get("verification") or {}
     job = v.get("job_id") or v.get("job") if isinstance(v, dict) else None
     if job:
-        return f"\n✅ Ответ модели проверен узлами: задание №{job}"
+        h = v.get("txhash") if isinstance(v, dict) else None
+        return (f"\n✅ Ответ модели проверен узлами: задание №{job}"
+                + (f" — {tx_url(h)}" if h else ""))
     return ""
 
 
@@ -87,14 +100,13 @@ def fmt_trader(rec, verbose=False):
         act = d.get("action")
         why = (d.get("reason") or "").strip()
         if act == "hold":
-            return (f"🤔 Агент решил ждать.{(' ' + why) if why else ''}"
-                    + job_of(rec))
+            return None     # «ждать» и «модель недоступна» — не в канал
         if act == "place":
             size = d.get("size") or ""
             pct = d.get("price_pct")
             return (f"🧠 Агент решил: продать {size} AXM в паре "
                     f"{d.get('pair', '')}"
-                    + (f" на {pct} % дороже рынка" if pct else
+                    + (f" на {pct}% дороже рынка" if pct else
                        " дороже рынка") + "."
                     + (f"\nПочему: {why}" if why else "") + job_of(rec))
         if act == "cancel":
@@ -114,13 +126,16 @@ def fmt_trader(rec, verbose=False):
                     f"сроку ({rec.get('pair')}).")
         return None
     if k == "leg_open":
-        return (f"↩️ Продано {axm(rec.get('sold'))} AXM ({rec.get('pair')}). "
-                f"Ждём, когда можно выкупить AXM обратно дешевле.")
+        return (f"↩️ Продано {axm(rec.get('sold'))} AXM, получено "
+                f"{axm(rec.get('got'))} {sym2(rec.get('pair'))} "
+                f"({rec.get('pair')}). Ждём, когда можно выкупить AXM "
+                f"обратно дешевле.")
     if k == "buyback":
         return (f"💰 Круг закрыт: {rec.get('pair')}, продали "
-                f"{axm(rec.get('sold'))} AXM, выкупили не меньше "
-                f"{axm(rec.get('back_min'))} AXM. Прибыль "
-                f"{signed(rec.get('profit_min'))} AXM.")
+                f"{axm(rec.get('sold'))} AXM, за "
+                f"{axm(rec.get('spent2'))} {sym2(rec.get('pair'))} выкупили "
+                f"от {axm(rec.get('back_min'))} AXM (сейф не пропустит "
+                f"меньше). Прибыль от {signed(rec.get('profit_min'))} AXM.")
     if verbose and k in ("rejected", "error"):
         return f"⚠️ Трейдер: {rec.get('reason') or rec.get('text')}"
     return None
@@ -154,9 +169,7 @@ def fmt_arb(rec, verbose=False):
                     f"вариант {d.get('id')}")
             return (f"🧠 Агент выбрал связку: {what}."
                     + (f"\nПочему: {why}" if why else "") + job_of(rec))
-        n = len(rec.get("options") or [])
-        return (f"🤔 Агент посмотрел {n} связок и решил ждать."
-                + (f" {why}" if why else "") + job_of(rec))
+        return None         # «ждать» — не в канал
     if k == "mandate":
         m = rec.get("mandate") or {}
         if not m:
@@ -227,11 +240,13 @@ def new_records(path, pos, from_start=False):
     end = data.rfind(b"\n")
     if end < 0:
         return [], pos
-    for line in data[:end].split(b"\n"):
+    at = pos
+    for line in data[:end + 1].split(b"\n")[:-1]:
+        at += len(line) + 1
         try:
-            recs.append(json.loads(line))
+            recs.append((json.loads(line), at))
         except ValueError:
-            continue
+            recs.append((None, at))
     return recs, pos + end + 1
 
 
@@ -268,23 +283,43 @@ class Printer:
 
 
 def run_once(journals, state, sender, from_start=False, verbose=False,
-             pause=1.0):
-    """Один проход по журналам. Позиция сохраняется после каждой
-    отправки, так что при сбое сообщение не уйдёт дважды."""
+             pause=1.0, save=None):
+    """Один проход по журналам. Позиция двигается и сохраняется (`save`)
+    после каждой записи: сбой Telegram посреди пакета не даст дублей,
+    а следующий проход начнёт с неотправленной записи. Запись, которую
+    Telegram отвергает насовсем (400), пропускается с пометкой в логе,
+    чтобы журнал не встал."""
     sent = 0
     for name, path in journals.items():
         fmt = FORMATTERS.get(name)
         if not fmt:
             continue
         recs, pos = new_records(path, state.get(name), from_start)
-        for rec in recs:
-            text = fmt(rec, verbose)
+        if not recs:
+            state[name] = pos
+            continue
+        for rec, at in recs:
+            text = fmt(rec, verbose) if rec is not None else None
             if text:
-                sender.send(text)
-                sent += 1
-                if pause:
-                    time.sleep(pause)
+                if len(text) > TG_LIMIT:
+                    text = text[:TG_LIMIT - 1] + "…"
+                try:
+                    sender.send(text)
+                except urllib.error.HTTPError as e:
+                    if e.code != 400:
+                        raise           # сеть, 5xx: повторим с этой записи
+                    log.warning("Telegram отверг запись %s@%d: %s",
+                                name, at, e)
+                else:
+                    sent += 1
+                    if pause:
+                        time.sleep(pause)
+            state[name] = at
+            if save:
+                save(state)
         state[name] = pos
+    if save:
+        save(state)
     return sent
 
 
@@ -314,12 +349,15 @@ def main(argv=None):
     while True:
         try:
             n = run_once(journals, state, sender, from_start, verbose,
-                         pause=0 if a.dry else 1.0)
+                         pause=0 if a.dry else 1.0,
+                         save=None if a.dry else
+                         (lambda st: save_state(state_path, st)))
             if n:
                 log.info("опубликовано %d", n)
         except Exception as e:  # noqa: BLE001 — сеть: следующий проход
             log.warning("лента: %s", e)
-        save_state(state_path, state)
+        if not a.dry:
+            save_state(state_path, state)
         from_start = False
         if a.once:
             return
