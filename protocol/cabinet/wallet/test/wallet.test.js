@@ -112,3 +112,9 @@ test("SignDoc туда-обратно в вид WalletConnect", () => {
   assert.equal(wc.accountNumber, "42");
   assert.deepEqual(W.signDocFromWc(wc), d);
 });
+
+test("QR: строка axiomesign:// кодируется в SVG, слишком длинная — null", () => {
+  const svg = W.qrSvg("axiomesign://" + "QUJD".repeat(200));
+  assert.match(svg, /^<svg/);
+  assert.equal(W.qrSvg("x".repeat(5000)), null);
+});

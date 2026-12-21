@@ -22,6 +22,7 @@
 // её как <script type="module">, WalletConnect подгружается лениво.
 
 import { fromBase64, toBase64, toUtf8 } from "@cosmjs/encoding";
+import qrcode from "qrcode-generator";
 import { MsgExecuteContract } from "cosmjs-types/cosmwasm/wasm/v1/tx";
 import { AuthInfo, SignDoc, TxBody, TxRaw } from "cosmjs-types/cosmos/tx/v1beta1/tx";
 import { PubKey } from "cosmjs-types/cosmos/crypto/secp256k1/keys";
@@ -216,4 +217,16 @@ export function signDocFromWc(doc) {
     authInfoBytes: fromBase64(doc.authInfoBytes),
     bodyBytes: fromBase64(doc.bodyBytes),
   };
+}
+
+// QR-код строкой SVG: строка axiomesign:// сканируется из Axiome Connect
+// (так в документации Axiome), ссылка WalletConnect — камерой кошелька.
+// Слишком длинный текст — null.
+export function qrSvg(text) {
+  try {
+    const q = qrcode(0, "L");
+    q.addData(text, "Byte");
+    q.make();
+    return q.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  } catch (e) { return null; }
 }

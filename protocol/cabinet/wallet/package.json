@@ -10,7 +10,8 @@
   "dependencies": {
     "@cosmjs/encoding": "0.38.1",
     "@walletconnect/sign-client": "2.26.2",
-    "cosmjs-types": "0.11.0"
+    "cosmjs-types": "0.11.0",
+    "qrcode-generator": "2.0.4"
   },
   "devDependencies": {
     "@cosmjs/crypto": "0.38.1",

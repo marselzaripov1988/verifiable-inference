@@ -110,7 +110,7 @@ cabinet.example.org {
 
 | Кошелёк | Где работает | Как подписывает |
 |---|---|---|
-| Axiome Wallet | везде, в том числе в Telegram | строка `axiomesign://` → Axiome Connect (только `execute`) |
+| Axiome Wallet | везде, в том числе в Telegram | строка `axiomesign://` → Axiome Connect (только `execute`): вставить или отсканировать QR, который кабинет рисует рядом |
 | Keplr, Leap, Cosmostation (расширение) | обычный браузер, `WEB=1` | окно расширения |
 | Keplr, Leap (встроенный браузер приложения) | телефон, `WEB=1` | окно кошелька |
 | Keplr, Leap, Cosmostation через WalletConnect | везде, в том числе в Telegram, нужен `WC_PROJECT_ID` | подтверждение в приложении на телефоне |
@@ -120,6 +120,13 @@ cabinet.example.org {
 из той же сделки, что и строка Axiome Connect (поле `tx` в ответе
 `/api/action`), проверяет её симуляцией на LCD до подписи и отправляет
 подписанную через LCD. Ключей сервер по-прежнему не видит.
+
+Axiome Wallet по [документации Axiome](https://docs.axiomeinfo.org/developer-documentation/sign-a-smart-contract-call-with-axiome-connect)
+принимает сделку только вставкой строки или сканом QR: WalletConnect,
+встроенного провайдера для страниц и ответа с хешем сделки у него нет.
+Поэтому «подключить» его как Keplr нельзя. Кто хочет подписывать в один
+клик, может восстановить ту же seed-фразу в Keplr или Leap: тип монеты
+у кабинета 546, как у Axiome Wallet, и адрес `axm1…` получится тем же.
 
 Ledger через Keplr не поддержан: он подписывает только amino, а страница
 просит direct-подпись.
