@@ -315,6 +315,36 @@ def run(tmp):
     ok(code == 200 and r["registries"][0]["card"] == "RTX 4090"
        and r["registries"][1]["test"] is True,
        "реестры: карта по классу, тестовый помечен")
+    code, r = call("GET", f"/api/action?registry={REG}&kind=stake&amount=0,3")
+    ok(r["tx"]["msg"]["send"]["contract"] == REG and r["tx"]["funds"] == [],
+       "действие несёт ту же сделку для кошелька на странице (tx)")
+    code, r = call("GET", "/api/config", user=None)
+    ok(code == 200 and r["chain_id"] == "axiome-3" and r["web"] is False
+       and r["gas_price"] == "1.5uaxm",
+       "настройки кошелька отдаются без initData")
+    code, js = call("GET", "/static/wallet.js", user=None)
+    ok(code == 200 and b"connect" in js, "модуль кошелька отдаётся")
+    code, r = call("GET", "/static/..%2Fserver.py", user=None)
+    ok(code == 404, "из static не выйти наверх")
+    code, r = call("GET", f"/api/node/{NODE}", user=None)
+    ok(code == 401, "без WEB=1 узел без initData не читается")
+    srv.shutdown()
+
+    # --- WEB=1: кабинет в обычном браузере (расширения Keplr, Leap) ---------
+    srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                              server.make_handler(cab, TOKEN, web=True))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    code, r = call("GET", f"/api/node/{NODE}", user=None)
+    ok(code == 200 and r["registries"][0]["earn"]["earned"] == 20970,
+       "WEB=1: узел читается без initData")
+    code, r = call("GET", f"/api/action?registry={REG}&kind=stake&amount=0,3",
+                   user=None)
+    ok(code == 200 and "tx" in r, "WEB=1: сделка собирается без initData")
+    code, r = call("GET", "/api/me", user=None)
+    ok(code == 401, "WEB=1: «мои узлы» на сервере по-прежнему только из Telegram")
+    code, r = call("PUT", f"/api/me/nodes/{NODE}", user=None)
+    ok(code == 401, "WEB=1: без initData узел на сервер не записать")
     srv.shutdown()
 
 

@@ -76,12 +76,18 @@ details summary { cursor: pointer; color: var(--link); font-size: 13px; margin-t
 .hidden { display: none; }
 .reg { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
 .empty { text-align: center; color: var(--hint); padding: 24px 8px; }
+.wallet { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.wallet .who { min-width: 0; }
+.wlist button.sec { text-align: left; }
+.wclinks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
 </style>
 </head>
 <body>
 <main>
   <h1>Узлы проверяемого инференса</h1>
   <p class="sub">Подключите видеокарту: она отвечает на запросы ИИ-агентов и проверяет чужие ответы. Выплаты приходят прямо на ваш кошелёк из контракта.</p>
+
+  <div class="card" id="walletbar"></div>
 
   <div class="tabs" id="tabs">
     <button data-tab="mine" class="on">Мои узлы</button>
@@ -110,6 +116,24 @@ async function api(method, path) {
   const d = await r.json().catch(() => ({ error: "ответ сервера не разобран" }));
   if (!r.ok) throw new Error(d.error || ("ошибка " + r.status));
   return d;
+}
+
+// --- мои узлы: в Telegram — на сервере, в обычном браузере (WEB=1) — здесь ---
+
+const inTg = !!(tg && tg.initData);
+const LOCAL_NODES = "cabinetNodes";
+function localNodes() { try { return JSON.parse(localStorage.getItem(LOCAL_NODES) || "[]"); } catch (e) { return []; } }
+async function myNodes() { return inTg ? (await api("GET", "/api/me")).nodes : localNodes(); }
+async function addNode(a) {
+  if (inTg) return (await api("PUT", "/api/me/nodes/" + encodeURIComponent(a))).nodes;
+  if (!/^axm1[02-9ac-hj-np-z]{38,58}$/.test(a)) throw new Error("адрес axm1… с ошибкой — проверьте, что скопирован целиком");
+  const n = localNodes().filter(x => x !== a).concat(a);
+  localStorage.setItem(LOCAL_NODES, JSON.stringify(n)); return n;
+}
+async function rmNode(a) {
+  if (inTg) return (await api("DELETE", "/api/me/nodes/" + a)).nodes;
+  const n = localNodes().filter(x => x !== a);
+  localStorage.setItem(LOCAL_NODES, JSON.stringify(n)); return n;
 }
 
 function toast(t) {
@@ -155,8 +179,12 @@ async function showAction(el, url) {
     const a = await api("GET", url);
     let h = `<div><b>${esc(a.title)}</b></div>`;
     if (a.note) h += `<p class="muted">${esc(a.note)}</p>`;
+    const canSign = a.tx && wallet && wallet.signer;
+    if (canSign) {
+      h += `<button class="main" data-sign>Подписать в ${esc(wallet.title)}</button><div data-signout></div>`;
+    }
     if (a.axiomesign) {
-      h += `<button class="main" data-copy="${esc(a.axiomesign)}" data-what="Строка Axiome Connect">Скопировать строку для Axiome Wallet</button>
+      h += `<button class="${canSign ? "sec" : "main"}" data-copy="${esc(a.axiomesign)}" data-what="Строка Axiome Connect">Скопировать строку для Axiome Wallet</button>
             <p class="muted">Axiome Wallet → Axiome Connect → вставить строку → подтвердить.</p>
             <details><summary>То же командой axmd</summary><pre>${esc(a.axmd)}</pre>
             <button class="sec" data-copy="${esc(a.axmd)}" data-what="Команда">Скопировать команду</button></details>`;
@@ -164,7 +192,99 @@ async function showAction(el, url) {
       h += `<pre>${esc(a.axmd)}</pre><button class="main" data-copy="${esc(a.axmd)}" data-what="Команда">Скопировать команду</button>`;
     }
     el.innerHTML = h;
+    const sb = el.querySelector("[data-sign]");
+    if (sb) sb.onclick = () => signTx(a.tx, sb, el.querySelector("[data-signout]"));
   } catch (e) { el.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+async function signTx(tx, btn, out) {
+  btn.disabled = true; out.innerHTML = `<p class="muted">Подтвердите сделку в ${esc(wallet.title)}…</p>`;
+  try {
+    const r = await W.execute(wallet, tx);
+    out.innerHTML = `<p>Сделка отправлена. Газ ${r.gas}, комиссия ${(r.fee / 1e6).toLocaleString("ru-RU", { maximumFractionDigits: 6 })} AXM.</p>
+      <p class="muted addr"><a href="https://axiomechain.pro/transactions/${esc(r.txhash)}" target="_blank" rel="noopener">${esc(r.txhash)}</a></p>`;
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred("success");
+  } catch (e) { out.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+  btn.disabled = false;
+}
+
+// --- кошелёк: Keplr, Leap, Cosmostation, WalletConnect, Axiome Wallet ----------
+
+let W = null, cfg = {}, wallet = null;
+const WALLET_KEY = "cabinetWallet";
+
+function openLink(url) {
+  // В Telegram ссылки на приложения открываются только через WebApp.openLink
+  if (tg && tg.initData && tg.openLink) tg.openLink(url); else location.href = url;
+}
+
+function fillAddress(a) {
+  for (const id of ["#newaddr", "#nwallet", "#caddr"]) { const i = $(id); if (i && !i.value) i.value = a; }
+}
+
+function renderWalletBar(extra = "") {
+  const el = $("#walletbar");
+  if (!W) { el.innerHTML = `<p class="muted">Подключение кошелька не загрузилось. Сделки можно подписать строкой для Axiome Wallet.</p>`; return; }
+  if (wallet && wallet.signer) {
+    el.innerHTML = `<div class="wallet"><div class="who"><div class="muted">${esc(wallet.title)}</div><div class="addr">${esc(short(wallet.address))}</div></div>
+      <button class="link" id="wdis">Отключить</button></div>${extra}`;
+    $("#wdis").onclick = async () => { try { await wallet.disconnect(); } catch (e) {} wallet = null; localStorage.removeItem(WALLET_KEY); renderWalletBar(); };
+    return;
+  }
+  el.innerHTML = `<div class="wallet"><div class="who"><b>Кошелёк</b><div class="muted">Подключите, чтобы подписывать сделки в один клик</div></div>
+    <button class="link" id="wopen">Подключить</button></div><div id="wbody">${extra}</div>`;
+  $("#wopen").onclick = () => renderChooser();
+}
+
+function renderChooser() {
+  const ids = W.available(cfg).filter(id => id !== "axiome");
+  let h = `<div class="wlist">` + ids.map(id => `<button class="sec" data-w="${id}">${esc(W.WALLETS[id].title)}</button>`).join("");
+  if (!ids.length) h += `<p class="muted">На этой странице кошельков не найдено.</p>`;
+  h += `</div>`;
+  if (inTg) {
+    h += `<p class="muted">Внутри Telegram расширения Keplr и Leap не работают.${cfg.wc_project_id ? " Выберите WalletConnect и подтвердите вход в приложении кошелька на телефоне." : ""}${cfg.web ? ` Или <button class="link" id="wbrowser">откройте кабинет в браузере</button>.` : ""}</p>`;
+  } else if (!ids.length) {
+    h += `<p class="muted">Установите <a href="https://www.keplr.app/get" target="_blank" rel="noopener">Keplr</a> или <a href="https://www.leapwallet.io/download" target="_blank" rel="noopener">Leap</a>, либо откройте страницу во встроенном браузере кошелька.</p>`;
+  }
+  h += `<p class="muted">Axiome Wallet подключать не нужно: у каждой сделки есть строка для Axiome Connect.</p><p class="err" id="werr"></p>`;
+  $("#wbody").innerHTML = h;
+  const wb = $("#wbrowser"); if (wb) wb.onclick = () => tg.openLink(location.href);
+  $("#wbody").querySelectorAll("[data-w]").forEach(b => b.onclick = () => connectWallet(b.dataset.w));
+}
+
+async function connectWallet(id, quiet = false) {
+  const err = $("#werr"); if (err) err.textContent = "";
+  try {
+    wallet = await W.connect(id, cfg, {
+      onUri: (uri, links) => {
+        $("#wbody").innerHTML = `<p class="muted">Откройте кошелёк на телефоне и подтвердите вход:</p>
+          <div class="wclinks">${Object.entries(links).map(([k, l]) => `<button class="sec" data-l="${esc(l)}">${esc(W.WC_APPS[k].title)}</button>`).join("")}</div>
+          <details><summary>Ссылка WalletConnect (для QR или другого кошелька)</summary><pre>${esc(uri)}</pre>
+          <button class="sec" data-copy="${esc(uri)}" data-what="Ссылка">Скопировать ссылку</button></details>
+          <p class="err" id="werr"></p>`;
+        $("#wbody").querySelectorAll("[data-l]").forEach(b => b.onclick = () => openLink(b.dataset.l));
+      },
+    });
+    localStorage.setItem(WALLET_KEY, id);
+    renderWalletBar();
+    fillAddress(wallet.address);
+    if (!quiet) toast("Кошелёк подключён");
+  } catch (e) {
+    wallet = null;
+    if (quiet) { renderWalletBar(); return; }
+    renderWalletBar(); renderChooser();
+    $("#werr").textContent = e.message || String(e);
+  }
+}
+
+async function initWallet() {
+  try { cfg = await api("GET", "/api/config"); } catch (e) { cfg = {}; }
+  try { W = await import("/static/wallet.js"); } catch (e) { W = null; }
+  renderWalletBar();
+  const last = localStorage.getItem(WALLET_KEY);
+  // молча переподключить только туда, где это не открывает окно на телефоне
+  if (W && last && last !== "walletconnect" && W.available(cfg).includes(last)) connectWallet(last, true);
+  else if (W && last === "walletconnect" && cfg.wc_project_id && localStorage.getItem("cabinetWcTopic")) connectWallet(last, true);
 }
 
 // --- мои узлы ---------------------------------------------------------------
@@ -177,10 +297,10 @@ async function renderMine() {
     <div id="nodelist"><p class="empty">Загружаю…</p></div>`;
   $("#addbtn").onclick = async () => {
     const a = $("#newaddr").value.trim().toLowerCase();
-    try { nodes = (await api("PUT", "/api/me/nodes/" + encodeURIComponent(a))).nodes; $("#newaddr").value = ""; renderList(); }
+    try { nodes = await addNode(a); $("#newaddr").value = ""; renderList(); }
     catch (e) { $("#adderr").textContent = e.message; }
   };
-  try { nodes = (await api("GET", "/api/me")).nodes; renderList(); }
+  try { nodes = await myNodes(); renderList(); }
   catch (e) { $("#nodelist").innerHTML = `<p class="err">${esc(e.message)}</p>`; }
 }
 
@@ -276,7 +396,7 @@ async function openNode(addr) {
     });
   });
   $("#rmnode").onclick = async () => {
-    nodes = (await api("DELETE", "/api/me/nodes/" + addr)).nodes;
+    nodes = await rmNode(addr);
     show("mine"); renderMine();
   };
 }
@@ -316,7 +436,7 @@ function renderConnect(prefill = "") {
   };
   $("#reg").onchange = info; info();
   $("#cadd").onclick = async () => {
-    try { nodes = (await api("PUT", "/api/me/nodes/" + encodeURIComponent($("#caddr").value.trim().toLowerCase()))).nodes; toast("Добавлен"); $("#caerr").textContent = ""; }
+    try { nodes = await addNode($("#caddr").value.trim().toLowerCase()); toast("Добавлен"); $("#caerr").textContent = ""; }
     catch (e) { $("#caerr").textContent = e.message; }
   };
   el.querySelectorAll("[data-step]").forEach(b => b.onclick = () => {
@@ -427,6 +547,7 @@ async function renderNames() {
 document.querySelector('#tabs [data-tab="names"]').addEventListener("click", () => { if (!zoneInfo) renderNames(); });
 
 (async () => {
+  initWallet();
   renderMine();
   try { const d = await api("GET", "/api/registries"); registries = d.registries; guide = d.guide; }
   catch (e) { registries = []; }

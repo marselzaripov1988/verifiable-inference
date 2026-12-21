@@ -1,0 +1,20 @@
+{
+  "name": "cabinet-wallet",
+  "private": true,
+  "type": "module",
+  "description": "Подключение кошельков (Keplr, Leap, Cosmostation, WalletConnect) к кабинету. Собирается в ../static/",
+  "scripts": {
+    "build": "esbuild wallet.js --bundle --format=esm --splitting --minify --target=es2020 --platform=browser --outdir=../static --entry-names=[name] --chunk-names=chunk-[hash] --define:global=globalThis",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@cosmjs/encoding": "0.38.1",
+    "@walletconnect/sign-client": "2.26.2",
+    "cosmjs-types": "0.11.0"
+  },
+  "devDependencies": {
+    "@cosmjs/crypto": "0.38.1",
+    "@cosmjs/proto-signing": "0.38.1",
+    "esbuild": "0.25.0"
+  }
+}

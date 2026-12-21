@@ -262,6 +262,10 @@ def render_action(a):
         out["axiomesign"] = axiomesign(a["contract"], a["msg"],
                                        funds=a.get("funds"))
         out["axmd"] = axmd_line(a["contract"], a["msg"], funds=a.get("funds"))
+        # та же сделка для кошелька, подключённого на странице (Keplr, Leap,
+        # Cosmostation, WalletConnect): страница собирает и подписывает её сама
+        out["tx"] = {"contract": a["contract"], "msg": a["msg"],
+                     "funds": list(a.get("funds") or [])}
     return out
 
 
@@ -530,8 +534,27 @@ class Cabinet:
 
 # --- HTTP -------------------------------------------------------------------
 
-def make_handler(cab, bot_token, dev=False):
+STATIC_DIR = os.path.join(HERE, "static")
+# Пути API, где нет ничего своего у пользователя: всё прочитано из цепочки.
+# С WEB=1 они открыты и без initData — для кабинета в обычном браузере,
+# где работают расширения Keplr, Leap, Cosmostation.
+PUBLIC_API = re.compile(r"/api/(config|registries|node/[a-z0-9]+|action|"
+                        r"names/.*)")
+
+
+def wallet_config(env=None):
+    """Что странице нужно для подключения кошелька. Без секретов:
+    projectId WalletConnect публичный по устройству."""
+    env = os.environ if env is None else env
+    return {"chain_id": CHAIN_ID, "rpc": RPC,
+            "rest": env.get("REST", "https://axm-lcd.trickle.pro"),
+            "gas_price": env.get("GAS_PRICE", "1.5uaxm"),
+            "wc_project_id": env.get("WC_PROJECT_ID", "").strip()}
+
+
+def make_handler(cab, bot_token, dev=False, web=False, wallet_cfg=None):
     page_path = os.path.join(HERE, "index.html")
+    wallet_cfg = wallet_cfg or wallet_config()
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -559,9 +582,23 @@ def make_handler(cab, bot_token, dev=False):
                 with open(page_path, "rb") as f:
                     return self._send(200, f.read(),
                                       "text/html; charset=utf-8")
+            m = re.fullmatch(r"/static/([A-Za-z0-9_-]+\.js)", path)
+            if method == "GET" and m:
+                f = os.path.join(STATIC_DIR, m.group(1))
+                if not os.path.isfile(f):
+                    return self._send(404, {"error": "нет такого файла"})
+                with open(f, "rb") as fh:
+                    return self._send(200, fh.read(),
+                                      "text/javascript; charset=utf-8")
             if not path.startswith("/api/"):
                 return self._send(404, {"error": "нет такого пути"})
-            user = self._user()
+            if method == "GET" and path == "/api/config":
+                return self._send(200, dict(wallet_cfg, web=web))
+            if web and method == "GET" and PUBLIC_API.fullmatch(path) and \
+                    not self.headers.get("X-Telegram-Init-Data"):
+                user = None
+            else:
+                user = self._user()
             if method == "GET" and path == "/api/registries":
                 return self._send(200, {"registries": cab.registries_info(),
                                         "guide": GUIDE_URL})
@@ -641,6 +678,7 @@ def make_handler(cab, bot_token, dev=False):
 def main():
     token = os.environ.get("TG_TOKEN", "").strip()
     dev = os.environ.get("DEV", "0") == "1"
+    web = os.environ.get("WEB", "0") == "1"
     if not token and not dev:
         raise SystemExit("ОТКАЗ: не задан TG_TOKEN — токен бота, которым "
                          "открывается кабинет (им проверяется initData). "
@@ -676,7 +714,7 @@ def main():
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "8095"))
     srv = http.server.ThreadingHTTPServer((host, port),
-                                          make_handler(cab, token, dev))
+                                          make_handler(cab, token, dev, web))
     print(f"кабинет: http://{host}:{port}/ — снаружи нужен HTTPS (Telegram "
           f"открывает мини-приложения только по https)", file=sys.stderr)
     srv.serve_forever()
