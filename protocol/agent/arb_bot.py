@@ -195,9 +195,12 @@ class ArbBot:
                                cfg["model_name"], cfg["model_timeout"],
                                cfg["max_tokens"])
         st = self._load_state()
-        self.mandate = st.get("mandate") or (
-            static_mandate(cfg) if cfg["mandate"] == "static" else
-            clamp_mandate(None, cfg))
+        # Статический мандат всегда из настроек: сохранённый в состоянии
+        # мандат старого запуска не должен перекрывать arb.json.
+        if cfg["mandate"] == "static":
+            self.mandate = static_mandate(cfg)
+        else:
+            self.mandate = st.get("mandate") or clamp_mandate(None, cfg)
         self.mandate_at = int(st.get("mandate_at", 0))
         self.day = st.get("day", 0)
         self.sent_today = int(st.get("sent_today", 0))

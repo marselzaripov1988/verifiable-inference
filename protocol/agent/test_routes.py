@@ -267,6 +267,20 @@ class Bot(unittest.TestCase):
             self.assertGreater(dg[0]["best"]["gross"], 0)
             self.assertEqual(dg[0]["min_profit"], 10**12)
 
+    def test_static_mandate_follows_config(self):
+        """Мандат из состояния старого запуска не перекрывает arb.json."""
+        with tempfile.TemporaryDirectory() as d:
+            bot = arb_bot.ArbBot(self.cfg(d, max_trade=5000000, min_profit=20000),
+                                 lcd=FakeLcd(snap_triangle()),
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            bot = arb_bot.ArbBot(self.cfg(d, max_trade=500000000,
+                                          min_profit=1000000),
+                                 lcd=FakeLcd(snap_triangle()),
+                                 clock=lambda: 86400 * 3)
+            self.assertEqual(bot.mandate["max_trade"], 500000000)
+            self.assertEqual(bot.mandate["min_profit"], 1000000)
+
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(fail=True)
