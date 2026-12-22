@@ -221,7 +221,76 @@ def fmt_digest(rec):
     return head + line + tail
 
 
-FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb}
+# --- агенты: подключение, сертификат, владелец, имя -----------------------
+
+def short(a):
+    a = str(a or "")
+    return a if len(a) <= 16 else f"{a[:9]}…{a[-4:]}"
+
+
+def day_of(sec):
+    try:
+        return time.strftime("%d.%m.%Y", time.gmtime(int(sec)))
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt_agents(rec, verbose=False):
+    """События агентов из `agents_watch.py`. Короткие адреса в тексте,
+    полные — внизу, чтобы их можно было проверить в обозревателе."""
+    k = rec.get("kind")
+    tx = tx_link(rec.get("tx"))
+    if k == "agent_new":
+        safe, owner = rec.get("safe"), rec.get("owner")
+        lines = [f"🆕 Подключён ИИ-агент {short(safe)}",
+                 f"Сейф агента: {short(safe)}",
+                 f"Управляет агентом: {short(owner)}"]
+        if rec.get("cert"):
+            lines.append("Сертификат: NFT «Axiome SPOT agents», номер "
+                         "сертификата — адрес сейфа. Кто держит сертификат, "
+                         "тот и владеет агентом.")
+        if rec.get("daily_limit"):
+            lines.append(f"Предел трат в день: {axm(rec['daily_limit'])} AXM")
+        if rec.get("token_uri"):
+            lines.append(f"Карточка агента: {rec['token_uri']}")
+        lines += ["", f"Сейф: {safe}", f"Владелец: {owner}"]
+        if rec.get("collection"):
+            lines.append(f"Коллекция: {rec['collection']}")
+        return "\n".join(lines) + tx
+    if k == "owner_change":
+        safe = rec.get("safe")
+        lines = [f"🔁 Агент {short(safe)} сменил владельца",
+                 f"Был: {short(rec.get('from'))} → стал: {short(rec.get('to'))}",
+                 "Сертификат передан; прежний владелец и его рабочий ключ "
+                 "больше не управляют сейфом.",
+                 "", f"Сейф: {safe}", f"Прежний: {rec.get('from')}",
+                 f"Новый: {rec.get('to')}"]
+        return "\n".join(lines) + tx
+    if k == "name_set":
+        agent = rec.get("agent")
+        if not agent:
+            return None                  # имена посторонних — не в канал
+        name, act = rec.get("name"), rec.get("action")
+        whose = ("агента" if rec.get("role") == "safe"
+                 else "владельца агента")
+        head = {"register": f"🏷 Имя {name} зарегистрировано за {whose} "
+                            f"{short(agent)}",
+                "set_records": f"🏷 Имя {name} настроено",
+                "set_primary": f"🏷 {name} — основное имя {whose} "
+                               f"{short(agent)}"}.get(act, f"🏷 Имя {name}")
+        lines = [head]
+        if rec.get("address"):
+            lines.append(f"Указывает на: {short(rec['address'])}")
+        if day_of(rec.get("expires")):
+            lines.append(f"Действует до {day_of(rec.get('expires'))}")
+        lines += ["", f"Сейф агента: {agent}"]
+        if rec.get("address"):
+            lines.append(f"Адрес имени: {rec['address']}")
+        return "\n".join(lines) + tx
+    return None
+
+
+FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents}
 
 
 # --- чтение журналов -------------------------------------------------------

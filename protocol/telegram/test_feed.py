@@ -199,6 +199,29 @@ def main():
                         "best": None})
     check("сводка без связок", "Выгодных связок не было" in dg0, dg0)
 
+    # агенты
+    S = "axm1xyus9mq0gugegw739q4af7cx2kzrn8fyjnah2wlxlpg2dhkcq5jq05h9cp"
+    O = "axm1srx5xs9rvf0apyszq6kfs9fg9zl474evmjjtpr"
+    an = feed.fmt_agents({"kind": "agent_new", "safe": S, "owner": O,
+                          "collection": "axm157h8", "cert": S,
+                          "daily_limit": "2000000", "token_uri": "https://x/1.json",
+                          "tx": "86D1"})
+    check("агент подключён", "Подключён ИИ-агент axm1xyus9…h9cp" in an
+          and S in an and O in an and "Сертификат" in an
+          and "2 AXM" in an and "86D1" in an, an)
+    oc = feed.fmt_agents({"kind": "owner_change", "safe": S, "from": O,
+                          "to": "axm1newownerxxxxxxxxxxxxxxxxxxxxxxxxxx9999",
+                          "tx": "AB"})
+    check("смена владельца", "сменил владельца" in oc and "axm1newow…9999" in oc, oc)
+    check("чужое имя не в канал", feed.fmt_agents(
+        {"kind": "name_set", "name": "spot.axm", "agent": None}) is None)
+    nm = feed.fmt_agents({"kind": "name_set", "action": "register",
+                          "name": "crypto.axm", "agent": S, "role": "owner",
+                          "address": O, "expires": "1829258388", "tx": "C0"})
+    check("имя владельца агента", "crypto.axm зарегистрировано за владельца "
+          "агента" in nm and "Действует до" in nm, nm)
+    check("лента знает журнал агентов", "agents" in feed.FORMATTERS)
+
     # состояние сохраняется
     sp = os.path.join(tmp, "st", "state.json")
     feed.save_state(sp, state)
