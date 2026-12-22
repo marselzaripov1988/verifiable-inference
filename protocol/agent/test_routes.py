@@ -242,6 +242,31 @@ class Bot(unittest.TestCase):
             self.assertEqual(self.journal(d)[-1]["kind"], "sent")
             self.assertEqual(bot.stats["sent"], 1)
 
+    def test_hourly_digest_delayed(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3 + 60]
+            bot = arb_bot.ArbBot(self.cfg(d, min_profit=10**12),
+                                 lcd=FakeLcd(snap_triangle()),
+                                 clock=lambda: clock[0])
+            for _ in range(3):                # час №1: три проверки
+                bot.step()
+                clock[0] += 30
+            clock[0] += 3600                  # час №2 — сводки ещё нет
+            bot.step()
+            self.assertFalse(os.path.exists(os.path.join(d, "j.jsonl")) and
+                             [r for r in self.journal(d)
+                              if r["kind"] == "digest"])
+            clock[0] += 3600                  # час №3 — сводка за час №1
+            bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"]
+            self.assertEqual(len(dg), 1)
+            self.assertEqual(dg[0]["hour"], (86400 * 3) // 3600)
+            self.assertEqual(dg[0]["rounds"], 3)
+            self.assertEqual(dg[0]["sent"], 0)
+            self.assertEqual(dg[0]["best"]["hops"], 3)
+            self.assertGreater(dg[0]["best"]["gross"], 0)
+            self.assertEqual(dg[0]["min_profit"], 10**12)
+
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(fail=True)
