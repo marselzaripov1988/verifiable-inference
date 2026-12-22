@@ -170,6 +170,8 @@ def fmt_arb(rec, verbose=False):
             return (f"🧠 Агент выбрал связку: {what}."
                     + (f"\nПочему: {why}" if why else "") + job_of(rec))
         return None         # «ждать» — не в канал
+    if k == "digest":
+        return fmt_digest(rec)
     if k == "mandate":
         m = rec.get("mandate") or {}
         if not m:
@@ -184,6 +186,39 @@ def fmt_arb(rec, verbose=False):
     if k == "failed" or (verbose and k in ("error", "warn")):
         return f"⚠️ Бот: {rec.get('error') or rec.get('text')}"
     return None
+
+
+def msk(hour):
+    return f"{(int(hour) + 3) % 24:02d}:00"
+
+
+def fmt_digest(rec):
+    """Сводка арбитражного бота за час. Пишется ботом часом позже, так
+    что открытые связки в канал не попадают. Это расчёт бота, не решение
+    модели: значка проверки узлами здесь нет."""
+    h = rec.get("hour")
+    if h is None:
+        return None
+    pools = rec.get("pools") or []
+    where = (f" по {pools[1]} глубоким пулам из {pools[0]}"
+             if len(pools) == 2 else "")
+    head = (f"🔎 Час {msk(h)}–{msk(int(h) + 1)} МСК, расчёт бота: "
+            f"связки проверены {rec.get('rounds', 0)} раз{where}.")
+    b = rec.get("best")
+    if not b:
+        return head + "\nВыгодных связок не было."
+    line = (f"\nЛучшая: {b.get('route')} на {axm(b.get('amount'))} AXM — "
+            f"{signed(b.get('gross'))} AXM до газа, газ {axm(b.get('gas'))}, "
+            f"чистыми {signed(b.get('net'))} AXM.")
+    sent = int(rec.get("sent") or 0)
+    if sent:
+        tail = f"\nОтправлено кругов: {sent}."
+    elif int(b.get("net") or 0) <= 0:
+        tail = "\nНе отправлена: газ съедает выигрыш."
+    else:
+        tail = (f"\nНе отправлена: ниже порога "
+                f"{axm(rec.get('min_profit'))} AXM чистыми.")
+    return head + line + tail
 
 
 FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb}

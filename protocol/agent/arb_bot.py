@@ -393,11 +393,39 @@ class ArbBot:
         self.stats = self._empty_stats()
 
     # круг
+    # сводка за час для ленты
+    def hour_note(self, now, found=None, sent=False):
+        """Сводка за час: сколько проверок, лучшая связка и почему не
+        отправлена. Готовый час пишется в журнал (`digest`) часом позже:
+        открытую связку не показываем, пока её могут забрать другие."""
+        hour = int(now) // 3600
+        cur = getattr(self, "_hour", None)
+        if cur is None or cur["hour"] != hour:
+            if getattr(self, "_hour_done", None):
+                self.journal("digest", **self._hour_done)
+            self._hour_done = cur
+            cur = self._hour = {"hour": hour, "rounds": 0, "sent": 0,
+                                "best": None, "pools": None,
+                                "min_profit": int(self.mandate["min_profit"])}
+        if found is not None:
+            cur["rounds"] += 1
+            cur["pools"] = list(self.universe) if getattr(
+                self, "universe", None) else None
+            if found and (cur["best"] is None
+                          or found[0].net > cur["best"]["net"]):
+                o = found[0]
+                cur["best"] = {"route": o.name(self.names),
+                               "hops": len(o.route), "amount": o.amount,
+                               "gross": o.gross, "gas": o.gas, "net": o.net}
+        if sent:
+            cur["sent"] += 1
+
     def step(self):
         now = self.clock()
         day = int(now) // 86400
         if day != self.day:
             self.day, self.sent_today = day, 0
+        self.hour_note(now)
         self.update_mandate()
         self.stats["rounds"] += 1
         m = self.mandate
@@ -424,6 +452,7 @@ class ArbBot:
                                    pools=deep, max_hops=m["max_hops"],
                                    cap=cap, gas=gas, skip_tokens=skip)
         good = [o for o in found if o.net >= int(m["min_profit"])]
+        self.hour_note(now, found)
         for o in found[:5]:
             name = o.name(self.names)
             r = self.stats["routes"].setdefault(name, {"n": 0, "net": 0})
@@ -609,6 +638,7 @@ class ArbBot:
             return None
         self.sent_today += 1
         self.stats["sent"] += 1
+        self.hour_note(self.clock(), sent=True)
         fee = tx_fee(res)
         self.stats["gas"] += fee
         self.stats["gross"] += o.gross

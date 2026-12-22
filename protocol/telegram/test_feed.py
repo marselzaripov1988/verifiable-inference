@@ -184,6 +184,21 @@ def main():
           ".org/transactions/CC" in feed.job_of(
               {"verification": {"job_id": 5, "txhash": "CC"}}))
 
+    # сводка бота за час
+    dg = feed.fmt_arb({"kind": "digest", "hour": 490000 * 24 + 7,
+                       "rounds": 120, "sent": 0, "pools": [67, 12],
+                       "min_profit": 1000000,
+                       "best": {"route": "AXM→BSC→AUSD→AXM", "hops": 3,
+                                "amount": 195000000, "gross": 3850000,
+                                "gas": 3100000, "net": 750000}})
+    check("сводка за час", "Час 10:00–11:00 МСК, расчёт бота" in dg
+          and "120 раз по 12 глубоким пулам из 67" in dg
+          and "чистыми +0.75 AXM" in dg and "ниже порога 1 AXM" in dg
+          and "✅" not in dg, dg)
+    dg0 = feed.fmt_arb({"kind": "digest", "hour": 5, "rounds": 3,
+                        "best": None})
+    check("сводка без связок", "Выгодных связок не было" in dg0, dg0)
+
     # состояние сохраняется
     sp = os.path.join(tmp, "st", "state.json")
     feed.save_state(sp, state)
