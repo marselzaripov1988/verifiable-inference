@@ -682,8 +682,29 @@ mod spot {
             }
         }
 
-        fn internal(deps: DepsMut, env: &Env, action: Trade) -> StdResult<Response> {
-            call(deps, env, MOCK_CONTRACT_ADDR, action)
+        /// Ответ цепочки на своп шага: пул `pool` отдал `out`.
+        fn hop_done(deps: DepsMut, env: &Env, pool: &str, out: u128) -> StdResult<Response> {
+            use cosmwasm_std::{Event, Reply, SubMsgResponse, SubMsgResult};
+            crate::reply(
+                deps,
+                env.clone(),
+                Reply {
+                    id: crate::trade::ROUTE_REPLY,
+                    result: SubMsgResult::Ok(SubMsgResponse {
+                        events: vec![
+                            // Событие токена с тем же ключом — не в счёт.
+                            Event::new("wasm")
+                                .add_attribute("_contract_address", "tok_a")
+                                .add_attribute("token_bought", "999999"),
+                            Event::new("wasm")
+                                .add_attribute("_contract_address", pool)
+                                .add_attribute("native_sold", "1")
+                                .add_attribute("token_bought", out.to_string()),
+                        ],
+                        data: None,
+                    }),
+                },
+            )
         }
 
         #[test]
@@ -694,7 +715,9 @@ mod spot {
             // До маршрута: 5 AXM, 7 A и 0 B уже лежат в сейфе.
             hold(&mut deps, 5_000_000, &[("tok_a", 7), ("tok_b", 0)]);
             let res = call(deps.as_mut(), &env, "worker", route(hops3(), 1_000_000, 1_010_000)).unwrap();
-            assert_eq!(res.messages.len(), 4);
+            // Один своп с ответом; следующие шаги — по ответам.
+            assert_eq!(res.messages.len(), 1);
+            assert_eq!(res.messages[0].id, crate::trade::ROUTE_REPLY);
             assert_eq!(
                 body(&res.messages[0].msg),
                 (
@@ -703,28 +726,22 @@ mod spot {
                     vec![cosmwasm_std::coin(1_000_000, "uaxm")]
                 )
             );
-            let step = (MOCK_CONTRACT_ADDR.to_string(), r#"{"trade":{"route_step":{}}}"#.to_string(), vec![]);
-            assert_eq!(body(&res.messages[1].msg), step);
-            assert_eq!(body(&res.messages[2].msg), step);
-            assert_eq!(
-                body(&res.messages[3].msg),
-                (MOCK_CONTRACT_ADDR.to_string(), r#"{"trade":{"route_check":{}}}"#.to_string(), vec![])
-            );
-
-            // Шаг 0 исполнен: AXM ушли, пришло 500 A (было 7).
-            hold(&mut deps, 4_000_000, &[("tok_a", 507), ("tok_b", 0)]);
-            let res = internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            // Шаг 0 исполнен: пул AXM/A отдал 500 A.
+            let res = hop_done(deps.as_mut(), &env, "pool_a", 500).unwrap();
+            assert_eq!(res.messages.len(), 2);
             assert_eq!(
                 body(&res.messages[0].msg),
                 ("tok_a".into(), r#"{"increase_allowance":{"spender":"pool_ab","amount":"500","expires":null}}"#.into(), vec![])
             );
+            assert_eq!(res.messages[1].id, crate::trade::ROUTE_REPLY);
             assert_eq!(
                 body(&res.messages[1].msg).1,
                 r#"{"swap":{"input_token":"Token1","input_amount":"500","min_output":"1"}}"#
             );
-            // Шаг 1: ушли 500 A, пришло 300 B; в пул AXM/B B входит как Token2.
-            hold(&mut deps, 4_000_000, &[("tok_a", 7), ("tok_b", 300)]);
-            let res = internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            // Ответ не от того пула — откат.
+            assert!(hop_done(deps.as_mut(), &env, "pool_a", 300).is_err());
+            // Шаг 1: пул A/B отдал 300 B; в пул AXM/B B входит как Token2.
+            let res = hop_done(deps.as_mut(), &env, "pool_ab", 300).unwrap();
             assert_eq!(
                 body(&res.messages[1].msg),
                 (
@@ -733,14 +750,24 @@ mod spot {
                     vec![]
                 )
             );
-            assert!(internal(deps.as_mut(), &env, Trade::RouteStep {}).is_err());
             // Вернулось 1 009 999 — на единицу меньше min_return: откат.
-            hold(&mut deps, 5_009_999, &[("tok_a", 7), ("tok_b", 0)]);
-            assert!(internal(deps.as_mut(), &env, Trade::RouteCheck {}).is_err());
-            hold(&mut deps, 5_010_000, &[("tok_a", 7), ("tok_b", 0)]);
-            internal(deps.as_mut(), &env, Trade::RouteCheck {}).unwrap();
-            // Маршрут закрыт: ещё одна проверка без маршрута — ошибка.
-            assert!(internal(deps.as_mut(), &env, Trade::RouteCheck {}).is_err());
+            hold(&mut deps, 5_009_999, &[]);
+            assert!(hop_done(deps.as_mut(), &env, "pool_b", 1_009_999).is_err());
+            hold(&mut deps, 5_010_000, &[]);
+            hop_done(deps.as_mut(), &env, "pool_b", 1_010_000).unwrap();
+            // Маршрут закрыт: ещё один ответ без маршрута — ошибка.
+            assert!(hop_done(deps.as_mut(), &env, "pool_b", 1).is_err());
+        }
+
+        #[test]
+        fn hop_with_no_output_rolls_back() {
+            let mut deps = mock_dependencies();
+            let env = mock_env();
+            configure3(&mut deps, &env);
+            hold(&mut deps, 5_000_000, &[]);
+            call(deps.as_mut(), &env, "worker", route(hops3(), 1_000, 2_000)).unwrap();
+            assert!(hop_done(deps.as_mut(), &env, "pool_a", 0).is_err());
+            assert!(hop_done(deps.as_mut(), &env, "elsewhere", 5).is_err());
         }
 
         #[test]
@@ -769,10 +796,8 @@ mod spot {
             assert!(worker(&mut deps, route(five, 1_000, 2_000)).is_err());
             // Предел на сделку по стартовому активу.
             assert!(worker(&mut deps, route(hops3(), 1_000_001, 2_000_000)).is_err());
-            // Посторонний не ведёт маршрут; рабочий ключ не зовёт внутренние шаги.
+            // Посторонний не ведёт маршрут.
             assert!(call(deps.as_mut(), &env, "mallory", route(hops3(), 1_000, 2_000)).is_err());
-            assert!(worker(&mut deps, Trade::RouteStep {}).is_err());
-            assert!(worker(&mut deps, Trade::RouteCheck {}).is_err());
             // Верный круг на весь предел проходит.
             worker(&mut deps, route(hops3(), 1_000_000, 1_000_001)).unwrap();
         }
@@ -784,12 +809,10 @@ mod spot {
             configure3(&mut deps, &env);
             hold(&mut deps, 5_000_000, &[]);
             call(deps.as_mut(), &env, "worker", route(hops3(), 1_000_000, 1_000_001)).unwrap();
-            hold(&mut deps, 4_000_000, &[("tok_a", 5)]);
-            internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
-            hold(&mut deps, 4_000_000, &[("tok_b", 5)]);
-            internal(deps.as_mut(), &env, Trade::RouteStep {}).unwrap();
+            hop_done(deps.as_mut(), &env, "pool_a", 5).unwrap();
+            hop_done(deps.as_mut(), &env, "pool_ab", 5).unwrap();
             hold(&mut deps, 5_000_001, &[]);
-            internal(deps.as_mut(), &env, Trade::RouteCheck {}).unwrap();
+            hop_done(deps.as_mut(), &env, "pool_b", 1_000_001).unwrap();
             // Суточный предел: 1 000 000 + 600 000 > 1 500 000.
             let again = route(hops3(), 600_000, 600_001);
             assert!(call(deps.as_mut(), &env, "worker", again).is_err());
@@ -820,7 +843,7 @@ mod spot {
                 Hop { pool: "pool_a2".into(), input: Side::Token2 },
             ];
             let res = call(deps.as_mut(), &env, "worker", route(two, 1_000, 1_001)).unwrap();
-            assert_eq!(res.messages.len(), 3);
+            assert_eq!(res.messages.len(), 1);
             // Незакрытый маршрут не даёт начать новый (в цепочке он откатится).
             let four = vec![
                 Hop { pool: "pool_a".into(), input: Side::Token1 },
@@ -845,7 +868,7 @@ mod spot {
             }
             hold(&mut deps, 5_000_000, &[]);
             let res = call(deps.as_mut(), &env, "worker", route(four, 1_000, 1_001)).unwrap();
-            assert_eq!(res.messages.len(), 5);
+            assert_eq!(res.messages.len(), 1);
             // Круг, где актив встречается дважды, не принимается.
             let mut deps = mock_dependencies();
             configure3(&mut deps, &env);
@@ -934,8 +957,18 @@ mod spot {
             // Пул чужого кода (9) — нет, даже с теми же токенами.
             assert!(call(deps.as_mut(), &env, "worker", route(hops("fake_"), 1_000, 2_000)).is_err());
             let res = call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).unwrap();
-            assert_eq!(res.messages.len(), 4);
+            assert_eq!(res.messages.len(), 1);
             assert_eq!(body(&res.messages[0].msg).0, "spot_x");
+            // Довести круг: токены пулов теперь запомнены.
+            hop_done(deps.as_mut(), &env, "spot_x", 10).unwrap();
+            hop_done(deps.as_mut(), &env, "spot_xy", 10).unwrap();
+            deps.querier
+                .update_balance(MOCK_CONTRACT_ADDR, vec![cosmwasm_std::coin(5_001_000, "uaxm")]);
+            hop_done(deps.as_mut(), &env, "spot_y", 2_000).unwrap();
+            // Запомненный пул без разрешённого кода — снова нельзя.
+            call(deps.as_mut(), &env, "alice", Trade::SetRouteCodes { codes: vec![] }).unwrap();
+            assert!(call(deps.as_mut(), &env, "worker", route(hops("spot_"), 1_000, 2_000)).is_err());
+            call(deps.as_mut(), &env, "alice", Trade::SetRouteCodes { codes: vec![2] }).unwrap();
             let policy: crate::trade::Policy =
                 from_json(query(deps.as_ref(), env.clone(), QueryMsg::TradePolicy {}).unwrap()).unwrap();
             assert_eq!(policy.route_codes, vec![2]);
