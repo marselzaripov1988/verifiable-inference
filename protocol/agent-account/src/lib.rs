@@ -594,6 +594,9 @@ pub fn migrate(deps: DepsMut, _env: Env, _msg: cosmwasm_std::Empty) -> StdResult
 
 #[entry_point]
 pub fn reply(deps: DepsMut, env: Env, reply: cosmwasm_std::Reply) -> StdResult<Response> {
+    if reply.id == trade::ROUTE_REPLY {
+        return trade::route_reply(deps, env, reply);
+    }
     record::reply(deps, env, reply)
 }
 

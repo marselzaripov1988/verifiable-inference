@@ -16,13 +16,16 @@
 //! тот же актив: круг арбитража AXM → A → B → C → AXM. Пул маршрута либо в
 //! белом списке, либо создан из кода, который владелец разрешил для
 //! маршрутов (`set_route_codes`, код AMM-пула SPOT): тогда токены пула
-//! контракт берёт из самого пула, и агент сам выбирает активы и путь. Сумма следующего шага заранее неизвестна,
-//! поэтому после каждого свопа контракт вызывает сам себя (`route_step`):
-//! смотрит, на сколько вырос баланс промежуточного актива, и отдаёт ровно
-//! это в следующий пул. Последний вызов (`route_check`) сверяет, что
-//! стартового актива стало не меньше, чем было до маршрута минус вход
-//! плюс `min_return`, где `min_return` больше входа. Иначе откатывается
-//! вся транзакция: убыточный круг сейф не пропустит, даже если ошибся бот.
+//! контракт берёт из самого пула (и запоминает: токены пула SPOT не
+//! меняются), и агент сам выбирает активы и путь. Код пула сверяется при
+//! каждом маршруте. Сумма следующего шага заранее неизвестна, поэтому
+//! каждый своп — подсообщение с ответом: из событий пула контракт берёт,
+//! сколько пришло (`token_bought`), и отдаёт ровно это в следующий пул.
+//! Завысь пул эту сумму — следующий своп не найдёт средств, и откатится
+//! всё. После последнего свопа контракт сверяет, что стартового актива
+//! стало не меньше, чем было до маршрута минус вход плюс `min_return`,
+//! где `min_return` больше входа. Иначе откатывается вся транзакция:
+//! убыточный круг сейф не пропустит, даже если ошибся бот.
 //!
 //! CW20-разрешение выдаётся ровно на сумму свопа и в той же транзакции,
 //! что и сам своп: висящего разрешения не остаётся. Заявки с CW20 на входе
@@ -31,7 +34,7 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
     coin, to_json_binary, Addr, Binary, CosmosMsg, Deps, DepsMut, Empty, Env, MessageInfo,
-    Response, StdError, StdResult, SubMsg, Uint128, WasmMsg,
+    Reply, Response, StdError, StdResult, SubMsg, SubMsgResult, Uint128, WasmMsg,
 };
 use cw_storage_plus::{Item, Map};
 
@@ -45,6 +48,11 @@ const ROUTE: Item<RouteState> = Item::new("trade_route");
 
 /// Коды контрактов, пулы из которых годятся для маршрута без белого списка.
 const ROUTE_CODES: Item<Vec<u64>> = Item::new("trade_route_codes");
+/// Токены пулов маршрута вне белого списка: прочитаны у пула один раз.
+const ROUTE_POOLS: Map<&Addr, Pair> = Map::new("trade_route_pools");
+
+/// Ответ на своп шага маршрута.
+pub const ROUTE_REPLY: u64 = 2;
 
 /// Шагов в маршруте: 2 (два пула одной пары) … 4.
 pub const MIN_HOPS: usize = 2;
@@ -150,10 +158,6 @@ pub enum Execute {
         amount: Uint128,
         min_return: Uint128,
     },
-    /// Только сам контракт: следующий шаг маршрута.
-    RouteStep {},
-    /// Только сам контракт: проверка возврата в конце маршрута.
-    RouteCheck {},
 }
 
 /// Шаг маршрута: пул из белого списка и сторона входа.
@@ -168,8 +172,6 @@ struct Leg {
     pool: Addr,
     input: Side,
     given: Asset,
-    /// Баланс входного актива шага до начала маршрута (для шага 0 не нужен).
-    before: Uint128,
 }
 
 #[cw_serde]
@@ -292,7 +294,7 @@ pub(crate) fn pair(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
 
 /// Пул для маршрута: из белого списка, а если его там нет — пул из
 /// разрешённого кода, токены которого читаются у самого пула.
-fn route_pool(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
+fn route_pool(deps: DepsMut, pool: &str) -> StdResult<(Addr, Pair)> {
     let addr = deps.api.addr_validate(pool)?;
     if let Some(pair) = PAIRS.may_load(deps.storage, &addr)? {
         return Ok((addr, pair));
@@ -301,6 +303,9 @@ fn route_pool(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
     let code = deps.querier.query_wasm_contract_info(addr.as_str())?.code_id;
     if !codes.contains(&code) {
         return Err(bad("pool is not allowed"));
+    }
+    if let Some(pair) = ROUTE_POOLS.may_load(deps.storage, &addr)? {
+        return Ok((addr, pair));
     }
     let info: PoolInfo = deps.querier.query_wasm_smart(addr.as_str(), &PoolQuery::Info {})?;
     let token = |d: PoolDenom| -> StdResult<Asset> {
@@ -318,6 +323,7 @@ fn route_pool(deps: Deps, pool: &str) -> StdResult<(Addr, Pair)> {
     if pair.token1 == pair.token2 {
         return Err(bad("pair needs two different assets"));
     }
+    ROUTE_POOLS.save(deps.storage, &addr, &pair)?;
     Ok((addr, pair))
 }
 
@@ -378,6 +384,21 @@ fn swap_msgs(
     amount: Uint128,
     min_output: Uint128,
 ) -> StdResult<Vec<CosmosMsg>> {
+    swap_parts(pool, given, input, amount, min_output).map(|(mut pre, swap)| {
+        pre.push(swap);
+        pre
+    })
+}
+
+/// Разрешение (для CW20) отдельно от самого свопа: своп маршрута идёт
+/// подсообщением с ответом.
+fn swap_parts(
+    pool: &Addr,
+    given: &Asset,
+    input: Side,
+    amount: Uint128,
+    min_output: Uint128,
+) -> StdResult<(Vec<CosmosMsg>, CosmosMsg)> {
     let swap = PoolExecute::Swap {
         input_token: match input {
             Side::Token1 => "Token1".to_string(),
@@ -387,9 +408,9 @@ fn swap_msgs(
         min_output,
     };
     Ok(match given {
-        Asset::Native(denom) => vec![wasm(pool, &swap, vec![coin(amount.u128(), denom)])?],
-        Asset::Cw20(token) => vec![
-            wasm(
+        Asset::Native(denom) => (vec![], wasm(pool, &swap, vec![coin(amount.u128(), denom)])?),
+        Asset::Cw20(token) => (
+            vec![wasm(
                 token,
                 &Cw20Execute::IncreaseAllowance {
                     spender: pool.to_string(),
@@ -397,14 +418,18 @@ fn swap_msgs(
                     expires: None,
                 },
                 vec![],
-            )?,
+            )?],
             wasm(pool, &swap, vec![])?,
-        ],
+        ),
     })
 }
 
-fn self_call(env: &Env, action: Execute) -> StdResult<CosmosMsg> {
-    wasm(&env.contract.address, &crate::ExecuteMsg::Trade(action), vec![])
+/// Своп шага маршрута: разрешение и своп с ответом.
+fn route_swap(leg: &Leg, amount: Uint128) -> StdResult<Response> {
+    let (pre, swap) = swap_parts(&leg.pool, &leg.given, leg.input, amount, Uint128::one())?;
+    Ok(Response::new()
+        .add_messages(pre)
+        .add_submessage(SubMsg::reply_on_success(swap, ROUTE_REPLY)))
 }
 
 fn route(
@@ -427,7 +452,7 @@ fn route(
     let mut seen: Vec<Asset> = Vec::new();
     let mut carried: Option<Asset> = None;
     for hop in &hops {
-        let (pool, pair) = route_pool(deps.as_ref(), &hop.pool)?;
+        let (pool, pair) = route_pool(deps.branch(), &hop.pool)?;
         let (given, got) = sides(&pair, hop.input);
         if let Some(prev) = &carried {
             if *prev != given {
@@ -438,16 +463,10 @@ fn route(
             return Err(bad("route visits an asset twice"));
         }
         seen.push(given.clone());
-        let before = if legs.is_empty() {
-            Uint128::zero()
-        } else {
-            holding(deps.as_ref(), env, &given)?
-        };
         legs.push(Leg {
             pool,
             input: hop.input,
             given,
-            before,
         });
         carried = Some(got);
     }
@@ -458,12 +477,7 @@ fn route(
     spend(deps.branch(), env, &start, amount)?;
     let base = holding(deps.as_ref(), env, &start)?.checked_sub(amount)?;
     let floor = base.checked_add(min_return)?;
-    let first = &legs[0];
-    let mut messages = swap_msgs(&first.pool, &first.given, first.input, amount, Uint128::one())?;
-    for _ in 1..legs.len() {
-        messages.push(self_call(env, Execute::RouteStep {})?);
-    }
-    messages.push(self_call(env, Execute::RouteCheck {})?);
+    let first = route_swap(&legs[0], amount)?;
     let pools = legs.iter().map(|l| l.pool.as_str()).collect::<Vec<_>>().join(",");
     ROUTE.save(
         deps.storage,
@@ -476,8 +490,7 @@ fn route(
             base,
         },
     )?;
-    Ok(Response::new()
-        .add_messages(messages)
+    Ok(first
         .add_attribute("action", "route")
         .add_attribute("pools", pools)
         .add_attribute("input", start.key())
@@ -485,32 +498,51 @@ fn route(
         .add_attribute("min_return", min_return))
 }
 
-fn route_step(deps: DepsMut, env: &Env) -> StdResult<Response> {
+/// Сколько пул отдал за своп: атрибут `token_bought` его события
+/// (пул SPOT пишет его при свопе в любую сторону).
+fn bought(reply: &Reply, pool: &Addr) -> StdResult<Uint128> {
+    let SubMsgResult::Ok(res) = &reply.result else {
+        return Err(bad("route hop failed"));
+    };
+    for ev in &res.events {
+        if ev.ty != "wasm" {
+            continue;
+        }
+        let mine = ev
+            .attributes
+            .iter()
+            .any(|a| a.key == "_contract_address" && a.value == pool.as_str());
+        if !mine {
+            continue;
+        }
+        if let Some(a) = ev.attributes.iter().find(|a| a.key == "token_bought") {
+            return a.value.parse::<u128>().map(Uint128::new).map_err(|_| bad("bad token_bought"));
+        }
+    }
+    Err(bad("route hop reported no output"))
+}
+
+/// Ответ на своп шага: следующий своп на полученную сумму или, после
+/// последнего, проверка возврата.
+pub fn route_reply(deps: DepsMut, env: Env, reply: Reply) -> StdResult<Response> {
     let mut state = ROUTE.load(deps.storage).map_err(|_| bad("no route in progress"))?;
-    let i = state.next as usize;
-    let leg = state.legs.get(i).cloned().ok_or_else(|| bad("route has no more hops"))?;
-    let got = holding(deps.as_ref(), env, &leg.given)?
-        .checked_sub(leg.before)
-        .map_err(|_| bad("route lost an intermediate asset"))?;
+    let done = state.next as usize - 1;
+    let leg = state.legs.get(done).ok_or_else(|| bad("route has no such hop"))?;
+    let got = bought(&reply, &leg.pool)?;
     if got.is_zero() {
         return Err(bad("route hop returned nothing"));
     }
-    state.next += 1;
-    ROUTE.save(deps.storage, &state)?;
-    Ok(Response::new()
-        .add_messages(swap_msgs(&leg.pool, &leg.given, leg.input, got, Uint128::one())?)
-        .add_attribute("action", "route_step")
-        .add_attribute("hop", i.to_string())
-        .add_attribute("pool", leg.pool)
-        .add_attribute("amount", got))
-}
-
-fn route_check(deps: DepsMut, env: &Env) -> StdResult<Response> {
-    let state = ROUTE.load(deps.storage).map_err(|_| bad("no route in progress"))?;
-    if state.next as usize != state.legs.len() {
-        return Err(bad("route checked before its last hop"));
+    if (state.next as usize) < state.legs.len() {
+        let next = state.legs[state.next as usize].clone();
+        state.next += 1;
+        ROUTE.save(deps.storage, &state)?;
+        return Ok(route_swap(&next, got)?
+            .add_attribute("action", "route_step")
+            .add_attribute("hop", (state.next - 1).to_string())
+            .add_attribute("pool", next.pool)
+            .add_attribute("amount", got));
     }
-    let now = holding(deps.as_ref(), env, &state.start)?;
+    let now = holding(deps.as_ref(), &env, &state.start)?;
     if now < state.floor {
         return Err(bad("route return below min_return"));
     }
@@ -540,15 +572,6 @@ pub fn execute(
     account: &Account,
     action: Execute,
 ) -> StdResult<Response> {
-    if matches!(action, Execute::RouteStep {} | Execute::RouteCheck {}) {
-        if info.sender != env.contract.address {
-            return Err(bad("internal route call"));
-        }
-        return match action {
-            Execute::RouteStep {} => route_step(deps, env),
-            _ => route_check(deps, env),
-        };
-    }
     let owner = info.sender == account.owner;
     let owner_only = matches!(
         action,
@@ -711,7 +734,6 @@ pub fn execute(
             amount,
             min_return,
         } => route(deps, env, hops, amount, min_return),
-        Execute::RouteStep {} | Execute::RouteCheck {} => unreachable!(),
         Execute::ForgetOrder { pool } => {
             let pool = deps.api.addr_validate(&pool)?;
             record::forget_order(deps.branch(), &pool)?;
