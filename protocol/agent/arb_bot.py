@@ -65,6 +65,7 @@ DEFAULTS = {
     "chain_id": "axiome-3",
     "gas_prices": "0.05uaxm",
     "tx_wait": 120,
+    "gas_adjustment": 1.3,         # запас газа к симуляции
     "dry_run": True,
     "interval": 30,                # с между кругами
     "start": "uaxm",               # круги из AXM в AXM
@@ -669,6 +670,7 @@ def make_wallet(cfg):
     return wallet.Wallet(cfg["account"], key, rest=cfg["rest"],
                          chain_id=cfg["chain_id"],
                          gas_prices=cfg["gas_prices"],
+                         gas_adjustment=float(cfg.get("gas_adjustment") or 1.3),
                          wait=int(cfg.get("tx_wait") or 120))
 
 

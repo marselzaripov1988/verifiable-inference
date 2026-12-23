@@ -281,6 +281,14 @@ class Bot(unittest.TestCase):
             self.assertEqual(bot.mandate["max_trade"], 500000000)
             self.assertEqual(bot.mandate["min_profit"], 1000000)
 
+    def test_gas_adjustment_from_config(self):
+        """Запас газа берётся из настроек; без него — 1,3."""
+        sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
+        base = dict(arb_bot.DEFAULTS, account="axm1x", key="11" * 32)
+        self.assertEqual(arb_bot.make_wallet(base).gas_adjustment, 1.3)
+        base["gas_adjustment"] = 1.15
+        self.assertEqual(arb_bot.make_wallet(base).gas_adjustment, 1.15)
+
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(fail=True)
