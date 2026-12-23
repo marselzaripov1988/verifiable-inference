@@ -1,0 +1,25 @@
+# Шлюз зоны .axm: https://<имя>.axm.{$AXM_BASE} → gateway.py.
+#
+# Сертификат выпускается по требованию на каждое имя (HTTP-01 / TLS-ALPN),
+# поэтому API-токен DNS не нужен, а bot1.spot.axm.… работает так же, как
+# spot.axm.…: wildcard-сертификат покрыл бы только один уровень. Caddy
+# спрашивает у шлюза /ask, есть ли такое действующее имя, — сертификаты
+# на случайные поддомены не выпускаются.
+#
+# DNS: одна запись A  *.axm.{$AXM_BASE} → IP этого сервера.
+{
+	on_demand_tls {
+		ask http://127.0.0.1:{$AXM_GATEWAY_PORT:8090}/ask
+	}
+}
+
+*.axm.{$AXM_BASE}, *.*.axm.{$AXM_BASE} {
+	tls {
+		on_demand
+	}
+	reverse_proxy 127.0.0.1:{$AXM_GATEWAY_PORT:8090} {
+		header_up -Authorization
+		header_up -Cookie
+		header_down -Set-Cookie
+	}
+}
