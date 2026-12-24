@@ -1,0 +1,50 @@
+# Один IBC-канал Axiome целиком (channel_check.py) и справочные цены с
+# CoinGecko. Только чтение. Итог — пометками прогона и артефактом.
+name: канал Axiome
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: канал на стороне Axiome
+        default: channel-1
+  push:
+    branches: [ibc-terra]
+    paths:
+      - protocol/ibc-arb/channel_check.py
+      - .github/workflows/channel-check.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: все каналы
+        working-directory: protocol/ibc-arb
+        run: |
+          python3 ibc_probe.py https://axm-lcd.trickle.pro -o probe.md
+          python3 -c 'import sys; t=open("probe.md").read()[:3900]; print("::notice title=probe::" + t.replace("%","%25").replace("\r","").replace("\n","%0A"))'
+      - name: канал
+        working-directory: protocol/ibc-arb
+        run: |
+          python3 channel_check.py "${{ inputs.channel || 'channel-1' }}" -o channel.md --json channel.json
+          python3 - <<'PY'
+          t = open("channel.md").read()
+          for i in range(0, min(len(t), 4 * 3900), 3900):
+              part = t[i:i + 3900]
+              print(f"::notice title=channel {i // 3900}::" + part.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          PY
+      - name: цены CoinGecko
+        continue-on-error: true
+        run: |
+          r=$(curl -s -m 20 'https://api.coingecko.com/api/v3/simple/price?ids=terra-luna-2,terra-luna,osmosis,cosmos&vs_currencies=usd')
+          echo "::notice title=prices::$r"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: channel
+          path: protocol/ibc-arb/channel.*
