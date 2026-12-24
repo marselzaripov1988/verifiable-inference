@@ -1,0 +1,553 @@
+From 2afe94bc99b4bdcf6dbda2020624c420f1af9d04 Mon Sep 17 00:00:00 2001
+From: Marseille <developermars0@gmail.com>
+Date: Tue, 22 Dec 2026 07:32:11 +0000
+Subject: [PATCH] app: Interchain Accounts (ICS-27), upgrade v2.4.0
+
+Wire the ICA controller and host of ibc-go v10 next to transfer and
+ratelimit, the way setupIBC wires the rest of IBC (by hand, not in
+app.yaml):
+
+- icacontroller and icahost store keys, keepers and IBC routes; the
+  interchainaccounts module account (the host keeper requires it) and
+  its place in init_genesis after ibc;
+- upgrade v2.4.0: store loader for the two new stores (the loader now
+  takes the keys of any upgrade from upgradeStoreKeys), RunMigrations
+  runs InitGenesis of interchainaccounts, then the host is narrowed
+  from the ibc-go default "*" to MsgSend, MsgExecuteContract and
+  MsgTransfer, and the controller is enabled; x/vote can change both
+  with MsgUpdateParams;
+- x/wasm: contracts may send MsgRegisterInterchainAccount, MsgSendTx and
+  MsgTransfer as CosmosMsg::Any and query the address of their
+  interchain account. wasmd requires the contract to be the signer, so a
+  contract owns only its own accounts and transfers only its own coins;
+  transfers go through the rate limits. IbcMsg and IBC entry points stay
+  rejected.
+
+Tests: app/ica_test.go (store keys, wiring, params after the upgrade),
+x/wasm allowlist and encoding. go test ./... passes. Rehearsed on the
+localnet harness: a devnet of three validators on v2.3.0 voted the
+v2.4.0 plan, halted at its height and continued on this build; the log
+shows "adding a new module: interchainaccounts" and the host and
+controller params above.
+---
+ app/app.go              |   6 +++
+ app/app.yaml            |   7 ++-
+ app/ibc.go              |  15 ++++--
+ app/ica.go              | 100 ++++++++++++++++++++++++++++++++++++++++
+ app/ica_test.go         |  60 ++++++++++++++++++++++++
+ app/upgrades.go         |  60 +++++++++++++++++++++---
+ x/wasm/stargate.go      |  23 +++++++--
+ x/wasm/stargate_test.go |  39 ++++++++++++++--
+ 8 files changed, 290 insertions(+), 20 deletions(-)
+ create mode 100644 app/ica.go
+ create mode 100644 app/ica_test.go
+
+diff --git a/app/app.go b/app/app.go
+index be4dec7..e31c370 100755
+--- a/app/app.go
++++ b/app/app.go
+@@ -40,6 +40,8 @@ import (
+ 	ibckeeper "github.com/cosmos/ibc-go/v10/modules/core/keeper"
+ 
+ 	ratelimitkeeper "github.com/cosmos/ibc-apps/modules/rate-limiting/v10/keeper"
++	icacontrollerkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/keeper"
++	icahostkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/keeper"
+ 
+ 	authkeeper "github.com/cosmos/cosmos-sdk/x/auth/keeper"
+ 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
+@@ -107,6 +109,10 @@ type AxmApp struct {
+ 	TransferKeeper  ibctransferkeeper.Keeper
+ 	RatelimitKeeper ratelimitkeeper.Keeper
+ 
++	// Interchain Accounts (v2.4.0), built in setupICA.
++	ICAControllerKeeper icacontrollerkeeper.Keeper
++	ICAHostKeeper       icahostkeeper.Keeper
++
+ 	// simulation manager
+ 	sm *module.SimulationManager
+ }
+diff --git a/app/app.yaml b/app/app.yaml
+index ed41492..6b34624 100755
+--- a/app/app.yaml
++++ b/app/app.yaml
+@@ -10,11 +10,11 @@ modules:
+       # NOTE: staking module is required if HistoricalEntries param > 0
+       begin_blockers: [ upgrade, distribution, slashing, staking, referral, vote, wasm, authz, ibc, ratelimit ]
+       end_blockers: [ staking, wasm, feegrant ]
+-      # ibc must be initialised before transfer binds its port.
++      # ibc must be initialised before transfer binds its port, and before interchainaccounts (v2.4.0).
+       # ratelimit (the limits of IBC transfers): at the start of an hour its BeginBlocker resets the limits whose window ended.
+       # NOTE: The genutils module must occur after staking so that pools are properly initialized with tokens from genesis accounts.
+       # NOTE: The genutils module must also occur after auth so that it can access the params from auth.
+-      init_genesis: [ auth, authz, bank, feegrant, distribution, referral, staking, slashing, vote, genutil, upgrade, ibc, transfer, ratelimit, wasm ]
++      init_genesis: [ auth, authz, bank, feegrant, distribution, referral, staking, slashing, vote, genutil, upgrade, ibc, transfer, ratelimit, interchainaccounts, wasm ]
+       override_store_keys:
+         - module_name: auth
+           kv_store_key: acc
+@@ -35,6 +35,9 @@ modules:
+         - account: vote
+         - account: transfer
+           permissions: [ minter, burner ]
++        # Interchain Accounts (v2.4.0): the host keeper requires the module
++        # account to exist; it holds nothing and has no permissions.
++        - account: interchainaccounts
+       authority: vote
+   - name: bank
+     config:
+diff --git a/app/ibc.go b/app/ibc.go
+index 6479444..d82f282 100644
+--- a/app/ibc.go
++++ b/app/ibc.go
+@@ -11,6 +11,7 @@ import (
+ 	ratelimit "github.com/cosmos/ibc-apps/modules/rate-limiting/v10"
+ 	ratelimitkeeper "github.com/cosmos/ibc-apps/modules/rate-limiting/v10/keeper"
+ 	ratelimittypes "github.com/cosmos/ibc-apps/modules/rate-limiting/v10/types"
++	ica "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts"
+ 	ibctransfer "github.com/cosmos/ibc-go/v10/modules/apps/transfer"
+ 	ibctransferkeeper "github.com/cosmos/ibc-go/v10/modules/apps/transfer/keeper"
+ 	ibctransfertypes "github.com/cosmos/ibc-go/v10/modules/apps/transfer/types"
+@@ -113,6 +114,10 @@ func (app *AxmApp) setupIBC(appCodec codec.Codec, authority string) error {
+ 	// RecvPacket, acknowledgements and timeouts: IBC core -> ratelimit -> transfer.
+ 	ibcRouter.AddRoute(ibctransfertypes.ModuleName,
+ 		ratelimit.NewIBCMiddleware(app.RatelimitKeeper, ibctransfer.NewIBCModule(app.TransferKeeper)))
++	// Interchain Accounts (v2.4.0): routes icacontroller and icahost.
++	if err := app.setupICA(appCodec, authority, ibcRouter); err != nil {
++		return err
++	}
+ 	app.IBCKeeper.SetRouter(ibcRouter)
+ 
+ 	// IBC v2 (Eureka) is not enabled: the v2 router has no routes, so every v2
+@@ -123,6 +128,7 @@ func (app *AxmApp) setupIBC(appCodec codec.Codec, authority string) error {
+ 		ibc.NewAppModule(app.IBCKeeper),
+ 		ibctransfer.NewAppModule(app.TransferKeeper),
+ 		newRatelimitModule(appCodec, app.RatelimitKeeper),
++		app.icaAppModule(),
+ 	); err != nil {
+ 		return err
+ 	}
+@@ -149,6 +155,7 @@ func IBCModuleBasics() []module.AppModuleBasic {
+ 		ibc.AppModuleBasic{},
+ 		ibctransfer.AppModuleBasic{},
+ 		ratelimit.AppModuleBasic{},
++		ica.AppModuleBasic{},
+ 	}, ibcLightClientBasics()...)
+ }
+ 
+@@ -158,18 +165,18 @@ func IBCModuleBasics() []module.AppModuleBasic {
+ // ships IBC but offers no way to use it from the command line. x/ratelimit has
+ // queries only: its messages are signed by the authority, in an x/vote proposal.
+ func IBCTxCommands() []*cobra.Command {
+-	return []*cobra.Command{
++	return append([]*cobra.Command{
+ 		ibc.AppModuleBasic{}.GetTxCmd(),
+ 		ibctransfer.AppModuleBasic{}.GetTxCmd(),
+-	}
++	}, icaTxCommands()...)
+ }
+ 
+ func IBCQueryCommands() []*cobra.Command {
+-	return []*cobra.Command{
++	return append([]*cobra.Command{
+ 		ibc.AppModuleBasic{}.GetQueryCmd(),
+ 		ibctransfer.AppModuleBasic{}.GetQueryCmd(),
+ 		ratelimit.AppModuleBasic{}.GetQueryCmd(),
+-	}
++	}, icaQueryCommands()...)
+ }
+ 
+ // ibcLightClientBasics returns the light client implementations the chain
+diff --git a/app/ica.go b/app/ica.go
+new file mode 100644
+index 0000000..6282197
+--- /dev/null
++++ b/app/ica.go
+@@ -0,0 +1,100 @@
++package app
++
++import (
++	storetypes "cosmossdk.io/store/types"
++	"github.com/cosmos/cosmos-sdk/codec"
++	"github.com/cosmos/cosmos-sdk/runtime"
++	"github.com/spf13/cobra"
++
++	bankv1beta1 "github.com/cosmos/cosmos-sdk/x/bank/types"
++	ica "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts"
++	icacontroller "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller"
++	icacontrollerkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/keeper"
++	icacontrollertypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/types"
++	icahost "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host"
++	icahostkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/keeper"
++	icahosttypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/types"
++	ibctransfertypes "github.com/cosmos/ibc-go/v10/modules/apps/transfer/types"
++	porttypes "github.com/cosmos/ibc-go/v10/modules/core/05-port/types"
++
++	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
++	sdk "github.com/cosmos/cosmos-sdk/types"
++)
++
++// icaStoreKeys are the store keys added by Interchain Accounts (ICS-27) in
++// v2.4.0. They are kept apart from ibcStoreKeys, which v2.3.0 added, so that
++// each upgrade mounts exactly the stores it introduces.
++var icaStoreKeys = []string{
++	icacontrollertypes.StoreKey,
++	icahosttypes.StoreKey,
++}
++
++// icaHostAllowMessagesV240 is what an account on Axiome that is controlled
++// from another chain may do after v2.4.0: send coins, call a contract (a swap
++// on SPOT, for example) and send an ICS-20 transfer. The ibc-go default is
++// "*", every message of the chain, including staking, authz grants and votes;
++// x/vote can widen the list later with MsgUpdateParams of icahost.
++var icaHostAllowMessagesV240 = []string{
++	sdk.MsgTypeURL(&bankv1beta1.MsgSend{}),
++	sdk.MsgTypeURL(&wasmtypes.MsgExecuteContract{}),
++	sdk.MsgTypeURL(&ibctransfertypes.MsgTransfer{}),
++}
++
++// setupICA wires the controller and host submodules of Interchain Accounts.
++//
++// Like the rest of IBC on this chain they cannot be declared in app.yaml, so
++// they are built by hand. It is called from setupIBC, after the IBC keeper
++// exists and before the IBC router is sealed by SetRouter; it adds its two
++// routes to that router.
++//
++// The controller has no authentication module on top: an account on another
++// chain is registered and driven by MsgRegisterInterchainAccount and MsgSendTx,
++// signed by its owner. A contract is such an owner when it sends these
++// messages as CosmosMsg::Any (x/wasm allowlist); the owner is the contract
++// address, which wasmd checks is the signer.
++func (app *AxmApp) setupICA(appCodec codec.Codec, authority string, router *porttypes.Router) error {
++	controllerKey := storetypes.NewKVStoreKey(icacontrollertypes.StoreKey)
++	hostKey := storetypes.NewKVStoreKey(icahosttypes.StoreKey)
++	if err := app.RegisterStores(controllerKey, hostKey); err != nil {
++		return err
++	}
++
++	// The legacy param subspaces are nil for the same reason as in setupIBC:
++	// the modules start on self-managed params, nothing migrates from x/params.
++	app.ICAControllerKeeper = icacontrollerkeeper.NewKeeper(
++		appCodec,
++		runtime.NewKVStoreService(controllerKey),
++		nil,
++		app.IBCKeeper.ChannelKeeper,
++		app.IBCKeeper.ChannelKeeper,
++		app.MsgServiceRouter(),
++		authority,
++	)
++	app.ICAHostKeeper = icahostkeeper.NewKeeper(
++		appCodec,
++		runtime.NewKVStoreService(hostKey),
++		nil,
++		app.IBCKeeper.ChannelKeeper,
++		app.IBCKeeper.ChannelKeeper,
++		app.AccountKeeper,
++		app.MsgServiceRouter(),
++		app.GRPCQueryRouter(),
++		authority,
++	)
++
++	router.AddRoute(icacontrollertypes.SubModuleName, icacontroller.NewIBCMiddleware(app.ICAControllerKeeper))
++	router.AddRoute(icahosttypes.SubModuleName, icahost.NewIBCModule(app.ICAHostKeeper))
++	return nil
++}
++
++func (app *AxmApp) icaAppModule() ica.AppModule {
++	return ica.NewAppModule(&app.ICAControllerKeeper, &app.ICAHostKeeper)
++}
++
++func icaTxCommands() []*cobra.Command {
++	return []*cobra.Command{ica.AppModuleBasic{}.GetTxCmd()}
++}
++
++func icaQueryCommands() []*cobra.Command {
++	return []*cobra.Command{ica.AppModuleBasic{}.GetQueryCmd()}
++}
+diff --git a/app/ica_test.go b/app/ica_test.go
+new file mode 100644
+index 0000000..d1a1038
+--- /dev/null
++++ b/app/ica_test.go
+@@ -0,0 +1,60 @@
++package app
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	icacontrollertypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/types"
++	icahosttypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/types"
++	icatypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/types"
++)
++
++// The stores v2.4.0 mounts are exactly the ICA ones, and none of them was
++// already mounted by v2.3.0: a repeated key would fail the upgrade height.
++func TestICAStoreKeysV240(t *testing.T) {
++	require.Equal(t, []string{icacontrollertypes.StoreKey, icahosttypes.StoreKey}, upgradeStoreKeys[UpgradeNameV240])
++	require.Equal(t, ibcStoreKeys, upgradeStoreKeys[UpgradeNameV230])
++	for _, k := range icaStoreKeys {
++		require.NotContains(t, ibcStoreKeys, k)
++	}
++}
++
++// The app is wired with ICA: the module account exists (the host keeper
++// panics without it), both IBC routes are registered and the module is in the
++// module manager, so it is in the version map the next upgrade compares to.
++func TestICAWiring(t *testing.T) {
++	env := setupWasmTestEnv(t)
++	app := env.app
++
++	require.NotNil(t, app.AccountKeeper.GetModuleAddress(icatypes.ModuleName))
++	router := app.IBCKeeper.PortKeeper.Router
++	require.True(t, router.HasRoute(icacontrollertypes.SubModuleName))
++	require.True(t, router.HasRoute(icahosttypes.SubModuleName))
++	_, ok := app.ModuleManager.Modules[icatypes.ModuleName]
++	require.True(t, ok)
++	require.Contains(t, app.ModuleManager.GetVersionMap(), icatypes.ModuleName)
++}
++
++// After v2.4.0 the controller is on and the host runs only the listed messages,
++// never the ibc-go default "*".
++func TestSetICAParamsV240(t *testing.T) {
++	env := setupWasmTestEnv(t)
++	ctx, app := env.ctx, env.app
++
++	// what InitGenesis of a new module writes
++	app.ICAHostKeeper.SetParams(ctx, icahosttypes.DefaultParams())
++	app.ICAControllerKeeper.SetParams(ctx, icacontrollertypes.NewParams(false))
++
++	require.NoError(t, setICAParamsV240(ctx, app.ICAControllerKeeper, app.ICAHostKeeper))
++
++	host := app.ICAHostKeeper.GetParams(ctx)
++	require.True(t, host.HostEnabled)
++	require.Equal(t, []string{
++		"/cosmos.bank.v1beta1.MsgSend",
++		"/cosmwasm.wasm.v1.MsgExecuteContract",
++		"/ibc.applications.transfer.v1.MsgTransfer",
++	}, host.AllowMessages)
++	require.NotContains(t, host.AllowMessages, icahosttypes.AllowAllHostMsgs)
++	require.True(t, app.ICAControllerKeeper.GetParams(ctx).ControllerEnabled)
++}
+diff --git a/app/upgrades.go b/app/upgrades.go
+index cf57712..4f95ece 100755
+--- a/app/upgrades.go
++++ b/app/upgrades.go
+@@ -22,6 +22,11 @@ import (
+ 	"github.com/cosmos/cosmos-sdk/types/module"
+ 	// CosmWasm params
+ 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
++
++	icacontrollerkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/keeper"
++	icacontrollertypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/types"
++	icahostkeeper "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/keeper"
++	icahosttypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/host/types"
+ )
+ 
+ const UpgradeNameV102 = "v1.0.2"
+@@ -36,6 +41,11 @@ const UpgradeNameV221 = "v2.2.1"
+ // keys, so it needs a store loader in addition to a handler.
+ const UpgradeNameV230 = "v2.3.0"
+ 
++// UpgradeNameV240 introduces Interchain Accounts (ICS-27): the icacontroller
++// and icahost store keys, the controller enabled and the host enabled for a
++// short list of messages (icaHostAllowMessagesV240).
++const UpgradeNameV240 = "v2.4.0"
++
+ func (app *AxmApp) RegisterUpgradeHandlers() {
+ 	app.UpgradeKeeper.SetUpgradeHandler(
+ 		UpgradeNameV102,
+@@ -158,25 +168,63 @@ func (app *AxmApp) RegisterUpgradeHandlers() {
+ 		},
+ 	)
+ 
+-	app.setIBCStoreLoader()
++	app.UpgradeKeeper.SetUpgradeHandler(
++		UpgradeNameV240,
++		func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
++			// interchainaccounts is absent from fromVM, so RunMigrations calls
++			// its InitGenesis with the ibc-go defaults: controller enabled, host
++			// enabled with every message allowed ("*"). The host list is then
++			// narrowed before the block ends, so no packet ever runs under "*".
++			vm, err := app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
++			if err != nil {
++				return nil, err
++			}
++			if err := setICAParamsV240(sdk.UnwrapSDKContext(ctx), app.ICAControllerKeeper, app.ICAHostKeeper); err != nil {
++				return nil, err
++			}
++			return vm, nil
++		},
++	)
++
++	app.setUpgradeStoreLoader()
++}
++
++// setICAParamsV240 enables the ICA controller and the host for the messages of
++// icaHostAllowMessagesV240 only.
++func setICAParamsV240(ctx sdk.Context, controller icacontrollerkeeper.Keeper, host icahostkeeper.Keeper) error {
++	hostParams := icahosttypes.NewParams(true, icaHostAllowMessagesV240)
++	if err := hostParams.Validate(); err != nil {
++		return err
++	}
++	host.SetParams(ctx, hostParams)
++	controller.SetParams(ctx, icacontrollertypes.NewParams(true))
++	ctx.Logger().Info("Interchain Accounts enabled", "host_allow_messages", hostParams.AllowMessages)
++	return nil
++}
++
++// upgradeStoreKeys are the store keys each upgrade adds.
++var upgradeStoreKeys = map[string][]string{
++	UpgradeNameV230: ibcStoreKeys,
++	UpgradeNameV240: icaStoreKeys,
+ }
+ 
+-// setIBCStoreLoader mounts the store keys introduced by IBC when the chain
+-// reaches the upgrade height. Without it the node halts at that height with a
++// setUpgradeStoreLoader mounts the store keys introduced by an upgrade when the
++// chain reaches its height. Without it the node halts at that height with a
+ // missing store error, because the keys are registered in the app but have never
+ // been written to disk.
+-func (app *AxmApp) setIBCStoreLoader() {
++func (app *AxmApp) setUpgradeStoreLoader() {
+ 	upgradeInfo, err := app.UpgradeKeeper.ReadUpgradeInfoFromDisk()
+ 	if err != nil {
+ 		panic(err)
+ 	}
+ 
+-	if upgradeInfo.Name != UpgradeNameV230 || app.UpgradeKeeper.IsSkipHeight(upgradeInfo.Height) {
++	added, ok := upgradeStoreKeys[upgradeInfo.Name]
++	if !ok || app.UpgradeKeeper.IsSkipHeight(upgradeInfo.Height) {
+ 		return
+ 	}
+ 
+ 	app.SetStoreLoader(upgradetypes.UpgradeStoreLoader(upgradeInfo.Height, &storetypes.StoreUpgrades{
+-		Added: ibcStoreKeys,
++		Added: added,
+ 	}))
+ }
+ 
+diff --git a/x/wasm/stargate.go b/x/wasm/stargate.go
+index 6e760a4..39f914e 100644
+--- a/x/wasm/stargate.go
++++ b/x/wasm/stargate.go
+@@ -7,16 +7,26 @@ import (
+ 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+ 	sdk "github.com/cosmos/cosmos-sdk/types"
+ 	"github.com/cosmos/gogoproto/proto"
++
++	icacontrollertypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/types"
++	ibctransfertypes "github.com/cosmos/ibc-go/v10/modules/apps/transfer/types"
+ )
+ 
+ // stargateMsgAllowlist lists the messages contracts may send as
+ // CosmosMsg::Stargate (CosmosMsg::Any since CosmWasm 2.0, wasmvm reads both):
+-// joining the referral tree and burning partner fees.
++// joining the referral tree and burning partner fees; since v2.4.0 also
++// registering and driving an interchain account and sending an ICS-20
++// transfer.
+ // wasmd additionally requires every signer of the message to be the contract,
+-// so a contract can only register or burn for itself.
++// so a contract can only register or burn for itself, own only its own
++// interchain accounts and transfer only its own coins. Transfers go through
++// the rate limits like any other.
+ var stargateMsgAllowlist = map[string]struct{}{
+-	sdk.MsgTypeURL(&referraltypes.MsgRegisterReferral{}): {},
+-	sdk.MsgTypeURL(&referraltypes.MsgBurnPartnerFee{}):   {},
++	sdk.MsgTypeURL(&referraltypes.MsgRegisterReferral{}):               {},
++	sdk.MsgTypeURL(&referraltypes.MsgBurnPartnerFee{}):                 {},
++	sdk.MsgTypeURL(&icacontrollertypes.MsgRegisterInterchainAccount{}): {},
++	sdk.MsgTypeURL(&icacontrollertypes.MsgSendTx{}):                    {},
++	sdk.MsgTypeURL(&ibctransfertypes.MsgTransfer{}):                    {},
+ }
+ 
+ // encodeAllowedStargateMsg decodes allowlisted Stargate messages with the
+@@ -33,7 +43,7 @@ func encodeAllowedStargateMsg(unpacker codectypes.AnyUnpacker) func(sdk.Context,
+ 
+ // stargateQueryAllowlist lists the queries contracts may run as
+ // QueryRequest::Stargate and, since CosmWasm 2.0, QueryRequest::Grpc: every
+-// referral query. They read state deterministically and are paid for with the
++// referral query and, since v2.4.0, the address of an interchain account. They read state deterministically and are paid for with the
+ // contract's gas. wasmd hands a Stargate response to the contract as JSON, a
+ // Grpc response as protobuf.
+ func stargateQueryAllowlist() wasmkeeper.AcceptedQueries {
+@@ -44,5 +54,8 @@ func stargateQueryAllowlist() wasmkeeper.AcceptedQueries {
+ 		"/axiome.referral.v1beta1.Query/Params":      func() proto.Message { return &referraltypes.ParamsResponse{} },
+ 		"/axiome.referral.v1beta1.Query/Children":    func() proto.Message { return &referraltypes.ChildrenResponse{} },
+ 		"/axiome.referral.v1beta1.Query/Exists":      func() proto.Message { return &referraltypes.ExistsResponse{} },
++		"/ibc.applications.interchain_accounts.controller.v1.Query/InterchainAccount": func() proto.Message {
++			return &icacontrollertypes.QueryInterchainAccountResponse{}
++		},
+ 	}
+ }
+diff --git a/x/wasm/stargate_test.go b/x/wasm/stargate_test.go
+index 1722ce1..4d3356c 100644
+--- a/x/wasm/stargate_test.go
++++ b/x/wasm/stargate_test.go
+@@ -23,6 +23,14 @@ import (
+ 	moduletestutil "github.com/cosmos/cosmos-sdk/types/module/testutil"
+ 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+ 	"github.com/stretchr/testify/require"
++
++	ica "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts"
++	icacontrollertypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/controller/types"
++	icatypes "github.com/cosmos/ibc-go/v10/modules/apps/27-interchain-accounts/types"
++	ibctransfer "github.com/cosmos/ibc-go/v10/modules/apps/transfer"
++	ibctransfertypes "github.com/cosmos/ibc-go/v10/modules/apps/transfer/types"
++	clienttypes "github.com/cosmos/ibc-go/v10/modules/core/02-client/types"
++	channeltypes "github.com/cosmos/ibc-go/v10/modules/core/04-channel/types"
+ )
+ 
+ func testEncodingConfig() moduletestutil.TestEncodingConfig {
+@@ -44,11 +52,35 @@ func requireUnsupported(t *testing.T, err error) {
+ 
+ func TestStargateMsgAllowlist(t *testing.T) {
+ 	require.Equal(t, map[string]struct{}{
+-		"/axiome.referral.v1beta1.MsgRegisterReferral": {},
+-		"/axiome.referral.v1beta1.MsgBurnPartnerFee":   {},
++		"/axiome.referral.v1beta1.MsgRegisterReferral":                                     {},
++		"/axiome.referral.v1beta1.MsgBurnPartnerFee":                                       {},
++		"/ibc.applications.interchain_accounts.controller.v1.MsgRegisterInterchainAccount": {},
++		"/ibc.applications.interchain_accounts.controller.v1.MsgSendTx":                    {},
++		"/ibc.applications.transfer.v1.MsgTransfer":                                        {},
+ 	}, stargateMsgAllowlist)
+ }
+ 
++func TestStargateEncoderAcceptsICAAndTransferMsgs(t *testing.T) {
++	contract := sdk.AccAddress(bytes.Repeat([]byte{0x9}, 20))
++	cdc := moduletestutil.MakeTestEncodingConfig(referral.AppModuleBasic{}, ica.AppModuleBasic{}, ibctransfer.AppModuleBasic{}).Codec
++	encoders := axmMessageEncoders(cdc)
++
++	for name, msg := range map[string]sdk.Msg{
++		"register": icacontrollertypes.NewMsgRegisterInterchainAccount("connection-0", contract.String(), "", channeltypes.ORDERED),
++		"send tx": icacontrollertypes.NewMsgSendTx(contract.String(), "connection-0", 600_000_000_000,
++			icatypes.InterchainAccountPacketData{Type: icatypes.EXECUTE_TX, Data: []byte{0x1}}),
++		"transfer": ibctransfertypes.NewMsgTransfer("transfer", "channel-0", sdk.NewCoin("uaxm", math.NewInt(5)),
++			contract.String(), "cosmos1to", clienttypes.ZeroHeight(), 600_000_000_000, ""),
++	} {
++		t.Run(name, func(t *testing.T) {
++			got, err := encoders.Any(gasCtx(), contract, stargateMsgOf(t, msg))
++			require.NoError(t, err)
++			require.Len(t, got, 1)
++			require.Equal(t, msg, got[0])
++		})
++	}
++}
++
+ func TestStargateEncoderAcceptsReferralMsgs(t *testing.T) {
+ 	contract := sdk.AccAddress(bytes.Repeat([]byte{0x5}, 20))
+ 	referrer := sdk.AccAddress(bytes.Repeat([]byte{0x6}, 20))
+@@ -162,9 +194,10 @@ func TestStargateQueryAllowlist(t *testing.T) {
+ 	router := baseapp.NewGRPCQueryRouter()
+ 	router.SetInterfaceRegistry(encCfg.InterfaceRegistry)
+ 	referraltypes.RegisterQueryServer(router, &existsQueryServer{})
++	icacontrollertypes.RegisterQueryServer(router, &icacontrollertypes.UnimplementedQueryServer{})
+ 
+ 	allowlist := stargateQueryAllowlist()
+-	require.Len(t, allowlist, 6)
++	require.Len(t, allowlist, 7)
+ 	for path := range allowlist {
+ 		require.NotNil(t, router.Route(path), "no route for %s", path)
+ 	}
+-- 
+2.43.0
+
