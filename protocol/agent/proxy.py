@@ -111,7 +111,7 @@ class Config:
         self.rest = env.get("REST", "https://axm-lcd.trickle.pro")
         self.node = env.get("NODE", "https://api-chain.axiomechain.org")
         self.chain_id = env.get("CHAIN_ID", "axiome-3")
-        self.gas_prices = env.get("GAS_PRICES", "0.0025uaxm")
+        self.gas_prices = env.get("GAS_PRICES", "0.05uaxm")
         #: Сколько ждать, пока оплата задания попадёт в блок, с. В декабре
         #: 2026 axiome-3 включал сделки в блок за 2–5 минут, а 90 с
         #: хватало не всегда: прокси отвечал 502, хотя оплата позже
