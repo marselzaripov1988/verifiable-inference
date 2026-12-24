@@ -197,7 +197,18 @@ def main(argv):
     for d in ds:
         s = tryget(LCD, "/cosmos/bank/v1beta1/supply/by_denom?denom=" + urllib.parse.quote(d["ibc"]))
         d["supply"] = (s.get("amount") or {}).get("amount", s)
+    for d in ds:
+        own = tryget(LCD, "/cosmos/bank/v1beta1/denom_owners/" + urllib.parse.quote(d["ibc"], safe="") + "?pagination.limit=50")
+        owners = []
+        for o in own.get("denom_owners") or []:
+            a, amt = o.get("address"), (o.get("balance") or {}).get("amount")
+            ci = tryget(LCD, f"/cosmwasm/wasm/v1/contract/{a}").get("contract_info") or {}
+            owners.append({"address": a, "amount": amt, "code_id": ci.get("code_id"), "label": ci.get("label")})
+        d["owners"] = sorted(owners, key=lambda o: -int(o["amount"] or 0))
     r["denoms"] = ds
+    # промежуточные переходы через сеть контрагента: куда ведут её каналы
+    hops = {d["path"].split("/")[3] for d in ds if d["path"].count("/") >= 3}
+    r["remote_hops"] = {}
     try:
         r["pools"], r["pools_scanned"], r["names"] = pools_with(LCD, {d["ibc"] for d in ds})
     except Exception as e:  # noqa: BLE001
@@ -206,6 +217,9 @@ def main(argv):
     if rb and remote_ch:
         r["remote_lcd"] = rb
         r["remote"] = channel_side(rb.rstrip("/"), "transfer", remote_ch)
+        for h in hops:
+            cs = tryget(rb.rstrip("/"), f"/ibc/core/channel/v1/channels/{h}/ports/transfer/client_state")
+            r["remote_hops"][h] = ((cs.get("identified_client_state") or {}).get("client_state") or {}).get("chain_id")
         esc = tryget(rb.rstrip("/"), f"/ibc/apps/transfer/v1/channels/{remote_ch}/escrow_address")
         if "escrow_address" in esc:
             r["remote_escrow_balances"] = tryget(
@@ -248,6 +262,8 @@ def report(r):
     L += ["", "## Номиналы, пришедшие по каналу", ""]
     for d in r.get("denoms") or []:
         L.append(f"- {d['base']} ({d['path']}) = {d['ibc']}, в обращении {d.get('supply')}.")
+        for o in (d.get("owners") or [])[:8]:
+            L.append(f"  - держатель {o['address']}: {o['amount']}" + (f", контракт кода {o['code_id']} «{o['label']}»" if o['code_id'] else ""))
     if not r.get("denoms"):
         L.append("- нет")
     names = r.get("names") or {}
@@ -260,6 +276,8 @@ def report(r):
     if r.get("remote"):
         L += [""] + side_lines(f"Сторона {r.get('remote_chain')} ({r.get('remote_lcd')})", r["remote"])
         L.append(f"- Escrow канала там: {json.dumps(r.get('remote_escrow_balances'), ensure_ascii=False)}.")
+        for h, c in (r.get("remote_hops") or {}).items():
+            L.append(f"- Промежуточный канал {h} в {r.get('remote_chain')} ведёт в сеть {c}.")
     return "\n".join(L) + "\n"
 
 
