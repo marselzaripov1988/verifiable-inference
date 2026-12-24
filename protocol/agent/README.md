@@ -116,7 +116,7 @@ python3 -u protocol/agent/proxy.py
 | `MAX_CHARS` | `8000` | предел длины запроса |
 | `CHAT_TEMPLATE` | `auto` | шаблон диалога по модели реестра |
 | `REST` | `https://axm-lcd.trickle.pro` | LCD: чтение цепочки, симуляция газа, отправка сделок |
-| `GAS_PRICES` | `0.0025uaxm` | цена газа; запрос обходится примерно в 400–500 uaxm газа сверх цены |
+| `GAS_PRICES` | `0.05uaxm` | цена газа; `axiome-3` не принимает сделки дешевле `0.05uaxm` |
 | `CHAIN_ID`, `DB`, `PROMPTS_DIR` | `axiome-3`, `./agent.sqlite`, `./prompts` | сеть и файлы. Сеть LCD сверяется перед первой подписью |
 | `NODE`, `AXMD_HOME`, `KEYRING_BACKEND` | Axiome | только для `SIGNER=axmd` |
 

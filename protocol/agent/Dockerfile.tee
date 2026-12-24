@@ -1,0 +1,13 @@
+# Корень образа агента для AMD SEV-SNP: прокси из Dockerfile и snpguest.
+# Собирается через build_tee_root.sh, отдельно запускать не нужно.
+ARG BASE
+FROM ${BASE}
+# snpguest 0.11.0, та же сборка, что прошла аттестацию на VPSBG и Onidel.
+COPY --chmod=0755 snpguest /usr/local/bin/snpguest
+# Торговым ботам в измеряемом образе с ключом агента делать нечего.
+RUN echo "51b4d3eafd4f5a68bc3b2dc2fb858253b37790ea691b927266bde5ebfdc2a9a8  /usr/local/bin/snpguest" | sha256sum -c - \
+ && cd /app/protocol/agent \
+ && find . -type f ! -name proxy.py ! -name keytool.py ! -name 'tee_*.py' \
+      ! -name test_proxy.py ! -name test_tee_snp.py ! -name test_tee_runtime.py -delete \
+ && export PYTHONDONTWRITEBYTECODE=1 \
+ && python3 test_proxy.py >/dev/null && python3 test_tee_snp.py && python3 test_tee_runtime.py
