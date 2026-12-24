@@ -12,6 +12,7 @@ on:
     branches: [ibc-terra]
     paths:
       - protocol/ibc-arb/channel_check.py
+      - protocol/ibc-arb/usdc_check.py
       - .github/workflows/channel-check.yml
 
 permissions:
@@ -38,6 +39,16 @@ jobs:
               part = t[i:i + 3900]
               print(f"::notice title=channel {i // 3900}::" + part.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           PY
+      - name: USDC в Axiome
+        continue-on-error: true
+        working-directory: protocol/ibc-arb
+        run: |
+          python3 usdc_check.py -o usdc.md
+          python3 - <<'PY'
+          t = open("usdc.md").read()
+          for i in range(0, min(len(t), 4 * 3900), 3900):
+              print(f"::notice title=usdc {i // 3900}::" + t[i:i + 3900].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          PY
       - name: цены CoinGecko
         continue-on-error: true
         run: |
@@ -47,4 +58,6 @@ jobs:
         if: always()
         with:
           name: channel
-          path: protocol/ibc-arb/channel.*
+          path: |
+            protocol/ibc-arb/channel.*
+            protocol/ibc-arb/usdc.md
