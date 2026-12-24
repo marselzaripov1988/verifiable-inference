@@ -85,6 +85,34 @@ def relayers(d, msg_type):
     return out, times
 
 
+def probe_contract(base, a):
+    """Ответы контракта-держателя на запросы, которыми обычно описывают пул."""
+    out = {}
+    for q in ({"info": {}}, {"pool": {}}, {"pair": {}}, {"config": {}}, {"fee": {}}):
+        try:
+            out[next(iter(q))] = smart(base, a, q)
+        except Exception as e:  # noqa: BLE001
+            out[next(iter(q))] = "нет: " + str(e)[:80]
+    return out
+
+
+def remote_holders(base, denom):
+    """Держатели номинала в сети контрагента, с ответами контрактов-пулов."""
+    own = tryget(base, "/cosmos/bank/v1beta1/denom_owners/" + urllib.parse.quote(denom, safe="") + "?pagination.limit=20")
+    res = []
+    for o in (own.get("denom_owners") or [])[:10]:
+        a = o.get("address")
+        ci = tryget(base, f"/cosmwasm/wasm/v1/contract/{a}").get("contract_info") or {}
+        h = {"address": a, "amount": (o.get("balance") or {}).get("amount"),
+             "code_id": ci.get("code_id"), "label": ci.get("label")}
+        if ci.get("code_id"):
+            h["queries"] = probe_contract(base, a)
+        res.append(h)
+    if "_error" in own:
+        res.append({"error": own["_error"]})
+    return res
+
+
 def channel_side(base, port, ch):
     r = {}
     c = tryget(base, f"/ibc/core/channel/v1/channels/{ch}/ports/{port}")
@@ -203,7 +231,10 @@ def main(argv):
         for o in own.get("denom_owners") or []:
             a, amt = o.get("address"), (o.get("balance") or {}).get("amount")
             ci = tryget(LCD, f"/cosmwasm/wasm/v1/contract/{a}").get("contract_info") or {}
-            owners.append({"address": a, "amount": amt, "code_id": ci.get("code_id"), "label": ci.get("label")})
+            o = {"address": a, "amount": amt, "code_id": ci.get("code_id"), "label": ci.get("label")}
+            if ci.get("code_id"):
+                o["queries"] = probe_contract(LCD, a)
+            owners.append(o)
         d["owners"] = sorted(owners, key=lambda o: -int(o["amount"] or 0))
     r["denoms"] = ds
     # промежуточные переходы через сеть контрагента: куда ведут её каналы
@@ -217,6 +248,17 @@ def main(argv):
     if rb and remote_ch:
         r["remote_lcd"] = rb
         r["remote"] = channel_side(rb.rstrip("/"), "transfer", remote_ch)
+        import hashlib
+        r["remote_denoms"] = {}
+        for d in ds:
+            # тот же токен в сети контрагента: путь без нашего первого перехода
+            rest = d["full"].split("/", 2)[2] if d["path"] else None
+            rd = ("ibc/" + hashlib.sha256(rest.encode()).hexdigest().upper()) if rest and "/" in rest else (rest or d["base"])
+            meta = tryget(rb.rstrip("/"), "/cosmos/bank/v1beta1/denoms_metadata/" + urllib.parse.quote(rd, safe=""))
+            sup = tryget(rb.rstrip("/"), "/cosmos/bank/v1beta1/supply/by_denom?denom=" + urllib.parse.quote(rd))
+            r["remote_denoms"][d["base"]] = {"denom": rd, "metadata": meta.get("metadata", meta),
+                                             "supply": (sup.get("amount") or {}).get("amount", sup),
+                                             "holders": remote_holders(rb.rstrip("/"), rd)}
         for h in hops:
             cs = tryget(rb.rstrip("/"), f"/ibc/core/channel/v1/channels/{h}/ports/transfer/client_state")
             r["remote_hops"][h] = ((cs.get("identified_client_state") or {}).get("client_state") or {}).get("chain_id")
@@ -264,6 +306,9 @@ def report(r):
         L.append(f"- {d['base']} ({d['path']}) = {d['ibc']}, в обращении {d.get('supply')}.")
         for o in (d.get("owners") or [])[:8]:
             L.append(f"  - держатель {o['address']}: {o['amount']}" + (f", контракт кода {o['code_id']} «{o['label']}»" if o['code_id'] else ""))
+            for k, v in (o.get("queries") or {}).items():
+                if not (isinstance(v, str) and v.startswith("нет")):
+                    L.append(f"    - {k}: {json.dumps(v, ensure_ascii=False)[:600]}")
     if not r.get("denoms"):
         L.append("- нет")
     names = r.get("names") or {}
@@ -276,6 +321,13 @@ def report(r):
     if r.get("remote"):
         L += [""] + side_lines(f"Сторона {r.get('remote_chain')} ({r.get('remote_lcd')})", r["remote"])
         L.append(f"- Escrow канала там: {json.dumps(r.get('remote_escrow_balances'), ensure_ascii=False)}.")
+        for b, rd in (r.get("remote_denoms") or {}).items():
+            L.append(f"- {b} там = {rd['denom']}, в обращении {rd['supply']}, метаданные {json.dumps(rd['metadata'], ensure_ascii=False)[:400]}.")
+            for h in rd["holders"]:
+                L.append(f"  - держатель {h.get('address')}: {h.get('amount')}" + (f", контракт кода {h['code_id']} «{h['label']}»" if h.get('code_id') else "") + (f" {h['error']}" if h.get('error') else ""))
+                for k, v in (h.get("queries") or {}).items():
+                    if not (isinstance(v, str) and v.startswith("нет")):
+                        L.append(f"    - {k}: {json.dumps(v, ensure_ascii=False)[:600]}")
         for h, c in (r.get("remote_hops") or {}).items():
             L.append(f"- Промежуточный канал {h} в {r.get('remote_chain')} ведёт в сеть {c}.")
     return "\n".join(L) + "\n"
