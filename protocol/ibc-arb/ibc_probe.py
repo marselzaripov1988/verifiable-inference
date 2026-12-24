@@ -39,7 +39,8 @@ class Lcd:
     def get(self, path):
         """(статус, данные): статус "ok", ABSENT или FAIL."""
         req = urllib.request.Request(self.url + path,
-                                     headers={"User-Agent": "ibc-probe"})
+                                     headers={"User-Agent": "ibc-probe",
+                                              "Accept-Encoding": "identity"})
         try:
             with self.opener(req, timeout=20) as r:
                 return "ok", json.load(r)
