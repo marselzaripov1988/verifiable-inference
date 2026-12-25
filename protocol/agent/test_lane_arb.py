@@ -70,6 +70,8 @@ class Base(unittest.TestCase):
         self.node, self.lane = SafeNode(), FakeLane()
         self.wallet = wl.Wallet(SAFE, KEY, gas_prices="1.5uaxm")
         self.wallet.account = lambda: (7, 41)
+        self.sent = []
+        self.wallet._broadcast = self.sent.append
 
     def bot(self, live=True, **cfg):
         t = [1000.0]
@@ -165,8 +167,42 @@ class Rounds(Base):
         b = self.bot()
         self.node.txs = [TRIGGER]
         b.step()
-        self.assertEqual(len(self.kinds(b, "lane_failed")), 1)
+        self.assertEqual(len(self.kinds(b, "send_failed")), 1)
         self.assertEqual(b.waiting, {})
+
+
+class Mempool(Base):
+    def test_same_transaction_both_ways(self):
+        b = self.bot(send_to=["lane", "mempool"])
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual([g[1] for g in self.lane.got], self.sent)
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["lane", "mempool"])
+        self.assertEqual(b.day["sent"], 1)
+
+    def test_not_behind_a_rival(self):
+        b = self.bot(send_to=["lane", "mempool"], min_profit="50000000")
+        self.node.txs = [TRIGGER, RIVAL]
+        b.step()
+        self.assertEqual((len(self.lane.got), self.sent), (1, []))
+        b = self.bot(send_to=["mempool"], min_profit="50000000")
+        b.step()
+        self.assertEqual(self.sent, [])
+        self.assertIn("соперник", self.kinds(b, "skip")[0]["why"])
+
+    def test_one_way_may_fail(self):
+        self.lane.error = "узел не ответил"
+        b = self.bot(send_to=["lane", "mempool"])
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["mempool"])
+        self.assertEqual(len(self.kinds(b, "send_failed")), 1)
+
+    def test_lane_only_by_default(self):
+        self.node.txs = [TRIGGER]
+        self.bot().step()
+        self.assertEqual((len(self.lane.got), self.sent), (1, []))
 
 
 class Outcomes(Base):
@@ -294,6 +330,12 @@ class Config(unittest.TestCase):
         cfg = self.load(account=SAFE, key_file="/нет/такого")
         self.assertTrue(cfg["dry_run"])
         self.assertIsNone(la.build(cfg).wallet)
+
+    def test_ways(self):
+        for bad in ([], ["wire"]):
+            with self.assertRaisesRegex(SystemExit, "send_to"):
+                self.load(account=SAFE, send_to=bad)
+        self.load(account=SAFE, dry_run=False, key_file="k", send_to=["mempool"])
 
     def test_required(self):
         with self.assertRaises(SystemExit):

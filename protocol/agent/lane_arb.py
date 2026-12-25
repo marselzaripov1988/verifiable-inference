@@ -7,9 +7,15 @@
 поэтому круг считается отдельно за каждым ожидающим обменом, а те, кто
 стоит в мемпуле дальше (в том числе соперник), расчёту не мешают.
 
-Подписанный круг уходит только узлу валидатора (`POST /backrun`), в общий
-мемпул не рассылается. Если ближайшие блоки собирает другой валидатор,
-круг пропадает без комиссии.
+Куда уходит подписанный круг, задаёт `send_to`:
+
+  * `lane` — только узлу валидатора (`POST /backrun`). Если ближайшие блоки
+    собирает другой валидатор, круг пропадает без комиссии;
+  * `mempool` — в общий мемпул, в блок любого валидатора. Место в блоке —
+    в порядке прихода, поэтому круг считается за всем, что уже ждёт. Если
+    соперник встанет раньше, круг откатится, а комиссия спишется;
+  * оба сразу — одна и та же транзакция. Узел валидатора переставит её
+    вплотную к обмену, два раза она пройти не может.
 
 По умолчанию `dry_run: true`: ключ не читается, сделок нет.
 
@@ -35,6 +41,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
 
 import mempool_arb as mem  # noqa: E402
+import tx  # noqa: E402  (protocol/daemon)
 import wallet as wl  # noqa: E402  (protocol/daemon)
 
 log = logging.getLogger("lane")
@@ -47,6 +54,7 @@ DEFAULTS = {
     "chain_id": "axiome-3",
     "gas_prices": "1.5uaxm",
     "start": "uaxm",
+    "send_to": ["lane"],           # "lane", "mempool" или оба
     "lane_url": "http://127.0.0.1:26680",
     "lane_token_file": "",
     "lane_blocks": 2,              # на сколько блоков вперёд годен круг
@@ -171,6 +179,9 @@ class LaneBot(mem.Watcher):
         cfg = {**self.cfg, "max_trade": self.room,
                "gas_base": int(self.cfg["gas_limit_base"] * self.price),
                "gas_per_hop": int(self.cfg["gas_limit_per_hop"] * self.price)}
+        # Для общего мемпула круг выгоден, только если он выгоден и за всем,
+        # что уже ждёт: перед соперником он там не встанет.
+        end = {p: snap[p] for p in self.pools}
         best = None
         for h, s, touched in after:
             if any(c[0] == own for c in self.known[h]):
@@ -183,16 +194,24 @@ class LaneBot(mem.Watcher):
         if best is None:
             return
         busy = own and any(c[0] == own for h in hashes for c in self.known[h])
-        self.offer(*best, busy)
+        self.offer(*best, busy, self.still_pays(best[1], end))
 
-    def offer(self, trigger, o, busy):
+    def still_pays(self, o, snap):
+        """Тот же круг и лот на резервах после всего мемпула."""
+        route = mem.routes.requote(o.route, snap, mem.share(self.fees))
+        return route is not None and \
+            mem.routes.at_size(route, o.amount, o.gas).net >= int(self.cfg["min_profit"])
+
+    def offer(self, trigger, o, busy, pays_last):
         info = {"trigger": trigger, "height": self.height,
                 "route": o.name(self.names), "amount": o.amount,
                 "gross": o.gross, "fee": o.gas, "net": o.net}
         w = {"at": self.clock(), "from": self.height + 1, "net": o.net,
              "pools": {x.pool for x in o.route}, "own": None}
         day = self._today()
-        why = "ждёт другая сделка кошелька" if busy else \
+        ways = [x for x in self.cfg["send_to"] if x == "lane" or pays_last]
+        why = "в общем мемпуле уже стоит соперник" if not ways else \
+            "ждёт другая сделка кошелька" if busy else \
             "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
             "предел неудач на сутки" if day["failed"] >= int(self.cfg["max_failed_day"]) else \
             self.node.refusal(self.raws[trigger])
@@ -200,17 +219,27 @@ class LaneBot(mem.Watcher):
             self.journal("skip", why=why, **info)
             return
         if self.cfg["dry_run"]:
-            self.journal("lane_dry", latency_ms=self.since(trigger), **info)
+            self.journal("lane_dry", ways=ways, latency_ms=self.since(trigger), **info)
         else:
             raw = self.sign(o)
-            try:
-                w["own"] = self.lane.put(trigger, raw, self.height +
-                                         int(self.cfg["lane_blocks"]))
-            except LaneError as e:
-                self.journal("lane_failed", error=str(e)[:300], **info)
+            sent, errors = [], []
+            for way in ways:
+                try:
+                    if way == "lane":
+                        self.lane.put(trigger, raw, self.height +
+                                      int(self.cfg["lane_blocks"]))
+                    else:
+                        self.wallet._broadcast(raw)
+                    sent.append(way)
+                except (LaneError, tx.TxFailed) as e:
+                    errors.append(f"{way}: {e}"[:300])
+            if errors:
+                self.journal("send_failed", errors=errors, **info)
+            if not sent:
                 return
+            w["own"] = mem.tx_hash(raw)
             self._count("sent")
-            self.journal("lane_sent", txhash=w["own"],
+            self.journal("sent", txhash=w["own"], ways=sent,
                          latency_ms=self.since(trigger), **info)
         self.waiting[trigger] = w
 
@@ -303,7 +332,12 @@ class Node(mem.Node):
 def load_config(path):
     with open(path, encoding="utf-8") as f:
         cfg = {**DEFAULTS, **json.load(f)}
-    need = ["account"] + ([] if cfg["dry_run"] else ["key_file", "lane_token_file"])
+    ways = cfg["send_to"]
+    if not ways or set(ways) - {"lane", "mempool"}:
+        raise SystemExit(f"send_to: \"lane\", \"mempool\" или оба, а не {ways}")
+    need = ["account"]
+    if not cfg["dry_run"]:
+        need += ["key_file"] + ["lane_token_file"] * ("lane" in ways)
     missing = [k for k in need if not cfg[k]]
     if missing:
         raise SystemExit("в настройках нет " + ", ".join(missing))
