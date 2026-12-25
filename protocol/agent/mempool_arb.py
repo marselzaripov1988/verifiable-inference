@@ -335,6 +335,7 @@ class Watcher:
         self.snap, self.height = {}, 0
         self.seen = {}             # хэш → когда увидели
         self.known = {}            # хэш → разобранные вызовы
+        self.raws = {}             # хэш → байты, только текущий мемпул
         self.last = ()             # мемпул прошлого шага: (высота, хэши)
         self.waiting = {}          # хэш обмена → расчёт, ждущий исхода
         self.done = {}             # хэш обмена → когда о нём записали
@@ -414,6 +415,7 @@ class Watcher:
             self.seen.setdefault(h, now)
             if h not in self.known:
                 self.known[h] = tx_calls(raw)
+        self.raws = dict(zip(hashes, raws))
         state = (self.height, tuple(hashes))
         if state != self.last:
             self.last = state
@@ -421,7 +423,8 @@ class Watcher:
         self.outcomes()
         self.forget(set(hashes))
 
-    def consider(self, hashes):
+    def fill(self, hashes):
+        """Дочитать пулы, которых нет в срезе, но которые трогает мемпул."""
         # Обмен может начаться в пуле вне кругов и закончиться в нашем
         # (pass_through_swap): такой пул дочитываем, до следующего блока.
         need = {c for h in hashes for _, c, _ in self.known[h]
@@ -429,6 +432,13 @@ class Watcher:
         if need:
             self.fees.update(self._all(self._fee, need - self.fees.keys()))
             self.snap = {**self.snap, **self._all(self._reserves, need)}
+
+    def landed(self, w, hashes, codes, k):
+        """Что ещё записать об исходе: обмен стоит в блоке на месте k."""
+        return {}
+
+    def consider(self, hashes):
+        self.fill(hashes)
         inside = set(self.pools)
         snap, touched, trigger = self.snap, set(), None
         for h in hashes:
@@ -476,7 +486,8 @@ class Watcher:
                         break
                 self.journal("outcome", trigger=trig, height=w["from"],
                              position=k, trigger_ok=codes[k] == 0,
-                             same_block_rival=rival, net=w["net"])
+                             same_block_rival=rival, net=w["net"],
+                             **self.landed(w, hs, codes, k))
                 del self.waiting[trig]
                 break
             else:

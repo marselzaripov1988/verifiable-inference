@@ -1,0 +1,13 @@
+[Unit]
+Description=Сторож колец без AXM (только чтение, без ключей)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/ring-watch
+ExecStart=/usr/bin/python3 -u /root/ring-watch/ring_watch.py --dir /root/ring-watch
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

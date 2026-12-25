@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Круги сразу за чужим обменом через узел своего валидатора.
+
+Мемпул, резервы и расчёт — из `mempool_arb.py`. Отличие в том, куда встаёт
+круг. Там он встал бы за всем, что уже ждёт в мемпуле. Узел валидатора с
+дополнением `[backrun]` ставит нашу транзакцию сразу после названной чужой,
+поэтому круг считается отдельно за каждым ожидающим обменом, а те, кто
+стоит в мемпуле дальше (в том числе соперник), расчёту не мешают.
+
+Подписанный круг уходит только узлу валидатора (`POST /backrun`), в общий
+мемпул не рассылается. Если ближайшие блоки собирает другой валидатор,
+круг пропадает без комиссии.
+
+По умолчанию `dry_run: true`: ключ не читается, сделок нет.
+
+    python3 lane_arb.py --config lane.json --check
+    python3 lane_arb.py --config lane.json
+
+Только стандартная библиотека Python 3.10+.
+"""
+import argparse
+import base64
+import json
+import logging
+import math
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from decimal import Decimal
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
+
+import mempool_arb as mem  # noqa: E402
+import wallet as wl  # noqa: E402  (protocol/daemon)
+
+log = logging.getLogger("lane")
+
+DEFAULTS = {
+    **mem.DEFAULTS,
+    "dry_run": True,
+    "account": "",                 # адрес сейфа
+    "key_file": "",                # рабочий ключ сейфа, hex
+    "chain_id": "axiome-3",
+    "gas_prices": "1.5uaxm",
+    "start": "uaxm",
+    "lane_url": "http://127.0.0.1:26680",
+    "lane_token_file": "",
+    "lane_blocks": 2,              # на сколько блоков вперёд годен круг
+    # Предел газа круга. Замер 23–24.12: 3 шага съедают 1,4–1,81 млн.
+    "gas_limit_base": 300000,
+    "gas_limit_per_hop": 650000,
+    "max_sent_day": 200,           # кругов, отданных узлу, за сутки UTC
+    "max_failed_day": 5,           # неудачных в блоке за сутки UTC
+    "state": "lane-state.json",
+    "journal": "lane-journal.jsonl",
+}
+
+
+class LaneError(Exception):
+    pass
+
+
+class Lane:
+    """Дополнение `[backrun]` узла валидатора."""
+
+    def __init__(self, url, token, timeout=3):
+        self.url, self.token, self.timeout = url.rstrip("/"), token, timeout
+
+    def _call(self, path, body=None):
+        req = urllib.request.Request(
+            self.url + path,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + self.token,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            text = e.read(300).decode(errors="replace")
+            raise LaneError(f"узел отказал: {e.code} {text}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise LaneError(f"узел не ответил: {e}") from e
+
+    def status(self):
+        return self._call("/status")
+
+    def put(self, target, raw, until):
+        return self._call("/backrun", {
+            "target": target, "tx": base64.b64encode(raw).decode(),
+            "until_height": until})["tx"]
+
+
+class LaneBot(mem.Watcher):
+    def __init__(self, cfg, node=None, lane=None, wallet=None, **kw):
+        super().__init__(cfg, node, **kw)
+        self.lane, self.wallet = lane, wallet
+        self.price = Decimal(cfg["gas_prices"].removesuffix(cfg["start"]))
+        self.safe_at, self.room = 0, 0     # высота чтения сейфа и лот
+        self.acc = None                    # (номер счёта, порядковый номер)
+        self.day = self._load()
+
+    # --- счёт за сутки ---
+
+    def _today(self):
+        d = int(self.clock()) // 86400
+        if self.day["day"] != d:
+            self.day = {"day": d, "sent": 0, "failed": 0}
+        return self.day
+
+    def _load(self):
+        try:
+            with open(self.cfg["state"], encoding="utf-8") as f:
+                d = json.load(f)
+            return {k: int(d[k]) for k in ("day", "sent", "failed")}
+        except FileNotFoundError:
+            return {"day": 0, "sent": 0, "failed": 0}
+
+    def _count(self, key):
+        self._today()[key] += 1
+        tmp = self.cfg["state"] + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.day, f)
+        os.replace(tmp, self.cfg["state"])
+
+    # --- пределы и газ ---
+
+    def gas_limit(self, hops):
+        return int(self.cfg["gas_limit_base"]) + \
+            int(self.cfg["gas_limit_per_hop"]) * hops
+
+    def refresh_safe(self):
+        """Наибольший лот по пределам и балансу сейфа и номер счёта, раз в
+        блок. Нет предела в сейфе — нет и кругов."""
+        if self.safe_at == self.height:
+            return
+        start = self.cfg["start"]
+        pol = self.node.smart(self.cfg["account"], {"trade_policy": {}})
+        lim = dict(pol.get("limits") or []).get("native:" + start)
+        room = 0
+        if lim and set(self.cfg["pool_codes"]) <= set(pol.get("route_codes") or []):
+            today = int(self.clock()) // 86400
+            spent = int(lim["spent"]) if int(lim["day"]) == today else 0
+            room = min(int(self.cfg["max_trade"]), int(lim["per_trade"]),
+                       int(lim["daily"]) - spent,
+                       self.node.balance(self.cfg["account"], start))
+        if self.wallet:
+            self.acc = self.wallet.account()
+        self.room, self.safe_at = max(0, room), self.height
+
+    # --- круг за каждым обменом ---
+
+    def consider(self, hashes):
+        self.fill(hashes)
+        inside = set(self.pools)
+        after, snap = [], self.snap        # [(обмен, срез после него, пулы)]
+        for h in hashes:
+            snap, t = mem.apply_calls(snap, self.fees, self.known[h])
+            if t & inside:
+                after.append((h, snap, t & inside))
+        after = [a for a in after if a[0] not in self.done]
+        if not after:
+            return
+        self.refresh_safe()
+        if self.room <= 0:
+            return
+        own = self.wallet.address() if self.wallet else None
+        cfg = {**self.cfg, "max_trade": self.room,
+               "gas_base": int(self.cfg["gas_limit_base"] * self.price),
+               "gas_per_hop": int(self.cfg["gas_limit_per_hop"] * self.price)}
+        best = None
+        for h, s, touched in after:
+            if any(c[0] == own for c in self.known[h]):
+                continue                   # за своей же сделкой не встаём
+            o = mem.find({p: s[p] for p in self.pools}, self.fees, touched, cfg)
+            if o and (best is None or o.net > best[1].net):
+                best = (h, o)
+        for h, _, _ in after:
+            self.done[h] = self.clock()
+        if best is None:
+            return
+        busy = own and any(c[0] == own for h in hashes for c in self.known[h])
+        self.offer(*best, busy)
+
+    def offer(self, trigger, o, busy):
+        info = {"trigger": trigger, "height": self.height,
+                "route": o.name(self.names), "amount": o.amount,
+                "gross": o.gross, "fee": o.gas, "net": o.net}
+        w = {"at": self.clock(), "from": self.height + 1, "net": o.net,
+             "pools": {x.pool for x in o.route}, "own": None}
+        day = self._today()
+        why = "ждёт другая сделка кошелька" if busy else \
+            "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
+            "предел неудач на сутки" if day["failed"] >= int(self.cfg["max_failed_day"]) else \
+            self.node.refusal(self.raws[trigger])
+        if why:
+            self.journal("skip", why=why, **info)
+            return
+        if self.cfg["dry_run"]:
+            self.journal("lane_dry", latency_ms=self.since(trigger), **info)
+        else:
+            raw = self.sign(o)
+            try:
+                w["own"] = self.lane.put(trigger, raw, self.height +
+                                         int(self.cfg["lane_blocks"]))
+            except LaneError as e:
+                self.journal("lane_failed", error=str(e)[:300], **info)
+                return
+            self._count("sent")
+            self.journal("lane_sent", txhash=w["own"],
+                         latency_ms=self.since(trigger), **info)
+        self.waiting[trigger] = w
+
+    def since(self, trigger):
+        return round((self.clock() - self.seen[trigger]) * 1000)
+
+    def sign(self, o):
+        """Подписанный круг. `min_return` на единицу больше входа: за чужим
+        обменом круг стоит вплотную, а откат стоит той же комиссии."""
+        number, sequence = self.acc
+        msg = o.message(10000)
+        return self.wallet._build({"trade": msg}, None, self.cfg["account"],
+                                  sequence, self.gas_limit(len(o.route)), number)
+
+    def landed(self, w, hashes, codes, k):
+        if not w["own"]:
+            return {}
+        if w["own"] not in hashes:
+            return {"own": None}
+        j = hashes.index(w["own"])
+        if j < k:                          # встал за другим обменом
+            return {"own": None}
+        if codes[j] != 0:
+            self._count("failed")
+        return {"own": {"tx": w["own"], "after": j - k, "ok": codes[j] == 0}}
+
+
+def with_sequence(raw, sequence):
+    """Та же транзакция с другим порядковым номером, только для симуляции
+    (подпись там не проверяется). None — если подписантов не один."""
+    top = list(mem.fields(raw))
+    info = list(mem.fields(next(v for n, v in top if n == 2)))
+    if sum(n == 1 for n, _ in info) != 1:
+        return None
+    pack = lambda fs: b"".join(wl._uint(n, v) if isinstance(v, int) else
+                               wl._msg(n, v) for n, v in fs)
+    signer = [f for f in mem.fields(dict(info)[1]) if f[0] != 3]
+    signer = pack(signer + [(3, sequence)])
+    info = pack([(n, signer if n == 1 else v) for n, v in info])
+    return pack([(n, info if n == 2 else v) for n, v in top])
+
+
+def gas_wanted(raw):
+    fee = dict(mem.fields(dict(mem.fields(raw))[2]))[2]
+    return dict(mem.fields(fee)).get(2, 0)
+
+
+class Node(mem.Node):
+    def refusal(self, raw):
+        """Почему чужая сделка не пройдёт, или пустая строка. Если она
+        сорвётся (не хватило монет или газа), круг за ней тоже откатится,
+        а комиссия спишется."""
+        try:
+            used = self.simulate(raw)
+            limit = gas_wanted(raw)
+        except mem.NodeError:
+            raise
+        except (ValueError, KeyError, StopIteration, TypeError) as e:
+            return f"чужая сделка не пройдёт: {e}"[:300]
+        if used > limit:
+            return f"чужой сделке не хватит газа: {used} из {limit}"
+        return ""
+
+    def simulate(self, raw, retry=True):
+        """Съеденный газ; отказ — ValueError с текстом цепочки."""
+        req = urllib.request.Request(
+            self.rest + "/cosmos/tx/v1beta1/simulate",
+            data=json.dumps({"tx_bytes": base64.b64encode(raw).decode()}).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return int(json.load(r)["gas_info"]["gas_used"])
+        except urllib.error.HTTPError as e:
+            text = e.read(2000).decode(errors="replace")
+        except (urllib.error.URLError, OSError) as e:
+            raise mem.NodeError(f"симуляция: {e}") from e
+        # Узел уже принял эту сделку в мемпул и ждёт следующий номер.
+        m = re.search(r"sequence mismatch, expected (\d+)", text)
+        again = with_sequence(raw, int(m.group(1))) if m and retry else None
+        if again is None:
+            raise ValueError(text[:250])
+        return self.simulate(again, retry=False)
+
+    def balance(self, address, denom):
+        d = self._get(f"{self.rest}/cosmos/bank/v1beta1/balances/{address}"
+                      f"/by_denom?denom={denom}")
+        return int(d["balance"]["amount"])
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        cfg = {**DEFAULTS, **json.load(f)}
+    need = ["account"] + ([] if cfg["dry_run"] else ["key_file", "lane_token_file"])
+    missing = [k for k in need if not cfg[k]]
+    if missing:
+        raise SystemExit("в настройках нет " + ", ".join(missing))
+    return cfg
+
+
+def _read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def build(cfg):
+    """Бот по настройкам. Без сделок ключ не читается."""
+    lane = wallet = None
+    if cfg["lane_token_file"]:
+        lane = Lane(cfg["lane_url"], _read(cfg["lane_token_file"]))
+    if not cfg["dry_run"]:
+        wallet = wl.Wallet(cfg["account"], bytes.fromhex(_read(cfg["key_file"])),
+                           rest=cfg["rest"], chain_id=cfg["chain_id"],
+                           gas_prices=cfg["gas_prices"])
+        wallet._check_chain()
+    return LaneBot(cfg, Node(cfg["rpc"], cfg["rest"]), lane, wallet)
+
+
+def check(bot):
+    bot.height = bot.node.height()
+    bot.refresh_safe()
+    fee = lambda n: math.ceil(bot.gas_limit(n) * bot.price) / 1e6
+    print(f"высота нашего узла {bot.height}")
+    print(f"наибольший лот сейчас {bot.room / 1e6:g} AXM")
+    print(f"комиссия круга: 3 шага {fee(3):g} AXM, 4 шага {fee(4):g} AXM")
+    print("узел валидатора:", bot.lane.status() if bot.lane else "токен не задан")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Круги через узел валидатора")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    cfg = load_config(a.config)
+    bot = build(cfg)
+    if a.check:
+        return check(bot)
+    log.info("сейф %s, %s", cfg["account"],
+             "БЕЗ СДЕЛОК (dry_run)" if cfg["dry_run"] else "СДЕЛКИ ВКЛЮЧЕНЫ")
+    bot.run(a.once)
+
+
+if __name__ == "__main__":
+    main()

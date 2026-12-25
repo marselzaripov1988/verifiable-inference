@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Проверка lane_arb.py без сети, на обмене и круге соперника из блока
+15603681 (test_mempool_arb.py).
+
+    python3 test_lane_arb.py
+"""
+import base64
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
+
+import lane_arb as la  # noqa: E402
+import mempool_arb as mem  # noqa: E402
+import wallet as wl  # noqa: E402
+from test_mempool_arb import RIVAL, TRIGGER, FakeNode  # noqa: E402
+
+SAFE = "axm1" + "s" * 58
+KEY = hashlib.sha256(b"test").digest()
+
+
+class SafeNode(FakeNode):
+    def __init__(self):
+        super().__init__()
+        self.limit = {"per_trade": "5000000000", "daily": "15000000000",
+                      "day": 0, "spent": "0"}
+        self.codes, self.coins = [2], 13_000_000_000
+        self.why = ""
+
+    def refusal(self, raw):
+        assert raw == TRIGGER
+        return self.why
+
+    def smart(self, contract, query):
+        if "trade_policy" in query:
+            return {"limits": [["native:uaxm", self.limit]],
+                    "route_codes": self.codes}
+        return super().smart(contract, query)
+
+    def balance(self, address, denom):
+        return self.coins
+
+
+class FakeLane:
+    def __init__(self):
+        self.got, self.error = [], None
+
+    def put(self, target, raw, until):
+        if self.error:
+            raise la.LaneError(self.error)
+        self.got.append((target, raw, until))
+        return mem.tx_hash(raw)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.state = os.path.join(d.name, "state.json")
+        self.node, self.lane = SafeNode(), FakeLane()
+        self.wallet = wl.Wallet(SAFE, KEY, gas_prices="1.5uaxm")
+        self.wallet.account = lambda: (7, 41)
+
+    def bot(self, live=True, **cfg):
+        t = [1000.0]
+        b = la.LaneBot({**la.DEFAULTS, "journal": None, "state": self.state,
+                        "account": SAFE, "dry_run": not live, **cfg},
+                       self.node, self.lane, self.wallet if live else None,
+                       clock=lambda: t[0])
+        b.t, b.log = t, []
+        b.journal = lambda kind, **d: b.log.append((kind, d))
+        return b
+
+    def kinds(self, b, kind):
+        return [d for k, d in b.log if k == kind]
+
+
+class Rounds(Base):
+    def test_rival_in_the_mempool_does_not_matter(self):
+        b = self.bot()
+        self.node.txs = [TRIGGER, RIVAL]
+        b.step()
+        (target, raw, until), = self.lane.got
+        self.assertEqual(target, mem.tx_hash(TRIGGER))
+        self.assertEqual(until, 102)
+        (sender, contract, msg), = mem.tx_calls(raw)
+        self.assertEqual((sender, contract), (self.wallet.address(), SAFE))
+        r = msg["trade"]["route"]
+        self.assertEqual(r["amount"], "5000000000")
+        self.assertEqual(r["min_return"], "5000000001")
+        b.step()
+        self.assertEqual(len(self.lane.got), 1)
+
+    def test_signed_with_the_next_sequence_and_fee(self):
+        b = self.bot()
+        self.node.txs = [TRIGGER]
+        b.step()
+        raw = self.lane.got[0][1]
+        info = dict(mem.fields(raw))[2]
+        parts = dict(mem.fields(info))
+        self.assertEqual(dict(mem.fields(parts[1]))[3], 41)
+        fee = dict(mem.fields(parts[2]))
+        self.assertEqual(fee[2], 2_250_000)
+        self.assertEqual(dict(mem.fields(fee[1]))[2], b"3375000")
+
+    def test_dry_run_sends_nothing(self):
+        b = self.bot(live=False)
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(self.lane.got, [])
+        self.assertEqual(len(self.kinds(b, "lane_dry")), 1)
+
+    def test_room(self):
+        for change, room in (({"per_trade": "70000000"}, 70_000_000),
+                             ({"spent": "14950000000"}, 50_000_000),
+                             ({"spent": "15000000000"}, 0)):
+            with self.subTest(change):
+                self.setUp()
+                self.node.limit.update(change)
+                b = self.bot()
+                self.node.txs = [TRIGGER]
+                b.step()
+                self.assertEqual(b.room, room)
+                amounts = [int(mem.tx_calls(raw)[0][2]["trade"]["route"]["amount"])
+                           for _, raw, _ in self.lane.got]
+                self.assertEqual(amounts, [room] if room else [])
+
+    def test_balance_and_route_codes(self):
+        self.node.coins = 0
+        self.node.txs = [TRIGGER]
+        self.bot().step()
+        self.node.coins, self.node.codes = 10 ** 12, []
+        self.bot().step()
+        self.assertEqual(self.lane.got, [])
+
+    def test_own_pending_transaction(self):
+        own = self.wallet._build({"withdraw": {"amount": "1"}}, None, SAFE, 41,
+                                 300000, 7)
+        b = self.bot()
+        self.node.txs = [own, TRIGGER]
+        b.step()
+        self.assertEqual(self.lane.got, [])
+        self.assertEqual(len(self.kinds(b, "skip")), 1)
+
+    def test_swap_that_will_fail(self):
+        self.node.why = "чужая сделка не пройдёт: insufficient funds"
+        b = self.bot()
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(self.lane.got, [])
+        self.assertIn("insufficient", self.kinds(b, "skip")[0]["why"])
+
+    def test_node_refuses(self):
+        self.lane.error = "until_height"
+        b = self.bot()
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(len(self.kinds(b, "lane_failed")), 1)
+        self.assertEqual(b.waiting, {})
+
+
+class Outcomes(Base):
+    def run_block(self, b, order, codes):
+        self.node.txs = [TRIGGER]
+        b.step()
+        raw = self.lane.got[-1][1]
+        self.node.txs, self.node.h = [], 101
+        self.node.blocks[101] = ([{"t": TRIGGER, "o": raw, "r": RIVAL}[x]
+                                  for x in order], codes)
+        b.step()
+        return self.kinds(b, "outcome")[0]
+
+    def test_ours_after_the_swap(self):
+        b = self.bot()
+        o = self.run_block(b, "tor", [0, 0, 5])
+        self.assertEqual((o["own"]["after"], o["own"]["ok"]), (1, True))
+        self.assertIsNone(o["same_block_rival"])
+        self.assertEqual(b.day["failed"], 0)
+
+    def test_block_of_another_validator(self):
+        o = self.run_block(self.bot(), "tr", [0, 0])
+        self.assertIsNone(o["own"])
+        self.assertIsNotNone(o["same_block_rival"])
+
+    def test_failures_stop_the_bot_after_a_restart_too(self):
+        b = self.bot(max_failed_day=1)
+        self.run_block(b, "to", [0, 5])
+        self.assertEqual(b.day["failed"], 1)
+        self.node.h, self.node.txs = 100, [TRIGGER]
+        b = self.bot(max_failed_day=1)
+        b.step()
+        self.assertEqual(len(self.lane.got), 1)
+        self.assertIn("неудач", self.kinds(b, "skip")[0]["why"])
+        b = self.bot(max_failed_day=1)
+        b.t[0] += 86400
+        b.step()
+        self.assertEqual(len(self.lane.got), 2)
+
+
+class Http(unittest.TestCase):
+    def test_lane_client(self):
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def reply(self, code, d):
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(json.dumps(d).encode())
+
+            def do_GET(self):
+                ok = self.headers["Authorization"] == "Bearer t"
+                self.reply(200 if ok else 401, {"height": 5} if ok else
+                           {"error": "token"})
+
+            def do_POST(self):
+                n = int(self.headers["Content-Length"])
+                seen.append(json.loads(self.rfile.read(n)))
+                self.reply(200, {"tx": "AB"})
+
+            def log_message(self, *a):
+                pass
+
+        s = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        url = f"http://127.0.0.1:{s.server_port}"
+        self.assertEqual(la.Lane(url, "t").status(), {"height": 5})
+        self.assertEqual(la.Lane(url, "t").put("CD", b"raw", 9), "AB")
+        self.assertEqual(seen, [{"target": "CD", "until_height": 9,
+                                 "tx": base64.b64encode(b"raw").decode()}])
+        with self.assertRaisesRegex(la.LaneError, "401"):
+            la.Lane(url, "x").status()
+        with self.assertRaisesRegex(la.LaneError, "не ответил"):
+            la.Lane("http://127.0.0.1:1", "t").status()
+
+
+class Simulation(unittest.TestCase):
+    """Узел уже ждёт следующий номер: сделка симулируется с ним."""
+
+    def node(self, *replies):
+        n, sent = la.Node("http://rpc", "http://rest"), []
+
+        def simulate(req, timeout):
+            raw = base64.b64decode(json.loads(req.data)["tx_bytes"])
+            sent.append(raw)
+            code, d = replies[len(sent) - 1]
+            body = io.BytesIO(json.dumps(d).encode())
+            if code != 200:
+                raise la.urllib.error.HTTPError(req.full_url, code, "", {}, body)
+            return body
+        p = mock.patch.object(la.urllib.request, "urlopen", simulate)
+        p.start()
+        self.addCleanup(p.stop)
+        return n, sent
+
+    OK = (200, {"gas_info": {"gas_used": "300000"}})
+    NUMBER = (500, {"message": "account sequence mismatch, expected 367, got 366"})
+
+    def test_same_bytes_with_the_same_sequence(self):
+        self.assertEqual(la.with_sequence(TRIGGER, 366), TRIGGER)
+
+    def test_next_sequence(self):
+        n, sent = self.node(self.NUMBER, self.OK)
+        self.assertEqual(n.refusal(TRIGGER), "")
+        self.assertEqual(sent, [TRIGGER, la.with_sequence(TRIGGER, 367)])
+        self.assertEqual(mem.tx_calls(sent[1]), mem.tx_calls(TRIGGER))
+
+    def test_refused_and_out_of_gas(self):
+        n, _ = self.node(self.NUMBER, (500, {"message": "Cannot Sub"}))
+        self.assertIn("Cannot Sub", n.refusal(TRIGGER))
+        n, _ = self.node((200, {"gas_info": {"gas_used": "99000000"}}))
+        self.assertIn("не хватит газа", n.refusal(TRIGGER))
+
+
+class Config(unittest.TestCase):
+    def load(self, **cfg):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(cfg, f)
+            f.flush()
+            return la.load_config(f.name)
+
+    def test_no_trades_unless_asked(self):
+        cfg = self.load(account=SAFE, key_file="/нет/такого")
+        self.assertTrue(cfg["dry_run"])
+        self.assertIsNone(la.build(cfg).wallet)
+
+    def test_required(self):
+        with self.assertRaises(SystemExit):
+            self.load()
+        with self.assertRaisesRegex(SystemExit, "key_file, lane_token_file"):
+            self.load(account=SAFE, dry_run=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

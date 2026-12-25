@@ -1,0 +1,15 @@
+{
+  "_comment": "Круги сразу за чужим обменом через узел валидатора. dry_run: false включает настоящие сделки, это решает владелец сейфа.",
+  "dry_run": true,
+  "rpc": "http://127.0.0.1:26657",
+  "rest": "http://127.0.0.1:1317",
+  "account": "axm1<адрес сейфа агента>",
+  "key_file": "/run/secrets/runtime.key",
+  "gas_prices": "1.5uaxm",
+  "lane_url": "http://127.0.0.1:26680",
+  "lane_token_file": "/etc/vi-lane/token",
+  "max_trade": "5000000000",
+  "min_profit": "500000",
+  "state": "lane-state.json",
+  "journal": "lane-journal.jsonl"
+}

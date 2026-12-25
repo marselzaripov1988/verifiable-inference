@@ -1,0 +1,19 @@
+[Unit]
+Description=Закрытый канал к узлу валидатора (порт 26680)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# /etc/vi-lane/tunnel.env: LANE_HOST=адрес сервера, LANE_PORT=порт SSH
+EnvironmentFile=/etc/vi-lane/tunnel.env
+ExecStart=/usr/bin/ssh -N -i /root/.ssh/axm_lane_ed25519 -p ${LANE_PORT} \
+  -L 127.0.0.1:26680:127.0.0.1:26680 \
+  -o UserKnownHostsFile=/etc/vi-lane/known_hosts -o StrictHostKeyChecking=yes \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+  axm-lane@${LANE_HOST}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
