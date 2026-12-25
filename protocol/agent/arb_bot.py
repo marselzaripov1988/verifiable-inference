@@ -97,7 +97,11 @@ DEFAULTS = {
     "gas_base": 400000,            # замер 18.12: круг в 3 шага — 1,72 млн газа
     "gas_per_hop": 450000,
     "simulate": True,              # уточнять газ симуляцией перед отправкой
-    "pool_refresh": 3600,          # белый список и комиссии, с
+    "pool_refresh": 3600,
+    # Отказ «insufficient funds»: на кошельке нет AXM на газ — пауза, а не
+    # повтор раз в interval. Подряд идущие отказы — пауза растёт вдвое.
+    "funds_pause": 1800,
+    "fail_pause_max": 1800,          # белый список и комиссии, с
     # Мандат агента.
     "mandate": "static",           # "static" — пределы из настроек; "model"
     "mandate_every": 86400,        # как часто спрашивать агента, с
@@ -210,6 +214,8 @@ class ArbBot:
         #: связка → когда о ней спрашивали модель / когда открылась.
         self.asked = st.get("asked") or {}
         self.opened = st.get("opened") or {}
+        self.pause_until = int(st.get("pause_until", 0))
+        self.fails = int(st.get("fails", 0))
         self.pools = {}            # пул → [token1, token2] из белого списка
         self.fees = {}
         self.names = {}
@@ -237,7 +243,8 @@ class ArbBot:
             json.dump({"mandate": self.mandate, "mandate_at": self.mandate_at,
                        "day": self.day, "sent_today": self.sent_today,
                        "stats": self.stats, "asked": self.asked,
-                       "opened": self.opened}, f, ensure_ascii=False)
+                       "opened": self.opened, "pause_until": self.pause_until,
+                       "fails": self.fails}, f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -430,6 +437,8 @@ class ArbBot:
         if day != self.day:
             self.day, self.sent_today = day, 0
         self.hour_note(now)
+        if now < self.pause_until:
+            return None
         self.update_mandate()
         self.stats["rounds"] += 1
         m = self.mandate
@@ -638,8 +647,19 @@ class ArbBot:
             res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
         except Exception as e:
             self.stats["failed"] += 1
-            self.journal("failed", error=str(e)[:300], **info)
+            self.fails += 1
+            err = str(e)
+            if "insufficient funds" in err:
+                pause = int(self.cfg["funds_pause"])
+                why = "на кошельке, который платит газ, не хватает AXM"
+            else:
+                pause = min(int(self.cfg["interval"]) * 2 ** self.fails,
+                            int(self.cfg["fail_pause_max"]))
+                why = f"отказ {self.fails} подряд"
+            self.pause_until = int(self.clock()) + pause
+            self.journal("failed", error=err[:300], pause=pause, why=why, **info)
             return None
+        self.fails = 0
         self.sent_today += 1
         self.stats["sent"] += 1
         self.hour_note(self.clock(), sent=True)
