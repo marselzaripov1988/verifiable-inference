@@ -130,12 +130,12 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:26680/status
 
 ## 7. Открыть боту закрытый канал
 
-Боту нужен только порт 26680, через SSH. Заводим пользователя без командной строки. Строку с открытым ключом бота мы пришлём отдельно, подставьте её вместо `<КЛЮЧ БОТА>`:
+Боту нужен только порт 26680, через SSH. Заводим пользователя без командной строки. Открытый ключ бота уже подставлен:
 
 ```
 useradd -r -m -d /home/axm-lane -s /usr/sbin/nologin axm-lane
 install -d -m 700 -o axm-lane -g axm-lane /home/axm-lane/.ssh
-echo 'restrict,port-forwarding,permitopen="127.0.0.1:26680" <КЛЮЧ БОТА>' > /home/axm-lane/.ssh/authorized_keys
+echo 'restrict,port-forwarding,permitopen="127.0.0.1:26680" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINPGSxBMvpSG5j4RQunf8A4eR2peM6B3XG5USR+NQubE axm-lane-bot' > /home/axm-lane/.ssh/authorized_keys
 chown axm-lane: /home/axm-lane/.ssh/authorized_keys
 chmod 600 /home/axm-lane/.ssh/authorized_keys
 ```
@@ -145,7 +145,7 @@ chmod 600 /home/axm-lane/.ssh/authorized_keys
 ## 8. Что прислать нам
 
 - вывод команд из шагов 1 и 6;
-- адрес сервера и порт SSH;
+- адрес сервера, порт SSH и вывод `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` (по этому отпечатку бот узнает ваш сервер);
 - токен из `/root/backrun.toml`, личным сообщением, не в общий чат.
 
 Токен не даёт доступа к серверу или деньгам: без ключа канала он бесполезен, а узел принимает только транзакции, подписанные нашим адресом.
