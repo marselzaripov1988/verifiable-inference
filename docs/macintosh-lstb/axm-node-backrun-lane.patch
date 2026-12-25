@@ -1,0 +1,772 @@
+From b8f84f28cac926296e82377d74646f01ac70a030 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 10:20:38 +0000
+Subject: [PATCH] feat(app): back-run lane for the operator of a validator
+
+A proposer can put a transaction of its own operator directly after a
+transaction that is already in the block. Only PrepareProposal changes, so
+nodes with and without the lane agree on every block. Off by default,
+settings in [backrun] of app.toml.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01R1cD9LyEhUYXqykzQ3Ap1Z
+---
+ app/app.go               |  12 ++
+ app/backrun.go           | 378 +++++++++++++++++++++++++++++++++++++++
+ app/backrun_test.go      | 272 ++++++++++++++++++++++++++++
+ cmd/axmd/cmd/commands.go |  18 +-
+ go.mod                   |   2 +-
+ 5 files changed, 680 insertions(+), 2 deletions(-)
+ create mode 100644 app/backrun.go
+ create mode 100644 app/backrun_test.go
+
+diff --git a/app/app.go b/app/app.go
+index be4dec7..5860e2b 100755
+--- a/app/app.go
++++ b/app/app.go
+@@ -107,6 +107,9 @@ type AxmApp struct {
+ 	TransferKeeper  ibctransferkeeper.Keeper
+ 	RatelimitKeeper ratelimitkeeper.Keeper
+ 
++	// Backrun is the back-run lane of the proposer, nil when it is off
++	Backrun *BackrunLane
++
+ 	// simulation manager
+ 	sm *module.SimulationManager
+ }
+@@ -181,6 +184,15 @@ func NewAxmApp(
+ 	// transaction expire for free between CheckTx and its block, see rejectTimeoutTimestamp
+ 	app.SetAnteHandler(rejectTimeoutTimestamp(axmwasm.LimitSimulationGas(app.AnteHandler())))
+ 
++	// off unless app.toml enables it: PrepareProposal is then the one of the SDK
++	var err error
++	if app.Backrun, err = newBackrunLane(app, logger, appOpts); err != nil {
++		return nil, err
++	}
++	if app.Backrun != nil {
++		app.SetPrepareProposal(app.Backrun.Wrap(baseapp.NewDefaultProposalHandler(app.Mempool(), app).PrepareProposalHandler()))
++	}
++
+ 	// IBC has to be attached after the app is built, because RegisterStores
+ 	// mounts stores on the constructed baseapp, and before Load, which reads
+ 	// them. The authority matches every other module on this chain: x/vote.
+diff --git a/app/backrun.go b/app/backrun.go
+new file mode 100644
+index 0000000..f488997
+--- /dev/null
++++ b/app/backrun.go
+@@ -0,0 +1,378 @@
++package app
++
++import (
++	"context"
++	"crypto/subtle"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++
++	abci "github.com/cometbft/cometbft/abci/types"
++	cmttypes "github.com/cometbft/cometbft/types"
++	"github.com/spf13/cast"
++
++	"cosmossdk.io/log"
++	servertypes "github.com/cosmos/cosmos-sdk/server/types"
++	sdk "github.com/cosmos/cosmos-sdk/types"
++	"github.com/cosmos/cosmos-sdk/x/auth/signing"
++)
++
++// The back-run lane: a validator puts a transaction of its operator directly
++// after a transaction that is already in the block it proposes.
++//
++// Only PrepareProposal changes. It runs on the proposer alone, and the other
++// validators accept any order of transactions, so this is not a rule of
++// consensus: a node with the lane and a node without it agree on every block.
++//
++// What the lane cannot do, on purpose:
++//   - put anything before the target, so it cannot front-run or sandwich;
++//   - drop, delay or reorder a transaction of anybody else: when the block has
++//     no room left, the transaction of the lane is the one that stays out;
++//   - carry a transaction signed by an address that is not in the settings.
++//
++// Any failure in the lane leaves the proposal as it would be without it.
++//
++// Off unless app.toml has:
++//
++//	[backrun]
++//	enabled = true
++//	listen = "127.0.0.1:26680"
++//	token = "<at least 32 characters>"
++//	allowed-signers = ["axm1..."]
++const (
++	backrunListen     = "127.0.0.1:26680"
++	backrunMinToken   = 32
++	backrunMaxEntries = 64
++	backrunMaxTxBytes = 64 * 1024
++	backrunMaxHeights = 20
++)
++
++type backrunEntry struct {
++	target string // hash of the transaction to follow, upper-case hex
++	hash   string
++	tx     []byte
++	until  int64 // the last height it may be proposed at
++}
++
++// BackrunLane keeps the transactions waiting for their targets. They are held
++// in memory only and are not gossiped: a peer first sees one in a proposal.
++type BackrunLane struct {
++	logger  log.Logger
++	listen  string
++	token   string
++	allowed map[string]struct{}
++	decode  func([]byte) (sdk.Tx, error)
++	verify  func(sdk.Tx) ([]byte, error)
++	height  func() int64
++
++	mu       sync.Mutex
++	entries  []backrunEntry
++	proposed int64 // proposals prepared
++	inserted int64 // transactions put after their target
++}
++
++// newBackrunLane reads the settings; nil when the lane is off.
++func newBackrunLane(app *AxmApp, logger log.Logger, appOpts servertypes.AppOptions) (*BackrunLane, error) {
++	if !cast.ToBool(appOpts.Get("backrun.enabled")) {
++		return nil, nil
++	}
++	l := &BackrunLane{
++		logger:  logger.With("module", "backrun"),
++		listen:  cast.ToString(appOpts.Get("backrun.listen")),
++		token:   cast.ToString(appOpts.Get("backrun.token")),
++		allowed: map[string]struct{}{},
++		decode:  app.TxDecode,
++		verify:  app.PrepareProposalVerifyTx,
++		height:  app.LastBlockHeight,
++	}
++	if l.listen == "" {
++		l.listen = backrunListen
++	}
++	if len(l.token) < backrunMinToken {
++		return nil, fmt.Errorf("backrun.token: at least %d characters", backrunMinToken)
++	}
++	for _, a := range cast.ToStringSlice(appOpts.Get("backrun.allowed-signers")) {
++		if _, err := sdk.AccAddressFromBech32(a); err != nil {
++			return nil, fmt.Errorf("backrun.allowed-signers: %q: %w", a, err)
++		}
++		l.allowed[a] = struct{}{}
++	}
++	if len(l.allowed) == 0 {
++		return nil, errors.New("backrun.allowed-signers is empty")
++	}
++	return l, nil
++}
++
++func txHash(tx []byte) string {
++	return strings.ToUpper(hex.EncodeToString(cmttypes.Tx(tx).Hash()))
++}
++
++// Add puts a transaction into the lane. A later one for the same target
++// replaces the earlier one.
++func (l *BackrunLane) Add(target string, raw []byte, until int64) (string, error) {
++	target = strings.ToUpper(target)
++	if b, err := hex.DecodeString(target); err != nil || len(b) != 32 {
++		return "", errors.New("target: not a transaction hash")
++	}
++	if len(raw) == 0 || len(raw) > backrunMaxTxBytes {
++		return "", fmt.Errorf("tx: 1 to %d bytes", backrunMaxTxBytes)
++	}
++	now := l.height()
++	if until <= now || until > now+backrunMaxHeights {
++		return "", fmt.Errorf("until_height: %d to %d", now+1, now+backrunMaxHeights)
++	}
++	tx, err := l.decode(raw)
++	if err != nil {
++		return "", fmt.Errorf("tx: %w", err)
++	}
++	if err := l.checkSigners(tx); err != nil {
++		return "", err
++	}
++	e := backrunEntry{target: target, hash: txHash(raw), tx: raw, until: until}
++	if e.hash == target {
++		return "", errors.New("target: the transaction itself")
++	}
++
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.expire(now)
++	for i := range l.entries {
++		if l.entries[i].target == target {
++			l.entries[i] = e
++			return e.hash, nil
++		}
++	}
++	if len(l.entries) >= backrunMaxEntries {
++		return "", errors.New("the lane is full")
++	}
++	l.entries = append(l.entries, e)
++	return e.hash, nil
++}
++
++func (l *BackrunLane) checkSigners(tx sdk.Tx) error {
++	st, ok := tx.(signing.SigVerifiableTx)
++	if !ok {
++		return errors.New("tx: no signers")
++	}
++	signers, err := st.GetSigners()
++	if err != nil {
++		return fmt.Errorf("tx: %w", err)
++	}
++	if len(signers) == 0 {
++		return errors.New("tx: no signers")
++	}
++	for _, s := range signers {
++		if _, ok := l.allowed[sdk.AccAddress(s).String()]; !ok {
++			return fmt.Errorf("tx: signer %s is not allowed", sdk.AccAddress(s))
++		}
++	}
++	return nil
++}
++
++// expire drops the entries whose last height is committed. l.mu is held.
++func (l *BackrunLane) expire(committed int64) {
++	kept := l.entries[:0]
++	for _, e := range l.entries {
++		if e.until > committed {
++			kept = append(kept, e)
++		}
++	}
++	l.entries = kept
++}
++
++// Wrap adds the lane to a PrepareProposal handler.
++func (l *BackrunLane) Wrap(next sdk.PrepareProposalHandler) sdk.PrepareProposalHandler {
++	return func(ctx sdk.Context, req *abci.RequestPrepareProposal) (*abci.ResponsePrepareProposal, error) {
++		resp, err := next(ctx, req)
++		if err != nil || resp == nil {
++			return resp, err
++		}
++		if txs, ok := l.insert(ctx, resp.Txs, req.MaxTxBytes); ok {
++			return &abci.ResponsePrepareProposal{Txs: txs}, nil
++		}
++		return resp, nil
++	}
++}
++
++// insert returns the transactions of a proposal with those of the lane after
++// their targets, and whether anything changed. The slice given is not modified.
++func (l *BackrunLane) insert(ctx sdk.Context, txs [][]byte, maxBytes int64) (out [][]byte, changed bool) {
++	defer func() {
++		if r := recover(); r != nil {
++			l.logger.Error("panic, the proposal is left as it was", "height", ctx.BlockHeight(), "panic", r)
++			out, changed = nil, false
++		}
++	}()
++
++	l.mu.Lock()
++	l.proposed++
++	l.expire(ctx.BlockHeight() - 1)
++	entries := append([]backrunEntry(nil), l.entries...)
++	l.mu.Unlock()
++	if len(entries) == 0 || len(txs) == 0 {
++		return nil, false
++	}
++
++	out = append([][]byte(nil), txs...)
++	hashes := make([]string, len(out))
++	for i, tx := range out {
++		hashes[i] = txHash(tx)
++	}
++	find := func(hash string) int {
++		for i, h := range hashes {
++			if h == hash {
++				return i
++			}
++		}
++		return -1
++	}
++	used, gas := protoSize(out...), l.gas(out)
++	maxGas := int64(0)
++	if b := ctx.ConsensusParams().Block; b != nil {
++		maxGas = b.MaxGas
++	}
++
++	var n int64
++	for _, e := range entries {
++		at := find(e.target)
++		if at < 0 {
++			continue
++		}
++		own := find(e.hash)
++		if own >= 0 && own <= at+1 {
++			continue // before the target, or already directly after it
++		}
++		if own >= 0 {
++			// it also came through the mempool: the block has its bytes and gas
++			out = append(out[:own], out[own+1:]...)
++			hashes = append(hashes[:own], hashes[own+1:]...)
++		} else {
++			tx, err := l.decode(e.tx)
++			if err != nil {
++				continue
++			}
++			size, limit := protoSize(e.tx), gasLimit(tx)
++			if used+size > maxBytes || (maxGas > 0 && gas+limit > uint64(maxGas)) {
++				l.logger.Info("no room in the block", "height", ctx.BlockHeight(), "tx", e.hash)
++				continue
++			}
++			// signature, sequence and fee on the state of the last block
++			if _, err := l.verify(tx); err != nil {
++				l.logger.Info("the transaction is not valid", "height", ctx.BlockHeight(), "tx", e.hash, "err", err)
++				continue
++			}
++			used, gas = used+size, gas+limit
++		}
++		out = insertAt(out, at+1, e.tx)
++		hashes = insertAt(hashes, at+1, e.hash)
++		n++
++		l.logger.Info("proposed after the target", "height", ctx.BlockHeight(), "target", e.target, "tx", e.hash, "position", at+1)
++	}
++	if n == 0 {
++		return nil, false
++	}
++	l.mu.Lock()
++	l.inserted += n
++	l.mu.Unlock()
++	return out, true
++}
++
++func insertAt[T any](s []T, i int, v T) []T {
++	s = append(s, v)
++	copy(s[i+1:], s[i:])
++	s[i] = v
++	return s
++}
++
++func protoSize(txs ...[]byte) int64 {
++	var n int64
++	for _, tx := range txs {
++		n += cmttypes.ComputeProtoSizeForTxs([]cmttypes.Tx{tx})
++	}
++	return n
++}
++
++func gasLimit(tx sdk.Tx) uint64 {
++	if g, ok := tx.(sdk.FeeTx); ok {
++		return g.GetGas()
++	}
++	return 0
++}
++
++func (l *BackrunLane) gas(txs [][]byte) uint64 {
++	var n uint64
++	for _, raw := range txs {
++		if tx, err := l.decode(raw); err == nil {
++			n += gasLimit(tx)
++		}
++	}
++	return n
++}
++
++// ServeHTTP: POST /backrun {"target","tx" (base64),"until_height"} and
++// GET /status, both with "Authorization: Bearer <token>".
++func (l *BackrunLane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	reply := func(code int, v any) {
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(code)
++		_ = json.NewEncoder(w).Encode(v)
++	}
++	fail := func(code int, msg string) { reply(code, map[string]string{"error": msg}) }
++
++	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+l.token)) != 1 {
++		fail(http.StatusUnauthorized, "token")
++		return
++	}
++	switch {
++	case r.Method == http.MethodGet && r.URL.Path == "/status":
++		l.mu.Lock()
++		waiting, proposed, inserted := len(l.entries), l.proposed, l.inserted
++		l.mu.Unlock()
++		reply(http.StatusOK, map[string]int64{
++			"height": l.height(), "waiting": int64(waiting), "proposals": proposed, "inserted": inserted,
++		})
++	case r.Method == http.MethodPost && r.URL.Path == "/backrun":
++		var in struct {
++			Target string `json:"target"`
++			Tx     []byte `json:"tx"`
++			Until  int64  `json:"until_height"`
++		}
++		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2*backrunMaxTxBytes)).Decode(&in); err != nil {
++			fail(http.StatusBadRequest, err.Error())
++			return
++		}
++		hash, err := l.Add(in.Target, in.Tx, in.Until)
++		if err != nil {
++			fail(http.StatusBadRequest, err.Error())
++			return
++		}
++		reply(http.StatusOK, map[string]string{"tx": hash})
++	default:
++		fail(http.StatusNotFound, "POST /backrun or GET /status")
++	}
++}
++
++// Serve listens until ctx ends. A failure is logged and never stops the node:
++// a validator without the lane is still a validator.
++func (l *BackrunLane) Serve(ctx context.Context) {
++	ln, err := net.Listen("tcp", l.listen)
++	if err != nil {
++		l.logger.Error("the lane does not listen", "err", err)
++		return
++	}
++	srv := &http.Server{Handler: l, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: time.Minute}
++	go func() {
++		<-ctx.Done()
++		_ = srv.Close()
++	}()
++	l.logger.Info("the lane listens", "address", ln.Addr().String(), "signers", len(l.allowed))
++	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
++		l.logger.Error("the lane stopped", "err", err)
++	}
++}
+diff --git a/app/backrun_test.go b/app/backrun_test.go
+new file mode 100644
+index 0000000..919d5c7
+--- /dev/null
++++ b/app/backrun_test.go
+@@ -0,0 +1,272 @@
++package app
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"math/rand"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	abci "github.com/cometbft/cometbft/abci/types"
++	"github.com/stretchr/testify/require"
++
++	"cosmossdk.io/log"
++	"cosmossdk.io/math"
++	appparams "github.com/axiome-pro/axm-node/app/params"
++	sims "github.com/axiome-pro/axm-node/testutil/sims"
++	dbm "github.com/cosmos/cosmos-db"
++	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
++	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
++	sdk "github.com/cosmos/cosmos-sdk/types"
++	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
++)
++
++const backrunToken = "0123456789abcdef0123456789abcdef"
++
++type backrunEnv struct {
++	wasmTestEnv
++	lane *BackrunLane
++}
++
++// setupBackrun starts an app whose lane carries transactions of the owner.
++func setupBackrun(t *testing.T) backrunEnv {
++	t.Helper()
++	env := setupWasmTestEnv(t)
++	_, err := env.app.Commit()
++	require.NoError(t, err)
++	lane, err := newBackrunLane(env.app, log.NewNopLogger(), sims.AppOptionsMap{
++		"backrun.enabled": true, "backrun.token": backrunToken,
++		"backrun.allowed-signers": []string{env.owner.String()},
++	})
++	require.NoError(t, err)
++	return backrunEnv{env, lane}
++}
++
++// send is a signed transfer; gas tells transactions of one key apart.
++func (e backrunEnv) send(t *testing.T, key *secp256k1.PrivKey, seq, gas uint64) []byte {
++	t.Helper()
++	from := sdk.AccAddress(key.PubKey().Address())
++	num := uint64(0)
++	if acc := e.app.AccountKeeper.GetAccount(e.app.NewContext(true), from); acc != nil {
++		num = acc.GetAccountNumber()
++	}
++	msg := banktypes.NewMsgSend(from, e.referrer, sdk.NewCoins(sdk.NewInt64Coin(appparams.DefaultBondDenom, 1)))
++	tx, err := simtestutil.GenSignedMockTx(rand.New(rand.NewSource(1)), e.app.txConfig, []sdk.Msg{msg},
++		sdk.NewCoins(sdk.NewCoin(appparams.DefaultBondDenom, math.NewInt(axm))), gas, e.app.ChainID(),
++		[]uint64{num}, []uint64{seq}, key)
++	require.NoError(t, err)
++	bz, err := e.app.txConfig.TxEncoder()(tx)
++	require.NoError(t, err)
++	return bz
++}
++
++// propose runs PrepareProposal of the app with the lane around its handler.
++func (e backrunEnv) propose(t *testing.T, maxBytes int64, txs ...[]byte) [][]byte {
++	t.Helper()
++	var out [][]byte
++	ctx := e.app.NewContext(true).WithBlockHeight(e.app.LastBlockHeight() + 1).
++		WithConsensusParams(e.app.GetConsensusParams(e.app.NewContext(true)))
++	h := e.lane.Wrap(func(_ sdk.Context, req *abci.RequestPrepareProposal) (*abci.ResponsePrepareProposal, error) {
++		return &abci.ResponsePrepareProposal{Txs: req.Txs}, nil
++	})
++	// opens the state PrepareProposalVerifyTx runs on
++	_, err := e.app.PrepareProposal(&abci.RequestPrepareProposal{Height: ctx.BlockHeight(), Time: time.Now(), MaxTxBytes: 1 << 20})
++	require.NoError(t, err)
++	resp, err := h(ctx, &abci.RequestPrepareProposal{Txs: txs, MaxTxBytes: maxBytes})
++	require.NoError(t, err)
++	out = resp.Txs
++	return out
++}
++
++func TestBackrunSettings(t *testing.T) {
++	good := func() sims.AppOptionsMap {
++		return sims.AppOptionsMap{
++			"backrun.enabled": true, "backrun.token": backrunToken,
++			"backrun.allowed-signers": []string{sdk.AccAddress(make([]byte, 20)).String()},
++		}
++	}
++	start := func(o sims.AppOptionsMap) (*AxmApp, error) {
++		o["home"] = t.TempDir()
++		return NewAxmApp(log.NewNopLogger(), dbm.NewMemDB(), nil, true, o)
++	}
++	a, err := start(sims.AppOptionsMap{})
++	require.NoError(t, err)
++	require.Nil(t, a.Backrun)
++
++	a, err = start(good())
++	require.NoError(t, err)
++	require.NotNil(t, a.Backrun)
++
++	for k, v := range map[string]any{
++		"backrun.token": "short", "backrun.allowed-signers": []string{},
++	} {
++		o := good()
++		o[k] = v
++		_, err = start(o)
++		require.ErrorContains(t, err, k)
++	}
++	o := good()
++	o["backrun.allowed-signers"] = []string{"axm1wrong"}
++	_, err = start(o)
++	require.ErrorContains(t, err, "axm1wrong")
++}
++
++func TestBackrunOrder(t *testing.T) {
++	e := setupBackrun(t)
++	until := e.app.LastBlockHeight() + 5
++	a, b, c := secp256k1.GenPrivKey(), secp256k1.GenPrivKey(), secp256k1.GenPrivKey()
++	first, target, rival := e.send(t, a, 0, 100_000), e.send(t, b, 0, 100_000), e.send(t, c, 0, 100_000)
++	own := e.send(t, e.ownerKey, 0, 200_000)
++	const room = 1 << 20
++
++	// no target in the block: nothing changes
++	_, err := e.lane.Add(txHash(target), own, until)
++	require.NoError(t, err)
++	require.Equal(t, [][]byte{first, rival}, e.propose(t, room, first, rival))
++
++	// directly after the target, before the rival, everything else as it was
++	in := [][]byte{first, target, rival}
++	require.Equal(t, [][]byte{first, target, own, rival}, e.propose(t, room, in...))
++	require.Equal(t, [][]byte{first, target, rival}, in)
++
++	// the target is the last one
++	require.Equal(t, [][]byte{rival, target, own}, e.propose(t, room, rival, target))
++
++	// it came through the mempool as well: moved up, not doubled
++	require.Equal(t, [][]byte{target, own, rival}, e.propose(t, room, target, rival, own))
++	// already in place, or before the target: left alone
++	require.Equal(t, [][]byte{target, own, rival}, e.propose(t, room, target, own, rival))
++	require.Equal(t, [][]byte{own, target, rival}, e.propose(t, room, own, target, rival))
++
++	// no room: the block of the others stays whole
++	require.Equal(t, in, e.propose(t, protoSize(in...)+protoSize(own)-1, in...))
++	require.Equal(t, 4, len(e.propose(t, protoSize(in...)+protoSize(own), in...)))
++
++	// a later one replaces it
++	better := e.send(t, e.ownerKey, 0, 210_000)
++	_, err = e.lane.Add(txHash(target), better, until)
++	require.NoError(t, err)
++	require.Equal(t, [][]byte{first, target, better, rival}, e.propose(t, room, in...))
++}
++
++func TestBackrunInvalidTx(t *testing.T) {
++	e := setupBackrun(t)
++	target := e.send(t, secp256k1.GenPrivKey(), 0, 100_000)
++	// the sequence is wrong: the ante handler refuses it
++	_, err := e.lane.Add(txHash(target), e.send(t, e.ownerKey, 7, 200_000), e.app.LastBlockHeight()+1)
++	require.NoError(t, err)
++	require.Equal(t, [][]byte{target}, e.propose(t, 1<<20, target))
++}
++
++func TestBackrunGasLimitOfTheBlock(t *testing.T) {
++	e := setupBackrun(t)
++	target := e.send(t, secp256k1.GenPrivKey(), 0, 100_000)
++	maxGas := e.app.GetConsensusParams(e.app.NewContext(true)).Block.MaxGas
++	if maxGas <= 0 {
++		t.Skip("no gas limit in the test params")
++	}
++	_, err := e.lane.Add(txHash(target), e.send(t, e.ownerKey, 0, uint64(maxGas)-99_999), e.app.LastBlockHeight()+1)
++	require.NoError(t, err)
++	require.Equal(t, [][]byte{target}, e.propose(t, 1<<20, target))
++}
++
++func TestBackrunFailureKeepsTheProposal(t *testing.T) {
++	e := setupBackrun(t)
++	target := e.send(t, secp256k1.GenPrivKey(), 0, 100_000)
++	_, err := e.lane.Add(txHash(target), e.send(t, e.ownerKey, 0, 200_000), e.app.LastBlockHeight()+1)
++	require.NoError(t, err)
++	e.lane.verify = func(sdk.Tx) ([]byte, error) { panic("test") }
++	require.Equal(t, [][]byte{target}, e.propose(t, 1<<20, target))
++	e.lane.verify = func(sdk.Tx) ([]byte, error) { return nil, errors.New("test") }
++	require.Equal(t, [][]byte{target}, e.propose(t, 1<<20, target))
++}
++
++func TestBackrunAdd(t *testing.T) {
++	e := setupBackrun(t)
++	h := e.app.LastBlockHeight()
++	own := e.send(t, e.ownerKey, 0, 200_000)
++	target := strings.Repeat("AB", 32)
++	for name, c := range map[string]struct {
++		target string
++		tx     []byte
++		until  int64
++		err    string
++	}{
++		"hash":     {"AB", own, h + 1, "target"},
++		"self":     {txHash(own), own, h + 1, "itself"},
++		"garbage":  {target, []byte("garbage"), h + 1, "tx"},
++		"empty":    {target, nil, h + 1, "tx"},
++		"large":    {target, make([]byte, backrunMaxTxBytes+1), h + 1, "bytes"},
++		"past":     {target, own, h, "until_height"},
++		"far":      {target, own, h + backrunMaxHeights + 1, "until_height"},
++		"stranger": {target, e.send(t, secp256k1.GenPrivKey(), 0, 1), h + 1, "not allowed"},
++	} {
++		_, err := e.lane.Add(c.target, c.tx, c.until)
++		require.ErrorContains(t, err, c.err, name)
++	}
++	require.Empty(t, e.lane.entries)
++
++	for i := 0; i < backrunMaxEntries; i++ {
++		_, err := e.lane.Add(txHash([]byte{byte(i)}), own, h+1)
++		require.NoError(t, err)
++	}
++	_, err := e.lane.Add(target, own, h+1)
++	require.ErrorContains(t, err, "full")
++	e.lane.height = func() int64 { return h + 1 }
++	_, err = e.lane.Add(target, own, h+2)
++	require.NoError(t, err)
++	require.Len(t, e.lane.entries, 1)
++}
++
++func TestBackrunHTTP(t *testing.T) {
++	e := setupBackrun(t)
++	call := func(token, method, path string, body any) (int, string) {
++		bz, err := json.Marshal(body)
++		require.NoError(t, err)
++		r := httptest.NewRequest(method, path, bytes.NewReader(bz))
++		r.Header.Set("Authorization", "Bearer "+token)
++		w := httptest.NewRecorder()
++		e.lane.ServeHTTP(w, r)
++		return w.Code, w.Body.String()
++	}
++	in := map[string]any{
++		"target": strings.Repeat("ab", 32), "tx": e.send(t, e.ownerKey, 0, 200_000), "until_height": e.app.LastBlockHeight() + 1,
++	}
++	code, _ := call("wrong", http.MethodPost, "/backrun", in)
++	require.Equal(t, http.StatusUnauthorized, code)
++	code, _ = call(backrunToken, http.MethodGet, "/other", nil)
++	require.Equal(t, http.StatusNotFound, code)
++	code, body := call(backrunToken, http.MethodPost, "/backrun", in)
++	require.Equal(t, http.StatusOK, code, body)
++	in["until_height"] = 0
++	code, _ = call(backrunToken, http.MethodPost, "/backrun", in)
++	require.Equal(t, http.StatusBadRequest, code)
++	code, body = call(backrunToken, http.MethodGet, "/status", nil)
++	require.Equal(t, http.StatusOK, code)
++	require.Contains(t, body, `"waiting":1`)
++}
++
++// A port in use must not stop the node.
++func TestBackrunServe(t *testing.T) {
++	e := setupBackrun(t)
++	busy := httptest.NewServer(http.NotFoundHandler())
++	defer busy.Close()
++	e.lane.listen = busy.Listener.Addr().String()
++	e.lane.Serve(context.Background())
++
++	e.lane.listen = "127.0.0.1:0"
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	go func() { e.lane.Serve(ctx); close(done) }()
++	cancel()
++	select {
++	case <-done:
++	case <-time.After(10 * time.Second):
++		t.Fatal("does not stop")
++	}
++}
+diff --git a/cmd/axmd/cmd/commands.go b/cmd/axmd/cmd/commands.go
+index 5a5f216..5f7e4ff 100755
+--- a/cmd/axmd/cmd/commands.go
++++ b/cmd/axmd/cmd/commands.go
+@@ -1,12 +1,14 @@
+ package cmd
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"io"
+ 
+ 	dbm "github.com/cosmos/cosmos-db"
+ 	"github.com/spf13/cobra"
+ 	"github.com/spf13/viper"
++	"golang.org/x/sync/errgroup"
+ 
+ 	"cosmossdk.io/log"
+ 	confixcmd "cosmossdk.io/tools/confix/cmd"
+@@ -40,7 +42,21 @@ func initRootCmd(rootCmd *cobra.Command, txConfig client.TxConfig, basicManager
+ 		snapshot.Cmd(newApp),
+ 	)
+ 
+-	server.AddCommands(rootCmd, app.DefaultNodeHome, newApp, appExport, func(startCmd *cobra.Command) {})
++	// only `start` serves the back-run lane: the other commands create the app too
++	var started *app.AxmApp
++	create := func(logger log.Logger, db dbm.DB, traceStore io.Writer, appOpts servertypes.AppOptions) servertypes.Application {
++		a := newApp(logger, db, traceStore, appOpts)
++		started, _ = a.(*app.AxmApp)
++		return a
++	}
++	server.AddCommandsWithStartCmdOptions(rootCmd, app.DefaultNodeHome, create, appExport, server.StartCmdOptions{
++		PostSetup: func(_ *server.Context, _ client.Context, ctx context.Context, _ *errgroup.Group) error {
++			if started != nil && started.Backrun != nil {
++				go started.Backrun.Serve(ctx)
++			}
++			return nil
++		},
++	})
+ 
+ 	// add keybase, auxiliary RPC, query, genesis, and tx child commands
+ 	rootCmd.AddCommand(
+diff --git a/go.mod b/go.mod
+index eec61a4..49997b0 100755
+--- a/go.mod
++++ b/go.mod
+@@ -229,7 +229,7 @@ require (
+ 	golang.org/x/crypto v0.55.0 // indirect
+ 	golang.org/x/net v0.58.0 // indirect
+ 	golang.org/x/oauth2 v0.36.0 // indirect
+-	golang.org/x/sync v0.22.0 // indirect
++	golang.org/x/sync v0.22.0
+ 	golang.org/x/sys v0.47.0 // indirect
+ 	golang.org/x/term v0.45.0 // indirect
+ 	golang.org/x/text v0.41.0 // indirect
+-- 
+2.43.0
+
