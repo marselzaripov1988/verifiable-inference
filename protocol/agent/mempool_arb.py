@@ -274,6 +274,7 @@ class Node:
     def __init__(self, rpc, rest, timeout=10):
         self.rpc, self.rest = rpc.rstrip("/"), rest.rstrip("/")
         self.timeout = timeout
+        self.blocks = {}
 
     def _get(self, url):
         try:
@@ -296,11 +297,19 @@ class Node:
         return [base64.b64decode(t) for t in r.get("txs") or []]
 
     def block(self, height):
-        """Транзакции блока по порядку и коды их исполнения."""
+        """Транзакции блока по порядку и коды их исполнения. Блок не
+        меняется, поэтому последние держим в памяти."""
+        if height in self.blocks:
+            return self.blocks[height]
         b = self.call(f"/block?height={height}")["block"]
         r = self.call(f"/block_results?height={height}")
         txs = [base64.b64decode(t) for t in b["data"].get("txs") or []]
         codes = [int(x.get("code") or 0) for x in r.get("txs_results") or []]
+        if len(codes) != len(txs):
+            raise NodeError(f"блок {height}: исходы ещё не готовы")
+        self.blocks[height] = txs, codes
+        for h in [h for h in self.blocks if h < height - 20]:
+            del self.blocks[h]
         return txs, codes
 
     def smart(self, contract, query):

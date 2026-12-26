@@ -250,6 +250,72 @@ class Outcomes(Base):
         self.assertIsNone(o["own"])
         self.assertIsNotNone(o["same_block_rival"])
 
+    def give(self, b):
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.node.txs = []
+        return self.lane.got[-1][1]
+
+    def block(self, b, height, txs, codes):
+        self.node.h = height
+        self.node.blocks[height] = (txs, codes)
+        b.step()
+
+    def test_failure_in_a_later_block(self):
+        b = self.bot()
+        raw = self.give(b)
+        self.block(b, 101, [TRIGGER], [0])
+        self.assertEqual((b.day["failed"], len(b.day["open"])), (0, 1))
+        self.block(b, 102, [raw], [5])
+        self.assertEqual((b.day["failed"], b.day["open"]), (1, {}))
+        self.assertEqual(self.kinds(b, "settled")[0]["height"], 102)
+
+    def test_failure_before_the_swap(self):
+        b = self.bot()
+        raw = self.give(b)
+        self.block(b, 101, [raw, TRIGGER], [5, 0])
+        self.assertEqual(b.day["failed"], 1)
+
+    def test_failure_without_the_swap(self):
+        b = self.bot()
+        raw = self.give(b)
+        self.block(b, 101, [raw], [5])
+        self.assertEqual(b.day["failed"], 1)
+
+    def test_failure_found_after_a_restart(self):
+        raw = self.give(self.bot())
+        b = self.bot()
+        self.block(b, 101, [raw, TRIGGER], [5, 0])
+        self.assertEqual(b.day["failed"], 1)
+
+    def test_unknown_rounds_count_towards_the_limit(self):
+        self.give(self.bot(max_failed_day=1))
+        b = self.bot(max_failed_day=1)
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(len(self.lane.got), 1)
+        self.assertIn("неудач", self.kinds(b, "skip")[0]["why"])
+        b.t[0] += 901
+        b.step()
+        self.assertEqual(b.day["open"], {})
+
+    def test_limit_after_failures_in_later_blocks(self):
+        b = self.bot(max_failed_day=5)
+        n = 0
+        for i in range(12):
+            self.node.txs = [TRIGGER]
+            self.wallet.account = lambda i=i: (7, 41 + i)
+            b.done.clear()
+            b.last = ()
+            before = len(self.lane.got)
+            b.step()
+            self.node.txs = []
+            new = self.lane.got[before:]
+            n += len(new)
+            self.block(b, self.node.h + 1, [], [])
+            self.block(b, self.node.h + 1, [x[1] for x in new], [5] * len(new))
+        self.assertEqual((n, b.day["failed"]), (5, 5))
+
     def test_failures_stop_the_bot_after_a_restart_too(self):
         b = self.bot(max_failed_day=1)
         self.run_block(b, "to", [0, 5])

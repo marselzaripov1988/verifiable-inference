@@ -64,6 +64,7 @@ DEFAULTS = {
     "min_wallet": "6000000",       # столько uaxm оставить другим ботам кошелька
     "max_sent_day": 200,           # кругов, отданных узлу, за сутки UTC
     "max_failed_day": 5,           # неудачных в блоке за сутки UTC
+    "settle_wait": 900,            # с искать отданный круг в блоках
     "state": "lane-state.json",
     "journal": "lane-journal.jsonl",
 }
@@ -118,23 +119,61 @@ class LaneBot(mem.Watcher):
     def _today(self):
         d = int(self.clock()) // 86400
         if self.day["day"] != d:
-            self.day = {"day": d, "sent": 0, "failed": 0}
+            self.day = {"day": d, "sent": 0, "failed": 0,
+                        "open": self.day["open"]}
         return self.day
 
     def _load(self):
         try:
             with open(self.cfg["state"], encoding="utf-8") as f:
                 d = json.load(f)
-            return {k: int(d[k]) for k in ("day", "sent", "failed")}
+            return {**{k: int(d[k]) for k in ("day", "sent", "failed")},
+                    "open": dict(d["open"])}
         except FileNotFoundError:
-            return {"day": 0, "sent": 0, "failed": 0}
+            # open: отданные круги без известного исхода → [с какого блока
+            # искать, когда отдан]
+            return {"day": 0, "sent": 0, "failed": 0, "open": {}}
 
     def _count(self, key):
         self._today()[key] += 1
+        self._save()
+
+    def _save(self):
         tmp = self.cfg["state"] + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.day, f)
         os.replace(tmp, self.cfg["state"])
+
+    def step(self):
+        super().step()
+        self.settle()
+
+    def settle(self):
+        """Исход каждого отданного круга, в каком бы блоке и на каком месте
+        он ни оказался. Откат — это списанная комиссия, то есть неудача."""
+        changed = False
+        for h, (since, at) in list(self.day["open"].items()):
+            while since <= self.height:
+                txs, codes = self.node.block(since)
+                hs = [mem.tx_hash(t) for t in txs]
+                if h in hs:
+                    ok = codes[hs.index(h)] == 0
+                    del self.day["open"][h]
+                    if not ok:
+                        self._count("failed")
+                    self.journal("settled", txhash=h, height=since, ok=ok)
+                    changed = True
+                    break
+                since += 1
+                self.day["open"][h] = [since, at]
+                changed = True
+            else:
+                if self.clock() - at > float(self.cfg["settle_wait"]):
+                    del self.day["open"][h]
+                    self.journal("settled", txhash=h, height=None, ok=None)
+                    changed = True
+        if changed:
+            self._save()
 
     # --- пределы и газ ---
 
@@ -221,7 +260,8 @@ class LaneBot(mem.Watcher):
             "мало AXM на кошельке для комиссий" if self.wallet and \
             self.coins < o.gas + int(self.cfg["min_wallet"]) else \
             "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
-            "предел неудач на сутки" if day["failed"] >= int(self.cfg["max_failed_day"]) else \
+            "предел неудач на сутки" if day["failed"] + \
+            len(day["open"]) >= int(self.cfg["max_failed_day"]) else \
             self.node.refusal(self.raws[trigger])
         if why:
             self.journal("skip", why=why, **info)
@@ -230,6 +270,9 @@ class LaneBot(mem.Watcher):
             self.journal("lane_dry", ways=ways, latency_ms=self.since(trigger), **info)
         else:
             raw = self.sign(o)
+            # Записать до отправки: упавший бот не должен забыть о круге.
+            day["open"][mem.tx_hash(raw)] = [self.height + 1, self.clock()]
+            self._save()
             sent, errors = [], []
             for way in ways:
                 try:
@@ -244,6 +287,7 @@ class LaneBot(mem.Watcher):
             if errors:
                 self.journal("send_failed", errors=errors, **info)
             if not sent:
+                # Ответ мог потеряться уже после приёма: круг остаётся в open.
                 return
             w["own"] = mem.tx_hash(raw)
             self._count("sent")
@@ -270,8 +314,6 @@ class LaneBot(mem.Watcher):
         j = hashes.index(w["own"])
         if j < k:                          # встал за другим обменом
             return {"own": None}
-        if codes[j] != 0:
-            self._count("failed")
         return {"own": {"tx": w["own"], "after": j - k, "ok": codes[j] == 0}}
 
 
