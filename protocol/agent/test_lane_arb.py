@@ -35,6 +35,7 @@ class SafeNode(FakeNode):
         self.limit = {"per_trade": "5000000000", "daily": "15000000000",
                       "day": 0, "spent": "0"}
         self.codes, self.coins = [2], 13_000_000_000
+        self.fees = 100_000_000
         self.why = ""
 
     def refusal(self, raw):
@@ -48,7 +49,7 @@ class SafeNode(FakeNode):
         return super().smart(contract, query)
 
     def balance(self, address, denom):
-        return self.coins
+        return self.coins if address == SAFE else self.fees
 
 
 class FakeLane:
@@ -174,6 +175,14 @@ class Rounds(Base):
         b.run(once=True)
         self.assertEqual(len(self.kinds(b, "error")), 1)
         self.assertEqual(self.lane.got, [])
+
+    def test_fees_run_out(self):
+        self.node.fees = 9_000_000         # комиссия 3,375 и запас 6
+        b = self.bot()
+        self.node.txs = [TRIGGER]
+        b.step()
+        self.assertEqual(self.lane.got, [])
+        self.assertIn("комиссий", self.kinds(b, "skip")[0]["why"])
 
     def test_node_refuses(self):
         self.lane.error = "until_height"

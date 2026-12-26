@@ -61,6 +61,7 @@ DEFAULTS = {
     # Предел газа круга. Замер 23–24.12: 3 шага съедают 1,4–1,81 млн.
     "gas_limit_base": 300000,
     "gas_limit_per_hop": 650000,
+    "min_wallet": "6000000",       # столько uaxm оставить другим ботам кошелька
     "max_sent_day": 200,           # кругов, отданных узлу, за сутки UTC
     "max_failed_day": 5,           # неудачных в блоке за сутки UTC
     "state": "lane-state.json",
@@ -108,6 +109,7 @@ class LaneBot(mem.Watcher):
         self.lane, self.wallet = lane, wallet
         self.price = Decimal(cfg["gas_prices"].removesuffix(cfg["start"]))
         self.safe_at, self.room = 0, 0     # высота чтения сейфа и лот
+        self.coins = 0                     # на кошельке, для комиссий
         self.acc = None                    # (номер счёта, порядковый номер)
         self.day = self._load()
 
@@ -158,6 +160,7 @@ class LaneBot(mem.Watcher):
         if self.wallet:
             try:
                 self.acc = self.wallet.account()
+                self.coins = self.node.balance(self.wallet.address(), start)
             except tx.TxFailed as e:       # узел перезапускается: не падаем
                 raise mem.NodeError(str(e)) from e
         self.room, self.safe_at = max(0, room), self.height
@@ -215,6 +218,8 @@ class LaneBot(mem.Watcher):
         ways = [x for x in self.cfg["send_to"] if x == "lane" or pays_last]
         why = "в общем мемпуле уже стоит соперник" if not ways else \
             "ждёт другая сделка кошелька" if busy else \
+            "мало AXM на кошельке для комиссий" if self.wallet and \
+            self.coins < o.gas + int(self.cfg["min_wallet"]) else \
             "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
             "предел неудач на сутки" if day["failed"] >= int(self.cfg["max_failed_day"]) else \
             self.node.refusal(self.raws[trigger])
@@ -372,6 +377,8 @@ def check(bot):
     print(f"высота нашего узла {bot.height}")
     print(f"наибольший лот сейчас {bot.room / 1e6:g} AXM")
     print(f"комиссия круга: 3 шага {fee(3):g} AXM, 4 шага {fee(4):g} AXM")
+    if bot.wallet:
+        print(f"на кошельке для комиссий {bot.coins / 1e6:g} AXM")
     print("узел валидатора:", bot.lane.status() if bot.lane else "токен не задан")
 
 
