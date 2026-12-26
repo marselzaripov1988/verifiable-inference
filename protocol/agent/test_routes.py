@@ -312,6 +312,32 @@ class Bot(unittest.TestCase):
             bot.step()
             self.assertEqual(len(calls), 2)
 
+    def test_trial_threshold_falls_back_after_two_burns(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, min_profit="1000000",
+                                          min_profit_try="400000"),
+                                 lcd=FakeLcd(snap_triangle()), wallet=FakeWallet(),
+                                 clock=lambda: clock[0])
+            self.assertEqual(bot.threshold(), 400_000)
+            bot.burned = [clock[0] - 3600]
+            self.assertEqual(bot.threshold(), 400_000)
+            bot.burned.append(clock[0] - 60)
+            self.assertEqual(bot.threshold(), 1_000_000)
+            clock[0] += 86400 - 3600 + 1                  # первый срыв вышел из суток
+            self.assertEqual(bot.threshold(), 400_000)
+
+    def test_burn_recorded_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(RuntimeError("code 5"))
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, min_profit="20000",
+                                          min_profit_try="10000"),
+                                 lcd=FakeLcd(snap_triangle()), wallet=w,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(len(bot.burned), 1)
+
     def test_repeated_failures_back_off(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet()

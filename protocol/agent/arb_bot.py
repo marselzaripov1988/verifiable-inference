@@ -101,6 +101,11 @@ DEFAULTS = {
     # Отказ «insufficient funds»: на кошельке нет AXM на газ — пауза, а не
     # повтор раз в interval. Подряд идущие отказы — пауза растёт вдвое.
     "funds_pause": 1800,
+    # Пробный порог ниже min_profit (uaxm, чистыми после газа). Если за
+    # сутки сорвались try_max_fails круга (газ сгорел), бот возвращается к
+    # min_profit, пока срывы не выйдут из суточного окна. None — без пробы.
+    "min_profit_try": None,
+    "try_max_fails": 2,
     "fail_pause_max": 1800,          # белый список и комиссии, с
     # Мандат агента.
     "mandate": "static",           # "static" — пределы из настроек; "model"
@@ -216,6 +221,8 @@ class ArbBot:
         self.opened = st.get("opened") or {}
         self.pause_until = int(st.get("pause_until", 0))
         self.fails = int(st.get("fails", 0))
+        #: когда сорвались круги, на которых сгорел газ (не «insufficient funds»).
+        self.burned = [int(t) for t in st.get("burned") or []]
         self.pools = {}            # пул → [token1, token2] из белого списка
         self.fees = {}
         self.names = {}
@@ -244,7 +251,8 @@ class ArbBot:
                        "day": self.day, "sent_today": self.sent_today,
                        "stats": self.stats, "asked": self.asked,
                        "opened": self.opened, "pause_until": self.pause_until,
-                       "fails": self.fails}, f, ensure_ascii=False)
+                       "fails": self.fails, "burned": self.burned},
+                      f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
     def journal(self, kind, **data):
@@ -417,7 +425,7 @@ class ArbBot:
             self._hour_done = cur
             cur = self._hour = {"hour": hour, "rounds": 0, "sent": 0,
                                 "best": None, "pools": None,
-                                "min_profit": int(self.mandate["min_profit"])}
+                                "min_profit": self.threshold()}
         if found is not None:
             cur["rounds"] += 1
             cur["pools"] = list(self.universe) if getattr(
@@ -464,7 +472,7 @@ class ArbBot:
         found = routes.best_routes(snap, self.fees, self.cfg["start"],
                                    pools=deep, max_hops=m["max_hops"],
                                    cap=cap, gas=gas, skip_tokens=skip)
-        good = [o for o in found if o.net >= int(m["min_profit"])]
+        good = [o for o in found if o.net >= self.threshold()]
         self.hour_note(now, found)
         for o in found[:5]:
             name = o.name(self.names)
@@ -495,6 +503,19 @@ class ArbBot:
         self._save_state()
         return res
 
+    def threshold(self):
+        """Порог чистой прибыли сейчас: пробный, пока за сутки сорвалось
+        меньше try_max_fails кругов, иначе обычный из мандата."""
+        base = int(self.mandate["min_profit"])
+        low = self.cfg.get("min_profit_try")
+        if low is None:
+            return base
+        now = int(self.clock())
+        self.burned = [t for t in self.burned if now - t < 86400]
+        if len(self.burned) >= int(self.cfg["try_max_fails"]):
+            return base
+        return min(int(low), base)
+
     # агент торгует связками
     def write_signal(self, pending, now):
         """Сигнал будильнику в формате трейдера: о каких связках есть что
@@ -520,7 +541,7 @@ class ArbBot:
                     continue
                 seen.add(amount)
                 v = routes.at_size(o.route, amount, o.gas)
-                if v.net >= int(self.mandate["min_profit"]):
+                if v.net >= self.threshold():
                     opts.append(v)
         return opts
 
@@ -618,7 +639,7 @@ class ArbBot:
             self.journal("skip", why="пул связки пропал или опустел")
             return None
         o = routes.at_size(fresh, min(pick.amount, self.room()), pick.gas)
-        if o.amount < 1 or o.net < int(self.mandate["min_profit"]):
+        if o.amount < 1 or o.net < self.threshold():
             self.journal("skip", why="связка закрылась, пока думала модель",
                          route=o.name(self.names), net=o.net)
             return None
@@ -639,7 +660,7 @@ class ArbBot:
             except Exception as e:      # симуляция упала: сейф не пропустит
                 self.journal("skip", why=f"симуляция: {e}"[:300], **info)
                 return None
-            if o.gross - gas < int(self.mandate["min_profit"]):
+            if o.gross - gas < self.threshold():
                 self.journal("skip", why="газ по симуляции съедает выигрыш",
                              gas=gas, **info)
                 return None
@@ -656,6 +677,11 @@ class ArbBot:
                 pause = min(int(self.cfg["interval"]) * 2 ** self.fails,
                             int(self.cfg["fail_pause_max"]))
                 why = f"отказ {self.fails} подряд"
+                was = self.threshold()
+                self.burned.append(int(self.clock()))
+                if self.threshold() > was:
+                    why += (f"; срывов за сутки {len(self.burned)} — порог "
+                            f"снова {human(self.threshold())} AXM")
             self.pause_until = int(self.clock()) + pause
             self.journal("failed", error=err[:300], pause=pause, why=why, **info)
             return None
