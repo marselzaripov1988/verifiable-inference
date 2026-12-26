@@ -3,11 +3,13 @@
 
     python3 test_routes.py
 """
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -288,6 +290,97 @@ class Bot(unittest.TestCase):
         self.assertEqual(arb_bot.make_wallet(base).gas_adjustment, 1.3)
         base["gas_adjustment"] = 1.15
         self.assertEqual(arb_bot.make_wallet(base).gas_adjustment, 1.15)
+
+    def test_no_gas_money_pauses(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            calls = []
+
+            def broke(msg, contract=None):
+                calls.append(msg)
+                raise RuntimeError("insufficient funds: 640000uaxm < 2380000uaxm")
+            w.send = broke
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()
+            rec = self.journal(d)[-1]
+            self.assertEqual((rec["kind"], rec["pause"]), ("failed", 1800))
+            for _ in range(10):                      # 5 минут по 30 с — без попыток
+                clock[0] += 30
+                bot.step()
+            self.assertEqual(len(calls), 1)
+            clock[0] += 1800
+            bot.step()
+            self.assertEqual(len(calls), 2)
+
+    def test_trial_threshold_falls_back_after_two_burns(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, min_profit="1000000",
+                                          min_profit_try="400000"),
+                                 lcd=FakeLcd(snap_triangle()), wallet=FakeWallet(),
+                                 clock=lambda: clock[0])
+            self.assertEqual(bot.threshold(), 400_000)
+            bot.burned = [clock[0] - 3600]
+            self.assertEqual(bot.threshold(), 400_000)
+            bot.burned.append(clock[0] - 60)
+            self.assertEqual(bot.threshold(), 1_000_000)
+            clock[0] += 86400 - 3600 + 1                  # первый срыв вышел из суток
+            self.assertEqual(bot.threshold(), 400_000)
+
+    def test_burn_recorded_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(RuntimeError("code 5"))
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, min_profit="20000",
+                                          min_profit_try="10000"),
+                                 lcd=FakeLcd(snap_triangle()), wallet=w,
+                                 clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(len(bot.burned), 1)
+
+    def test_low_gas_warns_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = os.path.join(d, "tg.env")
+            with open(env, "w") as f:
+                f.write("TG_TOKEN=t\nADMINS=1, 2\n")
+            clock = [86400 * 3]
+            lcd = FakeLcd(snap_triangle(), balance=3_000_000)   # 3 AXM у всех
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          tg_env=env),
+                                 lcd=lcd, wallet=FakeWallet(), clock=lambda: clock[0])
+            sent = []
+            patch = unittest.mock.patch.object(
+                arb_bot.urllib.request, "urlopen",
+                lambda req, timeout=20: sent.append(req) or io.BytesIO(b"{}"))
+            patch.start()
+            self.addCleanup(patch.stop)
+            bot.step()
+            warns = [r for r in self.journal(d) if r["kind"] == "warn"]
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(warns[0]["gas_axm"], 3.0)
+            self.assertEqual(len(sent), 2)                       # два админа
+            clock[0] += 3600
+            bot.step()
+            self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 1)
+            clock[0] += 21600
+            bot.step()
+            self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 2)
+
+    def test_repeated_failures_back_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(RuntimeError("code 5"))
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            pauses = []
+            for _ in range(4):
+                bot.step()
+                pauses.append(self.journal(d)[-1]["pause"])
+                clock[0] = bot.pause_until
+            self.assertEqual(pauses, [60, 120, 240, 480])
 
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:

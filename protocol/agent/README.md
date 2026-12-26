@@ -390,6 +390,12 @@ python3 test_routes.py                           # проверка без се�
 python3 routes.py --dir /root/pool-watch -o routes.md   # бэктест по записям pool_watch
 ```
 
+Газ платит кошелёк рабочего ключа, а не сейф. Если на нём меньше
+`gas_warn_axm` (по умолчанию 10 AXM), бот пишет `warn` в журнал и
+сообщение админам Telegram-бота (`tg_env` — файл с `TG_TOKEN` и `ADMINS`,
+тот же, что у расписания), не чаще раза в `gas_warn_repeat` с. Отказ
+«insufficient funds» ставит паузу `funds_pause` и сразу предупреждает.
+
 Журнал `arb-journal.jsonl`: `decision` (варианты, выбор модели, причина,
 номер задания и вердикт), `mandate` (мандат, ответ модели и номер её
 задания с вердиктом), `dry_run` / `sent` (круг, вход, ожидаемый выход,
