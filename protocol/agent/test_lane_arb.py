@@ -64,6 +64,9 @@ class FakeLane:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        p = mock.patch.object(mem.time, "sleep", lambda s: None)
+        p.start()
+        self.addCleanup(p.stop)
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.state = os.path.join(d.name, "state.json")
@@ -161,6 +164,16 @@ class Rounds(Base):
         b.step()
         self.assertEqual(self.lane.got, [])
         self.assertIn("insufficient", self.kinds(b, "skip")[0]["why"])
+
+    def test_account_is_not_read(self):
+        def fail():
+            raise la.tx.TxFailed("connection: LCD не ответил")
+        b = self.bot()
+        self.wallet.account = fail
+        self.node.txs = [TRIGGER]
+        b.run(once=True)
+        self.assertEqual(len(self.kinds(b, "error")), 1)
+        self.assertEqual(self.lane.got, [])
 
     def test_node_refuses(self):
         self.lane.error = "until_height"

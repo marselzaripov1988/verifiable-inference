@@ -1,0 +1,16 @@
+[Unit]
+Description=Круги сразу за чужим обменом (lane_arb.py)
+After=network-online.target axmd.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/root/vi-lane
+ExecStart=/usr/bin/python3 -u /root/vi-lane/src/protocol/agent/lane_arb.py --config /root/vi-lane/lane.json
+Restart=on-failure
+RestartSec=15
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

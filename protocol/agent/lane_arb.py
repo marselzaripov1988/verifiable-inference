@@ -156,7 +156,10 @@ class LaneBot(mem.Watcher):
                        int(lim["daily"]) - spent,
                        self.node.balance(self.cfg["account"], start))
         if self.wallet:
-            self.acc = self.wallet.account()
+            try:
+                self.acc = self.wallet.account()
+            except tx.TxFailed as e:       # узел перезапускается: не падаем
+                raise mem.NodeError(str(e)) from e
         self.room, self.safe_at = max(0, room), self.height
 
     # --- круг за каждым обменом ---
