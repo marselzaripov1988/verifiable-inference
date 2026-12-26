@@ -3,11 +3,13 @@
 
     python3 test_routes.py
 """
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -337,6 +339,34 @@ class Bot(unittest.TestCase):
                                  clock=lambda: 86400 * 3)
             bot.step()
             self.assertEqual(len(bot.burned), 1)
+
+    def test_low_gas_warns_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = os.path.join(d, "tg.env")
+            with open(env, "w") as f:
+                f.write("TG_TOKEN=t\nADMINS=1, 2\n")
+            clock = [86400 * 3]
+            lcd = FakeLcd(snap_triangle(), balance=3_000_000)   # 3 AXM у всех
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          tg_env=env),
+                                 lcd=lcd, wallet=FakeWallet(), clock=lambda: clock[0])
+            sent = []
+            patch = unittest.mock.patch.object(
+                arb_bot.urllib.request, "urlopen",
+                lambda req, timeout=20: sent.append(req) or io.BytesIO(b"{}"))
+            patch.start()
+            self.addCleanup(patch.stop)
+            bot.step()
+            warns = [r for r in self.journal(d) if r["kind"] == "warn"]
+            self.assertEqual(len(warns), 1)
+            self.assertEqual(warns[0]["gas_axm"], 3.0)
+            self.assertEqual(len(sent), 2)                       # два админа
+            clock[0] += 3600
+            bot.step()
+            self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 1)
+            clock[0] += 21600
+            bot.step()
+            self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 2)
 
     def test_repeated_failures_back_off(self):
         with tempfile.TemporaryDirectory() as d:

@@ -49,6 +49,7 @@ import re
 import sys
 import time
 import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -105,6 +106,14 @@ DEFAULTS = {
     # сутки сорвались try_max_fails круга (газ сгорел), бот возвращается к
     # min_profit, пока срывы не выйдут из суточного окна. None — без пробы.
     "min_profit_try": None,
+    # Газ платит кошелёк рабочего ключа, а не сейф. Меньше gas_warn_axm —
+    # предупреждение в журнал и админам Telegram-бота (tg_env: файл с
+    # TG_TOKEN и ADMINS, как у расписания), не чаще раза в gas_warn_repeat с.
+    "gas_warn_axm": 10,
+    "gas_check_every": 600,
+    "gas_warn_repeat": 21600,
+    "tg_env": None,
+    "wallet_address": None,
     "try_max_fails": 2,
     "fail_pause_max": 1800,          # белый список и комиссии, с
     # Мандат агента.
@@ -223,6 +232,8 @@ class ArbBot:
         self.fails = int(st.get("fails", 0))
         #: когда сорвались круги, на которых сгорел газ (не «insufficient funds»).
         self.burned = [int(t) for t in st.get("burned") or []]
+        self.gas_checked = 0
+        self.gas_warned = int(st.get("gas_warned", 0))
         self.pools = {}            # пул → [token1, token2] из белого списка
         self.fees = {}
         self.names = {}
@@ -251,7 +262,8 @@ class ArbBot:
                        "day": self.day, "sent_today": self.sent_today,
                        "stats": self.stats, "asked": self.asked,
                        "opened": self.opened, "pause_until": self.pause_until,
-                       "fails": self.fails, "burned": self.burned},
+                       "fails": self.fails, "burned": self.burned,
+                       "gas_warned": self.gas_warned},
                       f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
@@ -445,6 +457,7 @@ class ArbBot:
         if day != self.day:
             self.day, self.sent_today = day, 0
         self.hour_note(now)
+        self.check_gas(now)
         if now < self.pause_until:
             return None
         self.update_mandate()
@@ -502,6 +515,65 @@ class ArbBot:
         res = self.send(best, price)
         self._save_state()
         return res
+
+    # газ
+    def gas_address(self):
+        if self.cfg.get("wallet_address"):
+            return self.cfg["wallet_address"]
+        addr = getattr(self.wallet, "address", None)
+        return addr() if callable(addr) else addr
+
+    def notify(self, text):
+        """Сообщение админам Telegram-бота. Не вышло — только журнал."""
+        path = self.cfg.get("tg_env")
+        if not path:
+            return False
+        try:
+            with open(path, encoding="utf-8") as f:
+                env = dict(l.split("=", 1) for l in f.read().splitlines()
+                           if "=" in l and not l.lstrip().startswith("#"))
+        except OSError:
+            return False
+        token = env.get("TG_TOKEN", "").strip()
+        chats = re.findall(r"-?\d+", env.get("ADMINS", ""))
+        sent = False
+        for chat in chats if token else []:
+            data = urllib.parse.urlencode({"chat_id": chat, "text": text}).encode()
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    f"https://api.telegram.org/bot{token}/sendMessage", data=data),
+                    timeout=20).read()
+                sent = True
+            except Exception as e:      # noqa: BLE001 — сообщение подождёт
+                self.journal("warn", text=f"telegram: {type(e).__name__}")
+        return sent
+
+    def warn_gas(self, axm, now, why=""):
+        if now - self.gas_warned < int(self.cfg["gas_warn_repeat"]):
+            return
+        self.gas_warned = int(now)
+        text = (f"⚠️ Арбитражному боту мало AXM на газ: на кошельке "
+                f"{self.gas_address()} осталось {axm:.2f} AXM (круг стоит "
+                f"около 2,4 AXM). Пополните, иначе бот не сможет отправлять "
+                f"круги.{why}")
+        self.journal("warn", text=text, gas_axm=axm)
+        self.notify(text)
+
+    def check_gas(self, now):
+        if self.cfg["dry_run"] or self.wallet is None:
+            return
+        if now - self.gas_checked < int(self.cfg["gas_check_every"]):
+            return
+        self.gas_checked = int(now)
+        addr = self.gas_address()
+        if not addr:
+            return
+        try:
+            axm = self.lcd.balance(addr, {"native": "uaxm"}) / 1e6
+        except TraderError:
+            return
+        if axm < float(self.cfg["gas_warn_axm"]):
+            self.warn_gas(axm, now)
 
     def threshold(self):
         """Порог чистой прибыли сейчас: пробный, пока за сутки сорвалось
@@ -673,6 +745,12 @@ class ArbBot:
             if "insufficient funds" in err:
                 pause = int(self.cfg["funds_pause"])
                 why = "на кошельке, который платит газ, не хватает AXM"
+                try:
+                    left = self.lcd.balance(self.gas_address(), {"native": "uaxm"}) / 1e6
+                except Exception:      # noqa: BLE001
+                    left = 0.0
+                self.warn_gas(left, int(self.clock()),
+                              f" Сейчас пропущен круг на +{human(o.net)} AXM.")
             else:
                 pause = min(int(self.cfg["interval"]) * 2 ** self.fails,
                             int(self.cfg["fail_pause_max"]))
