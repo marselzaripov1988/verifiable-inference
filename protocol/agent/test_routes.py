@@ -382,6 +382,61 @@ class Bot(unittest.TestCase):
                 clock[0] = bot.pause_until
             self.assertEqual(pauses, [60, 120, 240, 480])
 
+    def test_failed_in_block_route_waits(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            calls = []
+
+            def late(msg, contract=None):
+                calls.append(msg)
+                raise RuntimeError("route return below min_return: execute wasm")
+            w.send = late
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()
+            self.assertEqual(len(calls), 1)
+            clock[0] = bot.pause_until            # пауза 60 с прошла
+            for _ in range(20):                   # этот же круг ещё ждёт
+                bot.step()
+                clock[0] += 30
+            self.assertEqual(len(calls), 1)
+            clock[0] = 86400 * 3 + 901
+            bot.step()
+            self.assertEqual(len(calls), 2)
+
+    def test_digest_says_why_not_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(
+                RuntimeError("insufficient funds"))
+            clock = [86400 * 3 + 60]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()
+            clock[0] += 1200                  # в паузе: причина та же
+            bot.step()
+            for _ in range(2):                # сводка пишется часом позже
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"]
+            self.assertEqual(dg[0]["why"], "нет AXM на газ")
+            self.assertEqual(dg[0]["sent"], 0)
+
+    def test_gas_estimate_learns_from_simulation(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet(gas=5_000_000)
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(
+                RuntimeError("insufficient funds"))
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(bot.gas_seen[3], int(5_000_000 * 1.3 * arb_bot.gas_price(bot.cfg["gas_prices"])))
+            ok = FakeWallet()                 # круг ушёл: оценка — по комиссии
+            bot.wallet, bot.pause_until = ok, 0
+            bot.step()
+            self.assertEqual(bot.gas_seen[3], 2925)
+
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(fail=True)

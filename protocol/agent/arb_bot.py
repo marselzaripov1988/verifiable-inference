@@ -116,6 +116,9 @@ DEFAULTS = {
     "wallet_address": None,
     "try_max_fails": 2,
     "fail_pause_max": 1800,          # белый список и комиссии, с
+    # Круг сорвался в блоке (разницу забрали раньше) — этот же круг не
+    # пробовать route_cooldown с; другие круги бот шлёт как обычно.
+    "route_cooldown": 900,
     # Мандат агента.
     "mandate": "static",           # "static" — пределы из настроек; "model"
     "mandate_every": 86400,        # как часто спрашивать агента, с
@@ -232,6 +235,12 @@ class ArbBot:
         self.fails = int(st.get("fails", 0))
         #: когда сорвались круги, на которых сгорел газ (не «insufficient funds»).
         self.burned = [int(t) for t in st.get("burned") or []]
+        #: связка → до какого времени её не слать после срыва.
+        self.cooldown = {k: int(v) for k, v in (st.get("cooldown") or {}).items()}
+        #: шагов в круге → газ последней симуляции/отправки, uaxm.
+        self.gas_seen = {int(k): int(v) for k, v in (st.get("gas_seen") or {}).items()}
+        #: почему стоит пауза — для часовой сводки.
+        self.pause_why = st.get("pause_why") or ""
         self.gas_checked = 0
         self.gas_warned = int(st.get("gas_warned", 0))
         self.pools = {}            # пул → [token1, token2] из белого списка
@@ -263,7 +272,9 @@ class ArbBot:
                        "stats": self.stats, "asked": self.asked,
                        "opened": self.opened, "pause_until": self.pause_until,
                        "fails": self.fails, "burned": self.burned,
-                       "gas_warned": self.gas_warned},
+                       "gas_warned": self.gas_warned,
+                       "cooldown": self.cooldown, "gas_seen": self.gas_seen,
+                       "pause_why": self.pause_why},
                       f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
@@ -425,7 +436,7 @@ class ArbBot:
 
     # круг
     # сводка за час для ленты
-    def hour_note(self, now, found=None, sent=False):
+    def hour_note(self, now, found=None, sent=False, why=None):
         """Сводка за час: сколько проверок, лучшая связка и почему не
         отправлена. Готовый час пишется в журнал (`digest`) часом позже:
         открытую связку не показываем, пока её могут забрать другие."""
@@ -437,7 +448,8 @@ class ArbBot:
             self._hour_done = cur
             cur = self._hour = {"hour": hour, "rounds": 0, "sent": 0,
                                 "best": None, "pools": None,
-                                "min_profit": self.threshold()}
+                                "min_profit": self.threshold(),
+                                "why": None}
         if found is not None:
             cur["rounds"] += 1
             cur["pools"] = list(self.universe) if getattr(
@@ -450,6 +462,9 @@ class ArbBot:
                                "gross": o.gross, "gas": o.gas, "net": o.net}
         if sent:
             cur["sent"] += 1
+        if why:
+            cur["why"] = why
+        cur["min_profit"] = self.threshold()
 
     def step(self):
         now = self.clock()
@@ -459,6 +474,8 @@ class ArbBot:
         self.hour_note(now)
         self.check_gas(now)
         if now < self.pause_until:
+            if self.pause_why:
+                self.hour_note(now, why=self.pause_why)
             return None
         self.update_mandate()
         self.stats["rounds"] += 1
@@ -473,8 +490,10 @@ class ArbBot:
             self._save_state()
             return None
         price = gas_price(self.cfg["gas_prices"])
-        gas = lambda hops: routes.gas_cost(hops, self.cfg["gas_base"],
-                                           self.cfg["gas_per_hop"], price)
+        gas = lambda hops: max(
+            routes.gas_cost(hops, self.cfg["gas_base"], self.cfg["gas_per_hop"],
+                            price),
+            self.gas_seen.get(hops, 0))
         skip = {t for t, n in self.names.items() if n in m["skip_tokens"]}
         skip |= set(m["skip_tokens"])
         # Анализ ликвидности: глубина каждого пула в AXM, мелкие — мимо.
@@ -485,8 +504,12 @@ class ArbBot:
         found = routes.best_routes(snap, self.fees, self.cfg["start"],
                                    pools=deep, max_hops=m["max_hops"],
                                    cap=cap, gas=gas, skip_tokens=skip)
-        good = [o for o in found if o.net >= self.threshold()]
+        self.cooldown = {k: t for k, t in self.cooldown.items() if t > now}
+        good = [o for o in found if o.net >= self.threshold()
+                and o.key() not in self.cooldown]
         self.hour_note(now, found)
+        if found and found[0].net >= self.threshold() and not good:
+            self.hour_note(now, why="круг недавно сорвался, ждёт")
         for o in found[:5]:
             name = o.name(self.names)
             r = self.stats["routes"].setdefault(name, {"n": 0, "net": 0})
@@ -509,6 +532,7 @@ class ArbBot:
             return res
         if self.sent_today >= int(self.cfg["max_routes_day"]):
             self.journal("skip", why="предел кругов на сутки")
+            self.hour_note(now, why="предел кругов на сутки")
             self._save_state()
             return None
         best = good[0]
@@ -554,7 +578,7 @@ class ArbBot:
         self.gas_warned = int(now)
         text = (f"⚠️ Арбитражному боту мало AXM на газ: на кошельке "
                 f"{self.gas_address()} осталось {axm:.2f} AXM (круг стоит "
-                f"около 2,4 AXM). Пополните, иначе бот не сможет отправлять "
+                f"около {human(max(self.gas_seen.values(), default=2_400_000))} AXM). Пополните, иначе бот не сможет отправлять "
                 f"круги.{why}")
         self.journal("warn", text=text, gas_axm=axm)
         self.notify(text)
@@ -731,8 +755,11 @@ class ArbBot:
                 gas = int(g * float(getattr(self.wallet, "gas_adjustment", 1.3)) * price)
             except Exception as e:      # симуляция упала: сейф не пропустит
                 self.journal("skip", why=f"симуляция: {e}"[:300], **info)
+                self.hour_note(self.clock(), why="симуляция не прошла")
                 return None
+            self.gas_seen[len(o.route)] = gas
             if o.gross - gas < self.threshold():
+                self.hour_note(self.clock(), why="газ по симуляции съедает выигрыш")
                 self.journal("skip", why="газ по симуляции съедает выигрыш",
                              gas=gas, **info)
                 return None
@@ -745,6 +772,7 @@ class ArbBot:
             if "insufficient funds" in err:
                 pause = int(self.cfg["funds_pause"])
                 why = "на кошельке, который платит газ, не хватает AXM"
+                self.pause_why = "нет AXM на газ"
                 try:
                     left = self.lcd.balance(self.gas_address(), {"native": "uaxm"}) / 1e6
                 except Exception:      # noqa: BLE001
@@ -755,19 +783,28 @@ class ArbBot:
                 pause = min(int(self.cfg["interval"]) * 2 ** self.fails,
                             int(self.cfg["fail_pause_max"]))
                 why = f"отказ {self.fails} подряд"
+                self.pause_why = "пауза после срыва"
+                if "below min_return" in err:
+                    self.cooldown[o.key()] = (int(self.clock())
+                                              + int(self.cfg["route_cooldown"]))
+                    why += "; круг сорвался в блоке, этот круг ждёт"
                 was = self.threshold()
                 self.burned.append(int(self.clock()))
                 if self.threshold() > was:
                     why += (f"; срывов за сутки {len(self.burned)} — порог "
                             f"снова {human(self.threshold())} AXM")
             self.pause_until = int(self.clock()) + pause
+            self.hour_note(self.clock(), why=self.pause_why)
             self.journal("failed", error=err[:300], pause=pause, why=why, **info)
             return None
         self.fails = 0
+        self.pause_why = ""
         self.sent_today += 1
         self.stats["sent"] += 1
         self.hour_note(self.clock(), sent=True)
         fee = tx_fee(res)
+        if fee:                        # сколько круг такой длины стоит на деле
+            self.gas_seen[len(o.route)] = fee
         self.stats["gas"] += fee
         self.stats["gross"] += o.gross
         self.journal("sent", txhash=res.get("txhash"), fee=fee, **info)

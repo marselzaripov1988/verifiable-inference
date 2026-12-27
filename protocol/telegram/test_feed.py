@@ -195,6 +195,13 @@ def main():
           and "120 раз по 12 глубоким пулам из 67" in dg
           and "чистыми +0.75 AXM" in dg and "ниже порога 1 AXM" in dg
           and "✅" not in dg, dg)
+    dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
+                        "min_profit": 1000000, "why": "нет AXM на газ",
+                        "best": {"route": "AXM→RIP→CLX→AUSD→AXM", "hops": 4,
+                                 "amount": 188000000, "gross": 12150000,
+                                 "gas": 3460000, "net": 8690000}})
+    check("сводка с причиной", "Не отправлена: нет AXM на газ." in dgw
+          and "ниже порога" not in dgw, dgw)
     dg0 = feed.fmt_arb({"kind": "digest", "hour": 5, "rounds": 3,
                         "best": None})
     check("сводка без связок", "Выгодных связок не было" in dg0, dg0)

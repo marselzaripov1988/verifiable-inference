@@ -213,6 +213,8 @@ def fmt_digest(rec):
     sent = int(rec.get("sent") or 0)
     if sent:
         tail = f"\nОтправлено кругов: {sent}."
+    elif rec.get("why"):
+        tail = f"\nНе отправлена: {rec['why']}."
     elif int(b.get("net") or 0) <= 0:
         tail = "\nНе отправлена: газ съедает выигрыш."
     else:
