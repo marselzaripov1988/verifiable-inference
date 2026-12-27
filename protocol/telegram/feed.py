@@ -212,7 +212,14 @@ def fmt_digest(rec):
             f"чистыми {signed(b.get('net'))} AXM.")
     sent = int(rec.get("sent") or 0)
     if sent:
-        tail = f"\nОтправлено кругов: {sent}."
+        tail = f"\nОтправлено кругов: {sent}"
+        if rec.get("got_gross") is not None:
+            gas = int(rec.get("got_gas") or 0)
+            tail += (f", забрано {signed(rec['got_gross'])} AXM до газа, газ "
+                     f"{axm(gas)}, чистыми {signed(int(rec['got_gross']) - gas)} AXM")
+        tail += "."
+        if b.get("taken"):
+            tail += " Лучшая связка забрана."
     elif rec.get("why"):
         tail = f"\nНе отправлена: {rec['why']}."
     elif int(b.get("net") or 0) <= 0:

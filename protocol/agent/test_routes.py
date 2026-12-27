@@ -469,6 +469,20 @@ class Bot(unittest.TestCase):
             self.assertEqual(dg[0]["why"], "нет AXM на газ")
             self.assertEqual(dg[0]["sent"], 0)
 
+    def test_digest_counts_taken_route(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3 + 60]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=FakeWallet(), clock=lambda: clock[0])
+            bot.step()
+            for _ in range(2):
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"][0]
+            self.assertEqual(dg["sent"], 1)
+            self.assertEqual(dg["got_gas"], 2925)
+            self.assertTrue(dg["best"]["taken"])
+
     def test_gas_estimate_learns_from_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(gas=5_000_000)
