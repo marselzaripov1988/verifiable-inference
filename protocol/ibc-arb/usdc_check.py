@@ -153,6 +153,21 @@ def main(argv):
                 except Exception as e:  # noqa: BLE001
                     L.append(f"- {t} {q}: нет ({str(e)[:60]})")
             try:
+                mnt = smart(t, {"minter": {}}).get("minter")
+                mci = get(f"/cosmwasm/wasm/v1/contract/{mnt}")["contract_info"]
+                L.append(f"- выпускает контракт: код {mci.get('code_id')}, админ {mci.get('admin') or 'нет'}, метка «{mci.get('label')}»")
+                for q in ("config", "state", "info", "params"):
+                    try:
+                        L.append(f"  - {q}: {json.dumps(smart(mnt, {q: {}}), ensure_ascii=False)[:700]}")
+                    except Exception as e:  # noqa: BLE001
+                        if "unknown variant" in str(e) or "Error parsing" in str(e):
+                            continue
+                        L.append(f"  - {q}: нет ({str(e)[:200]})")
+                bal = get(f"/cosmos/bank/v1beta1/balances/{mnt}").get("balances")
+                L.append(f"  - баланс: {json.dumps(bal)[:300]}")
+            except Exception as e:  # noqa: BLE001
+                L.append(f"- выпускает обычный кошелёк, не контракт ({str(e)[:60]})")
+            try:
                 ci = get(f"/cosmwasm/wasm/v1/contract/{t}")["contract_info"]
                 L.append(f"- контракт: код {ci.get('code_id')}, создатель {ci.get('creator')}, админ {ci.get('admin') or 'нет'}, метка «{ci.get('label')}»")
             except Exception:  # noqa: BLE001
