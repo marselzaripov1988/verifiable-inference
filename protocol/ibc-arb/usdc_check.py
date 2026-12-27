@@ -143,6 +143,24 @@ def main(argv):
         if {p["t1"], p["t2"]} & set(ausd) and "uaxm" in (p["t1"], p["t2"]):
             L.append(f"- {p['pool']} (код {p['code']}): {nm(p['t1'])} {p['r1'] / 1e6:,.2f} / {nm(p['t2'])} {p['r2'] / 1e6:,.2f}; "
                      f"fee {json.dumps(p['fee_raw'], ensure_ascii=False)}.")
+    for sym in ("AUSD", "BSC"):
+        toks = [t for t, n in names.items() if n and n.upper() == sym]
+        L += ["", f"## {sym}: выпуск и пулы", ""]
+        for t in toks:
+            for q in ("token_info", "minter", "marketing_info"):
+                try:
+                    L.append(f"- {t} {q}: {json.dumps(smart(t, {q: {}}), ensure_ascii=False)[:500]}")
+                except Exception as e:  # noqa: BLE001
+                    L.append(f"- {t} {q}: нет ({str(e)[:60]})")
+            try:
+                ci = get(f"/cosmwasm/wasm/v1/contract/{t}")["contract_info"]
+                L.append(f"- контракт: код {ci.get('code_id')}, создатель {ci.get('creator')}, админ {ci.get('admin') or 'нет'}, метка «{ci.get('label')}»")
+            except Exception:  # noqa: BLE001
+                pass
+            for p in pools:
+                if t in (p["t1"], p["t2"]):
+                    L.append(f"  - пул {p['pool']} (код {p['code']}): {nm(p['t1'])} {p['r1'] / 1e6:,.2f} / {nm(p['t2'])} {p['r2'] / 1e6:,.2f}; "
+                             f"комиссия {p['fee_raw'].get('lp_fee_percent')} + {p['fee_raw'].get('protocol_fee_percent')}")
     L += ["", "## Цена по графу пулов (без комиссий, по резервам)", ""]
     if USDC in rate:
         L.append(f"- 1 USDC = {rate[USDC]:,.4f} AXM (последний пул {via.get(USDC)}).")
