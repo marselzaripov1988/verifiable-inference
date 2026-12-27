@@ -113,6 +113,13 @@ DEFAULTS = {
     "gas_check_every": 600,
     "gas_warn_repeat": 21600,
     "tg_env": None,
+    # Автопополнение газа из сейфа: на кошельке меньше gas_topup_below AXM —
+    # бот снимает из сейфа gas_topup_axm AXM ({"withdraw"} от владельца),
+    # не больше gas_topup_day_max AXM за 24 ч. 0 — выключено. Работает,
+    # только если ключ бота — ключ владельца сейфа.
+    "gas_topup_axm": 0,
+    "gas_topup_below": 5,
+    "gas_topup_day_max": 60,
     "wallet_address": None,
     "try_max_fails": 2,
     "fail_pause_max": 1800,          # белый список и комиссии, с
@@ -241,6 +248,8 @@ class ArbBot:
         self.gas_seen = {int(k): int(v) for k, v in (st.get("gas_seen") or {}).items()}
         #: почему стоит пауза — для часовой сводки.
         self.pause_why = st.get("pause_why") or ""
+        #: когда и сколько (uaxm) бот снял из сейфа на газ.
+        self.topups = [[int(t), int(a)] for t, a in st.get("topups") or []]
         self.gas_checked = 0
         self.gas_warned = int(st.get("gas_warned", 0))
         self.pools = {}            # пул → [token1, token2] из белого списка
@@ -274,7 +283,7 @@ class ArbBot:
                        "fails": self.fails, "burned": self.burned,
                        "gas_warned": self.gas_warned,
                        "cooldown": self.cooldown, "gas_seen": self.gas_seen,
-                       "pause_why": self.pause_why},
+                       "pause_why": self.pause_why, "topups": self.topups},
                       f, ensure_ascii=False)
         os.replace(tmp, self.cfg["state"])
 
@@ -583,6 +592,32 @@ class ArbBot:
         self.journal("warn", text=text, gas_axm=axm)
         self.notify(text)
 
+    def topup_gas(self, axm, now):
+        """Снять газ из сейфа на кошелёк владельца. True — снято."""
+        amount = int(float(self.cfg["gas_topup_axm"]) * 1e6)
+        if amount <= 0 or axm >= float(self.cfg["gas_topup_below"]):
+            return False
+        self.topups = [x for x in self.topups if now - x[0] < 86400]
+        day = sum(a for _, a in self.topups)
+        cap = int(float(self.cfg["gas_topup_day_max"]) * 1e6)
+        if day + amount > cap:
+            self.journal("warn", text=f"автопополнение газа: предел "
+                         f"{human(cap)} AXM за сутки исчерпан", gas_axm=axm)
+            return False
+        try:
+            res = self.wallet.send({"withdraw": {"amount": str(amount)}},
+                                   contract=self.cfg["account"])
+        except Exception as e:          # noqa: BLE001
+            self.journal("warn", text=f"автопополнение газа не прошло: {e}"[:300],
+                         gas_axm=axm)
+            return False
+        self.topups.append([int(now), amount])
+        self.journal("topup", amount=amount, gas_axm=axm,
+                     txhash=res.get("txhash"), fee=tx_fee(res),
+                     day=day + amount)
+        self._save_state()
+        return True
+
     def check_gas(self, now):
         if self.cfg["dry_run"] or self.wallet is None:
             return
@@ -596,8 +631,17 @@ class ArbBot:
             axm = self.lcd.balance(addr, {"native": "uaxm"}) / 1e6
         except TraderError:
             return
-        if axm < float(self.cfg["gas_warn_axm"]):
+        if self.topup_gas(axm, now):
+            return
+        if axm < float(self.cfg["gas_warn_axm"]) and not (
+                float(self.cfg["gas_topup_axm"]) > 0 and self.topup_ready(now)):
             self.warn_gas(axm, now)
+
+    def topup_ready(self, now):
+        """Хватит ли суточного предела на следующее автопополнение."""
+        day = sum(a for t, a in self.topups if now - t < 86400)
+        return day + float(self.cfg["gas_topup_axm"]) * 1e6 <= \
+            float(self.cfg["gas_topup_day_max"]) * 1e6
 
     def threshold(self):
         """Порог чистой прибыли сейчас: пробный, пока за сутки сорвалось
@@ -777,8 +821,13 @@ class ArbBot:
                     left = self.lcd.balance(self.gas_address(), {"native": "uaxm"}) / 1e6
                 except Exception:      # noqa: BLE001
                     left = 0.0
-                self.warn_gas(left, int(self.clock()),
-                              f" Сейчас пропущен круг на +{human(o.net)} AXM.")
+                if self.topup_gas(min(left, float(self.cfg["gas_topup_below"]) - 1e-6),
+                                  int(self.clock())):
+                    pause = int(self.cfg["interval"])
+                    self.pause_why = "газ пополнен из сейфа"
+                else:
+                    self.warn_gas(left, int(self.clock()),
+                                  f" Сейчас пропущен круг на +{human(o.net)} AXM.")
             else:
                 pause = min(int(self.cfg["interval"]) * 2 ** self.fails,
                             int(self.cfg["fail_pause_max"]))

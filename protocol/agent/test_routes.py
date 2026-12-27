@@ -368,6 +368,52 @@ class Bot(unittest.TestCase):
             bot.step()
             self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 2)
 
+    def test_gas_topup_from_vault(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3]
+            lcd = FakeLcd(snap_triangle(), balance=3_000_000)   # 3 AXM на газ
+            w = FakeWallet()
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          gas_topup_axm=20, gas_topup_day_max=60),
+                                 lcd=lcd, wallet=w, clock=lambda: clock[0])
+            for _ in range(5):                       # проверка газа раз в 10 мин
+                bot.step()
+                clock[0] += 601
+            pulls = [m for m in w.sent if "withdraw" in m]
+            self.assertEqual(len(pulls), 3)          # 3 × 20 = предел 60 за сутки
+            self.assertEqual(pulls[0], {"withdraw": {"amount": "20000000"}})
+            j = self.journal(d)
+            self.assertEqual(len([r for r in j if r["kind"] == "topup"]), 3)
+            self.assertTrue(any("предел" in r.get("text", "") for r in j
+                                if r["kind"] == "warn"))
+            clock[0] += 86400                        # сутки прошли — снова можно
+            bot.step()
+            self.assertEqual(len([m for m in w.sent if "withdraw" in m]), 4)
+
+    def test_topup_on_insufficient_funds(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            real = w.send
+            state = {"broke": True}
+
+            def send(msg, contract=None):
+                if "trade" in msg and state["broke"]:
+                    raise RuntimeError("insufficient funds")
+                if "withdraw" in msg:
+                    state["broke"] = False
+                return real(msg, contract)
+            w.send = send
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          gas_topup_axm=20),
+                                 lcd=FakeLcd(snap_triangle(), balance=50_000_000),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()                               # отказ → пополнение
+            self.assertEqual(self.journal(d)[-1]["pause"], 30)
+            clock[0] = bot.pause_until
+            bot.step()                               # круг ушёл
+            self.assertTrue(any("trade" in m for m in w.sent))
+
     def test_repeated_failures_back_off(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet()
