@@ -59,7 +59,13 @@ def denom(d):
 
 def main(argv):
     outp = argv[argv.index("-o") + 1] if "-o" in argv else None
-    pools, names = [], {"uaxm": "AXM", USDC: "USDC"}
+    pools, names = [], {"uaxm": "AXM", USDC: "USDC",
+                        "ibc/265435C653FE85CD659E88CD51D4A735BDD4D3804871400378A488C71D68C72B": "LUNA"}
+    for d in get("/ibc/apps/transfer/v1/denoms?pagination.limit=200").get("denoms", []):
+        if d.get("base") == "uatom":
+            import hashlib
+            path = "/".join(f"{h['port_id']}/{h['channel_id']}" for h in d.get("trace") or [])
+            names["ibc/" + hashlib.sha256(f"{path}/uatom".encode()).hexdigest().upper()] = "ATOM"
     for code in CODES:
         for a in contracts(code):
             try:
@@ -122,6 +128,10 @@ def main(argv):
             L.append(f"- {p['pool']} (код {p['code']}): {nm(p['t1'])} {p['r1'] / 1e6:,.2f} / {nm(p['t2'])} {p['r2'] / 1e6:,.2f}; "
                      f"fee {json.dumps(p['fee_raw'], ensure_ascii=False)}; реальная комиссия по котировке: "
                      f"{p.get('fee_effective') if isinstance(p.get('fee_effective'), str) else f'{p.get('fee_effective', 0) * 100:.2f} %'}.")
+    L += ["", "## Все пулы с IBC-номиналами (ATOM, LUNA, USDC и другие)", ""]
+    for p in pools:
+        if any(t.startswith("ibc/") for t in (p["t1"], p["t2"])):
+            L.append(f"- {p['pool']} (код {p['code']}): {nm(p['t1'])} {p['r1'] / 1e6:,.2f} / {nm(p['t2'])} {p['r2'] / 1e6:,.2f}.")
     L += ["", "## Пулы мем-токенов из пар с USDC", ""]
     memes = {t for p in pools if USDC in (p["t1"], p["t2"]) for t in (p["t1"], p["t2"]) if t != USDC}
     for p in pools:
