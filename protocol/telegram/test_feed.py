@@ -200,7 +200,7 @@ def main():
                         "best": {"route": "AXM→CLX→AUSD→AXM", "hops": 3,
                                  "amount": 252960000, "gross": 4450000,
                                  "gas": 2250000, "net": 2200000, "taken": True}})
-    check("сводка с забранным кругом", "Отправлено кругов: 1, забрано +4.45 AXM "
+    check("сводка с забранным кругом", "Выполнено круговых сделок: 1, забрано +4.45 AXM "
           "до газа, газ 2.38, чистыми +2.07 AXM. Лучшая связка забрана." in dgs, dgs)
     dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
                         "min_profit": 1000000, "why": "нет AXM на газ",
