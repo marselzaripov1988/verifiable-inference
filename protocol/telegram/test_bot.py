@@ -489,6 +489,102 @@ def test_signed_prompt(tmp):
         prefixed.server_close()
 
 
+def test_pay_bartr_registry(tmp):
+    """Реестр берёт BARTR, а люди платят боту AXM по цене владельца."""
+    from dataclasses import replace
+    b, _, _ = make(tmp)
+    b.params = lambda: replace(PARAMS, settlement={"cw20": bot.BARTR})
+    ok("не принимается" in b.pay_text(5, ""),
+       "реестр в BARTR, цены нет — оплата не принимается")
+    b.cfg.price_axm = 3_000_000
+    t = b.pay_text(5, "2")
+    ok(b.prices() == {"uaxm": 3_000_000} and "Цена вопроса: 3 AXM." in t
+       and "на 2 вопросов — 6 AXM" in t, "PRICE_AXM: 3 AXM за вопрос")
+    b.store.add_credit(5, "uaxm", 5_000_000)
+    ok(b.charge(5) == ("uaxm", 3_000_000) and b.charge(5) is None
+       and b.store.credit(5) == {"uaxm": 2_000_000},
+       "списано 3 AXM, на второй вопрос не хватает")
+
+
+def test_buy_bartr(tmp):
+    """BARTR кончился: бот докупает его за AXM, но в пределах потолка."""
+    from dataclasses import replace
+
+    def poor(sub, bartr=1_000_000, axm=20_000_000, cap=10_000_000, **kw):
+        b, clock, _ = make(os.path.join(tmp, sub), **kw)
+        b.params = lambda: replace(PARAMS, settlement={"cw20": bot.BARTR},
+                                   verifier_fee_bps=2500)
+        c = b.cfg
+        c.price, c.price_axm, c.daily = 12_000_000, 3_000_000, 5
+        c.max_buy, c.buy_requests = cap, 3
+        c.buy_slippage_bps, c.gas_reserve = 100, 3_000_000
+        c.admins = {99}
+        w = {"bartr": bartr, "axm": axm}
+
+        def query(rest, contract, q):
+            if contract == bot.BARTR:
+                return {"balance": str(w["bartr"])}
+            n = int(q["token1_for_token2_price"]["token1_amount"])
+            return {"token2_amount": str(n * 9)}
+        b.chain.query_smart = query
+        b.chain.balance = lambda rest, addr, denom: w["axm"]
+        return b, w, clock
+
+    b, w, clock = poor("buy")
+    b.handle(msg(5, "вопрос"))
+    (swap, funds, to), (_, _, token) = b.sender.sent
+    amount = int(swap["swap"]["input_amount"])
+    ok(to == bot.BARTR_POOL and funds == f"{amount}uaxm"
+       and swap["swap"]["input_token"] == "Token1" and token == bot.BARTR,
+       "сначала покупка в пуле за AXM, потом задание за BARTR")
+    ok(44_000_000 <= int(swap["swap"]["min_output"]) <= 46_000_000
+       and int(swap["swap"]["min_output"]) == amount * 9 * 9900 // 10000,
+       "куплено на три вопроса, с пределом проскальзывания")
+    ok(b.store.bought(b.day()) == amount, "покупка записана в потолок суток")
+
+    b.handle(msg(5, "вопрос"))  # баланс подставной не вырос: покупает ещё
+    ok(b.store.bought(b.day()) == 10_000_000,
+       "вторая покупка урезана до остатка потолка")
+    n = len(b.sender.sent)
+    b.store.add_credit(6, "uaxm", 3_000_000)
+    b.store.take(6, b.day(), 99)
+    b.cfg.daily = 1
+    b.handle(msg(6, "платный"))
+    ok(len(b.sender.sent) == n and b.store.credit(6)["uaxm"] == 3_000_000,
+       "потолок исчерпан — сделок нет, оплата вернулась на счёт")
+    ok("не хватает средств" in b.api.edits[-1][2]
+       and "MAX_BUY" not in b.api.edits[-1][2],
+       "человеку — понятный отказ без внутренних имён")
+    b.handle(msg(6, "платный"))
+    ok(sum(c == 99 for c, _ in b.api.sent) == 1,
+       "владельцу — одно письмо в сутки")
+    clock[0] += 86400
+    b.handle(msg(7, "вопрос"))
+    ok(len(b.sender.sent) == n + 2, "на следующие сутки покупает снова")
+
+    b, _, _ = poor("rich", bartr=15_000_000)
+    b.handle(msg(5, "вопрос"))
+    ok(len(b.sender.sent) == 1, "BARTR хватает — покупки нет")
+    b, _, _ = poor("gas", axm=3_500_000)
+    b.handle(msg(5, "вопрос"))
+    ok(not b.sender.sent and b.store.used(5, b.day()) == 0,
+       "запас на газ не тратится, вопрос в лимит возвращён")
+    b, _, _ = poor("off", cap=0)
+    b.handle(msg(5, "вопрос"))
+    ok(len(b.sender.sent) == 1, "MAX_BUY_AXM_DAY=0 — бот не покупает")
+    b, _, _ = poor("fail", fail=True)
+    b.handle(msg(5, "вопрос"))
+    ok(b.store.bought(b.day()) == 0, "отвергнутая покупка потолок не тратит")
+
+    def lost(*a, **k):
+        raise bot.tx.TxFailed("AB: за 60 с не попала в блок. Последнее: ")
+    b, _, _ = poor("lost")
+    b.sender.send = lost
+    b.handle(msg(5, "вопрос"))
+    ok(b.store.bought(b.day()) > 0,
+       "исход покупки неизвестен — потолок считает её потраченной")
+
+
 def test_pay(tmp):
     import base64
     b, clock, _ = make(tmp)
@@ -683,7 +779,8 @@ if __name__ == "__main__":
                   test_answer_unreachable, test_limits, test_hours, test_gpu,
                   test_open_timeout,
                   test_nodes, test_prompt_server, test_privacy,
-                  test_signed_prompt, test_pay, test_early):
+                  test_signed_prompt, test_pay,
+                  test_pay_bartr_registry, test_buy_bartr, test_early):
             t(tempfile.mkdtemp(dir=tmp))
         test_split()
         test_templates()

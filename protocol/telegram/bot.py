@@ -52,6 +52,10 @@ import sign    # noqa: E402
 import tx      # noqa: E402
 
 BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+#: Пул AXM/BARTR на SPOT: token1 — uaxm, token2 — BARTR.
+BARTR_POOL = "axm1vxx9duyqfwzgf2896avp6lkfe60yd9e2467szgaxfu40w9lxdtfscrmakd"
+#: Пробная сумма, по которой оценивается курс перед покупкой: 1 AXM.
+PROBE = 1_000_000
 TG_LIMIT = 4000  # у Telegram 4096; запас на заголовок
 
 # Узел не ведёт диалог, а продолжает текст (`/v1/completions`): голый вопрос
@@ -135,9 +139,26 @@ class Config:
         self.hours = parse_hours(env.get("HOURS", ""))
         #: Сверх цены задания с платного вопроса берётся на газ бота, uaxm.
         self.pay_gas = int(env.get("PAY_GAS", "3000"))
+        #: Цена платного вопроса в uaxm, назначенная владельцем. 0 — по
+        #: цене задания (`prices`), а это возможно, только пока реестр
+        #: сам берёт AXM.
+        self.price_axm = int(env.get("PRICE_AXM", "0"))
         #: Цена вопроса в микро-BARTR. 0 — оплата в BARTR выключена: у BARTR
         #: нет пула, и курс к AXM задаёт владелец бота.
         self.price_bartr = int(env.get("PRICE_BARTR", "0"))
+        #: Потолок покупок BARTR за AXM в сутки (UTC), uaxm. 0 — бот сам
+        #: BARTR не покупает. Нужно, когда реестр берёт BARTR, а люди
+        #: платят боту AXM. Потолок общий для бесплатных и платных
+        #: вопросов: он ограничивает и расход на бесплатные, и убыток,
+        #: если BARTR резко подорожает.
+        self.max_buy = int(env.get("MAX_BUY_AXM_DAY", "0"))
+        #: На сколько вопросов покупать разом: обмен сам стоит комиссии.
+        self.buy_requests = max(1, int(env.get("BUY_REQUESTS", "3")))
+        self.buy_slippage_bps = int(env.get("BUY_SLIPPAGE_BPS", "100"))
+        if not 0 <= self.buy_slippage_bps < 10000:
+            raise SystemExit("BUY_SLIPPAGE_BPS: от 0 до 9999")
+        #: Сколько uaxm не тратить на покупку: из них платится газ.
+        self.gas_reserve = int(env.get("GAS_RESERVE", "3000000"))
         #: 1 — показывать ответ сразу, как узел его сдал, с пометкой «не
         #: проверен». Не прошёл проверку — ответ удаляется, человеку
         #: сказано почему. 0 — ответ только после вердикта (как раньше).
@@ -329,6 +350,8 @@ class Store:
                 amount INTEGER, PRIMARY KEY(chat, unit));
             CREATE TABLE IF NOT EXISTS deposits(hash TEXT PRIMARY KEY,
                 chat INTEGER, unit TEXT, amount INTEGER, at REAL);
+            CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY,
+                day TEXT, axm INTEGER, txhash TEXT);
             """)
             # Хэш запроса — чтобы знать, какой файл раздавать и какой
             # стереть. Столбец добавлен 9 ноября; старые базы дополняются.
@@ -417,6 +440,13 @@ class Store:
                             "AND unit=?", (int(amount), chat, unit))
             self.db.commit()
             return True
+
+    # --- покупки BARTR ---
+
+    def bought(self, day):
+        """Сколько uaxm ушло на покупку BARTR за сутки."""
+        return self.q("SELECT COALESCE(SUM(axm),0) FROM purchases WHERE "
+                      "day=?", day)[0][0]
 
     def known_deposits(self):
         return {r[0] for r in self.q("SELECT hash FROM deposits")}
@@ -727,6 +757,16 @@ docker run -d --gpus all --name node{ports} \\
 
 # --- бот ------------------------------------------------------------------
 
+class NoFunds(Exception):
+    """Боту нечем оплатить задание. Текст — для человека в чате,
+    `detail` — для владельца."""
+
+    def __init__(self, detail):
+        super().__init__("у бота сейчас не хватает средств на оплату узлам. "
+                         "Владелец уже знает, попробуйте позже.")
+        self.detail = detail
+
+
 class Bot:
     def __init__(self, cfg, api, store, sender, chainmod=chain,
                  fetch=client.fetch_answer, sources=client.answer_sources,
@@ -743,6 +783,7 @@ class Bot:
         # две одновременные отправки — отказ одной из них.
         self.tx_lock = threading.Lock()
         self._params, self._params_at = None, 0
+        self._warned = None  # сутки, за которые владелец уже предупреждён
         #: Хэши, выложенные до сделки и ещё не записанные в базу: между
         #: файлом и строкой в базе проходит сделка, и раздавать текст в
         #: это время уже нужно.
@@ -884,9 +925,26 @@ class Bot:
         with urllib.request.urlopen(url, timeout=20) as r:
             bal = json.loads(r.read()).get("balances", [])
         ax = next((b["amount"] for b in bal if b["denom"] == "uaxm"), "0")
-        _, _, total = client.totals(self.params(), self.cfg.price)
+        p = self.params()
+        _, _, total = client.totals(p, self.cfg.price)
+        if "cw20" in p.settlement:
+            # Задания оплачиваются токеном, а из AXM уходит только газ.
+            have = chain.query_smart(
+                self.cfg.rest, p.settlement["cw20"],
+                {"balance": {"address": addr}})["balance"]
+            return (f"Кошелёк бота {addr}\n{money(have, p.settlement)}, "
+                    f"хватит примерно на {int(have) // total} вопросов\n"
+                    f"{money(ax, 'uaxm')} на газ" + self.buy_line())
         return (f"Кошелёк бота {addr}\n{money(ax, 'uaxm')}, хватит примерно "
                 f"на {int(ax) // (total + 1500)} вопросов")
+
+    def buy_line(self):
+        cap = getattr(self.cfg, "max_buy", 0)
+        if cap <= 0:
+            return ""
+        return (f" и покупку BARTR: сегодня потрачено "
+                f"{money(self.store.bought(self.day()), 'uaxm')} из "
+                f"{money(cap, 'uaxm')}")
 
     def job_text(self, arg):
         if not arg.isdigit():
@@ -931,11 +989,14 @@ class Bot:
     # --- пополнение -------------------------------------------------------
 
     def prices(self):
-        """Цена платного вопроса: {единица: микро}. AXM — цена задания в
-        реестре плюс газ бота; BARTR — по курсу владельца, если задан."""
+        """Цена платного вопроса: {единица: микро}. AXM — цена владельца
+        (`PRICE_AXM`), а без неё цена задания в реестре плюс газ бота, если
+        реестр берёт AXM; BARTR — по курсу владельца, если задан."""
         out = {}
         p = self.params()
-        if p.settlement == {"native": "uaxm"}:
+        if getattr(self.cfg, "price_axm", 0) > 0:
+            out["uaxm"] = self.cfg.price_axm
+        elif p.settlement == {"native": "uaxm"}:
             _, _, total = client.totals(p, self.cfg.price)
             out["uaxm"] = total + getattr(self.cfg, "pay_gas", 3000)
         if getattr(self.cfg, "price_bartr", 0) > 0:
@@ -1067,6 +1128,8 @@ class Bot:
             job_id, txhash, ph = self.submit(prompt)
         except Exception as e:
             self.give_back(chat, day, unlimited, paid)
+            if isinstance(e, NoFunds):
+                self.warn_owner(e.detail)
             self.api.edit(chat, msg, f"Не удалось поставить задание: "
                                      f"{str(e)[:300]}")
             return
@@ -1077,6 +1140,83 @@ class Bot:
         self.pending.discard(ph)
         self.api.edit(chat, msg, f"Задание {job_id}: ⏳ ждёт исполнителя\n"
                                  f"сделка {txhash}")
+
+    def warn_owner(self, detail):
+        """Написать владельцу, что платить нечем. Раз в сутки: иначе
+        каждый отказанный вопрос слал бы ему то же самое."""
+        print(f"нечем платить: {detail}", file=sys.stderr)
+        if self._warned == self.day():
+            return
+        self._warned = self.day()
+        for a in self.cfg.admins:
+            self.api.send(a, f"⚠️ Боту нечем оплатить вопрос: {detail}")
+
+    def _quote(self, axm):
+        """Сколько BARTR пул даёт за `axm` uaxm, комиссия пула учтена."""
+        return int(self.chain.query_smart(
+            self.cfg.rest, BARTR_POOL,
+            {"token1_for_token2_price": {"token1_amount": str(axm)}}
+        )["token2_amount"])
+
+    def ensure_bartr(self, total):
+        """Купить BARTR на SPOT, если на вопрос ценой `total` не хватает.
+
+        Вызывается под `tx_lock`. Правила те же, что у агента
+        (`ensure_bartr` в protocol/agent/proxy.py): сразу на несколько
+        вопросов, но не больше потолка в сутки и того, что есть сверх
+        запаса на газ. Если этого мало даже на один вопрос, сделки нет."""
+        cfg = self.cfg
+        if getattr(cfg, "max_buy", 0) <= 0:
+            return
+        addr = self.sender.address()
+        have = int(self.chain.query_smart(
+            cfg.rest, BARTR, {"balance": {"address": addr}})["balance"])
+        if have >= total:
+            return
+        lack = (f"есть {money(have, 'bartr')}, вопрос стоит "
+                f"{money(total, 'bartr')}")
+        rate = self._quote(PROBE)
+        if rate <= 0:
+            raise NoFunds(f"{lack}, а пул AXM/BARTR пуст")
+        keep = 10000 - cfg.buy_slippage_bps
+        # Запас 2% сверх допуска: на большей сумме курс хуже пробного.
+        want = (total * cfg.buy_requests - have) * PROBE * 10200 // (
+            rate * keep) + 1
+        day = self.day()
+        room = {"потолок покупок в сутки (MAX_BUY_AXM_DAY)":
+                cfg.max_buy - self.store.bought(day),
+                "остаток AXM без запаса на газ":
+                self.chain.balance(cfg.rest, addr, "uaxm") - cfg.gas_reserve}
+        why = min(room, key=room.get)
+        amount = min(want, room[why])
+        min_output = (self._quote(amount) * keep // 10000
+                      if amount > 0 else 0)
+        if min_output <= 0 or have + min_output < total:
+            raise NoFunds(f"{lack}, а докупить не даёт {why}: "
+                          f"{money(max(0, room[why]), 'uaxm')}")
+        # Запись — ДО сделки: если её исход останется неизвестен, потолок
+        # считает деньги потраченными.
+        self.store.q("INSERT INTO purchases(day,axm) VALUES(?,?)", day,
+                     amount)
+        row = self.store.q("SELECT MAX(id) FROM purchases")[0][0]
+        try:
+            res = self.sender.send(
+                {"swap": {"input_token": "Token1",
+                          "input_amount": str(amount),
+                          "min_output": str(min_output)}},
+                funds=f"{amount}uaxm", contract=BARTR_POOL)
+        except Exception as e:
+            # Не дождались блока или оборвалась связь — сделка могла
+            # пройти, и запись остаётся.
+            if (isinstance(e, tx.TxFailed) and tx.classify(str(e)) != "retry"
+                    and "не попала в блок" not in str(e)):
+                self.store.q("DELETE FROM purchases WHERE id=?", row)
+            raise NoFunds(f"покупка BARTR не прошла: {str(e)[:300]}") from e
+        self.store.q("UPDATE purchases SET txhash=? WHERE id=?",
+                     res.get("txhash"), row)
+        print(f"куплено не меньше {money(min_output, 'bartr')} за "
+              f"{money(amount, 'uaxm')}: {res.get('txhash')}",
+              file=sys.stderr)
 
     def submit(self, question):
         p = self.params()
@@ -1096,6 +1236,8 @@ class Bot:
             msg["send"]["contract"] = self.cfg.contract
         try:
             with self.tx_lock:
+                if to == BARTR:
+                    self.ensure_bartr(client.totals(p, self.cfg.price)[2])
                 res = self.sender.send(msg, funds=funds, contract=to)
         except Exception:
             # Задания нет — и текст лежать не должен.
