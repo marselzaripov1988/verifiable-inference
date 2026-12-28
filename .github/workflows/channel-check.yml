@@ -14,6 +14,7 @@ on:
       - protocol/ibc-arb/channel_check.py
       - protocol/ibc-arb/usdc_check.py
       - protocol/ibc-arb/bsc_bridge_check.py
+      - protocol/ibc-arb/bsc_bridge_trace.py
       - .github/workflows/channel-check.yml
 
 permissions:
@@ -36,7 +37,7 @@ jobs:
           python3 channel_check.py "${{ inputs.channel || 'channel-1' }}" -o channel.md --json channel.json
           python3 - <<'PY'
           t = open("channel.md").read()
-          for i in range(0, min(len(t), 4 * 3900), 3900):
+          for i in range(0, min(len(t), 6 * 3900), 3900):
               part = t[i:i + 3900]
               print(f"::notice title=channel {i // 3900}::" + part.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           PY
@@ -47,17 +48,19 @@ jobs:
           python3 usdc_check.py -o usdc.md
           python3 - <<'PY'
           t = open("usdc.md").read()
-          for i in range(0, min(len(t), 4 * 3900), 3900):
+          for i in range(0, min(len(t), 6 * 3900), 3900):
               print(f"::notice title=usdc {i // 3900}::" + t[i:i + 3900].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           PY
       - name: мост BSC
         continue-on-error: true
         working-directory: protocol/ibc-arb
         run: |
-          python3 bsc_bridge_check.py 0x1B1C316BFFF8Bd0354CF4F3BDe8bc543B1c0016C -o bridge.md
+          python3 bsc_bridge_check.py 0x1B1C316BFFF8Bd0354CF4F3BDe8bc543B1c0016C -o bridge0.md || true
+          python3 bsc_bridge_trace.py 0x1B1C316BFFF8Bd0354CF4F3BDe8bc543B1c0016C -o trace.md || echo "trace failed" > trace.md
+          cat bridge0.md trace.md > bridge.md
           python3 - <<'PY'
           t = open("bridge.md").read()
-          for i in range(0, min(len(t), 4 * 3900), 3900):
+          for i in range(0, min(len(t), 6 * 3900), 3900):
               print(f"::notice title=bridge {i // 3900}::" + t[i:i + 3900].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           PY
       - name: цены CoinGecko
