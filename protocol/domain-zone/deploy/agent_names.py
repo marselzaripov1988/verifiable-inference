@@ -11,7 +11,7 @@
 Нового имени нет в сети или адрес другой — set_subdomain, имени нет в таблице —
 remove_subdomain. Подписывает владелец родительского имени (`owner`). Ключ —
 файл keygen.py (строка privkey_hex), нигде не печатается; путь в `key_file`
-или --key-file. Повторный запуск безопасен: сделанное пропускается.
+или --key-file. Другая зона: --parent имя. Повторный запуск безопасен: сделанное пропускается.
 """
 import argparse
 import base64
@@ -147,24 +147,29 @@ def main():
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--send", action="store_true")
     ap.add_argument("--names", default=os.path.join(HERE, "agent_names.json"))
+    ap.add_argument("--parent", help="имя зоны, с .axm или без; иначе из таблицы")
     ap.add_argument("--key-file")
     ap.add_argument("--lcd", default="https://axm-lcd.trickle.pro")
     ap.add_argument("--gas-price", type=float, default=1.1)
     a = ap.parse_args()
     lcd = a.lcd.rstrip("/")
     t = load_table(a.names)
-    parent, owner = t["parent"], t["owner"]
+    parent = (a.parent or t.get("parent") or "agents").strip().lower().removesuffix(".axm")
+    owner = t["owner"]
 
     net = get(lcd, "/cosmos/base/tendermint/v1beta1/node_info")["default_node_info"]["network"]
     if net != CHAIN:
         raise SystemExit(f"СТОП: сеть {net}, а нужна {CHAIN}")
     d = query(lcd, {"domain": {"name": parent}})
-    msgs, lines = plan(parent, t["names"], current(lcd, parent))
+    free = d["state"] == "available"
+    msgs, lines = plan(parent, t["names"], {} if free else current(lcd, parent))
     if not msgs:
         print("все имена уже как в таблице, отправлять нечего")
         return
     print(f"план для {parent}.axm:")
     print("\n".join(lines))
+    if free:
+        raise SystemExit(f"СТОП: {parent}.axm ещё не куплен. Ничего не отправлено")
     if d["state"] != "active" or d["owner"] != owner:
         raise SystemExit(f"СТОП: {parent}.axm сейчас у {d['owner']} ({d['state']}), а нужен {owner}.\n"
                          "Сначала передайте имя этому кошельку. Ничего не отправлено")

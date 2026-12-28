@@ -94,7 +94,7 @@ python deploy/deploy_zone.py --key-file C:/Users/x/Desktop/axiome-keys/admin-att
 
 ## Имена агентов одной сделкой
 
-[agent_names.py](deploy/agent_names.py) приводит поддомены к таблице `agent_names.json` рядом со скриптом ([пример](deploy/agent_names.example.json)): недостающие и изменённые имена создаёт, убранные из таблицы удаляет. Подписывает владелец родительского имени.
+[agent_names.py](deploy/agent_names.py) приводит поддомены к таблице `agent_names.json` рядом со скриптом ([пример](deploy/agent_names.example.json)): недостающие и изменённые имена создаёт, убранные из таблицы удаляет. Подписывает владелец родительского имени. Зона берётся из поля `parent`, другую можно указать через `--parent agents.axm`.
 
 ```sh
 python agent_names.py --dry-run --names agent_names.json
