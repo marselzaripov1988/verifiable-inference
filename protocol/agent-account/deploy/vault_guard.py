@@ -51,6 +51,7 @@ COLLECTION = "axm157h8hyl5hn9r3rpg0yunkekp5pcdwpucdr84k640upeupa24kjrqkmu074"
 OWNER = "axm1a7j79u2393p0hc7pds95rwz2tj9argxf5z8ul2"
 PRICE = Decimal("1.5")
 ARB_CFG = "/root/arb-live/arb.json"
+ARB_BOT = "/root/arb-live/agent/arb_bot.py"
 TRADER_CFGS = ["/root/trader-live/trader-own.json", "/root/trader-live/trader-trickle.json"]
 ROUTE_BOTS = ["vi-arb", "vi-lane"]
 
@@ -213,7 +214,7 @@ def step_check(a):
 
 
 def step_move(a):
-    if "gas_topup_from" not in open("/root/arb-live/arb_bot.py").read():
+    if "gas_topup_from" not in open(ARB_BOT).read():
         raise SystemExit("ОТКАЗ: сначала поставьте новый arb_bot.py (gas_topup_from)")
     step_check(a)
     if input("Передать права? Вернуть их сможет только новый владелец. [да/нет] ").strip().lower() != "да":
@@ -223,9 +224,11 @@ def step_move(a):
     systemctl("stop", *ROUTE_BOTS, "vi-trader")
     try:
         time.sleep(15)                  # последняя сделка ботов — в блок
+        # Номер сделки — до чтения заявок: если lcd-failover поднимет
+        # трейдера и тот что-то отправит, наша сделка не пройдёт целиком.
+        number, seq = w.account()
         msgs, _ = plan(int(Decimal(a.trader) * 1_000_000))
         gas = gas_or_exit(msgs)
-        number, seq = w.account()
         body = wallet.tx_body(msgs)
         info = wallet.auth_info(w.pub, seq, gas, [("uaxm", math.ceil(gas * PRICE))])
         digest = hashlib.sha256(wallet.sign_doc(body, info, CHAIN, number)).digest()
@@ -239,7 +242,7 @@ def step_move(a):
             raise
         print("ответ сети потерян, но права уже переданы")
     switch_configs()
-    systemctl("start", "vi-trader")
+    systemctl("restart", "vi-trader")
     print("Готово: трейдер работает в своём сейфе. Круги ждут подписи set_runtime "
           "в телефоне, потом: python3 vault_guard.py finish")
 
@@ -256,7 +259,7 @@ def step_finish(a):
         raise SystemExit(f"ОТКАЗ: ждал запрета на вывод, а получил: {why or 'вывод разрешён'}")
     print("вывод из сейфа ключом сервера запрещён: проверено симуляцией")
     if not a.no_start:
-        systemctl("start", *ROUTE_BOTS)
+        systemctl("restart", *ROUTE_BOTS)
         print("боты кругов запущены")
     print("рабочий ключ действует до", time.strftime("%d.%m.%Y", time.gmtime(rt["expires_at"])))
 
