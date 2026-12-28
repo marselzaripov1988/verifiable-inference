@@ -482,6 +482,7 @@ class Bot(unittest.TestCase):
             self.assertEqual(dg["sent"], 1)
             self.assertEqual(dg["got_gas"], 2925)
             self.assertTrue(dg["best"]["taken"])
+            self.assertEqual(dg["txs"], ["ABC"])
 
     def test_gas_estimate_learns_from_simulation(self):
         with tempfile.TemporaryDirectory() as d:
