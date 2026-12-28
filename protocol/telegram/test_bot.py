@@ -700,7 +700,8 @@ if __name__ == "__main__":
                   test_answer_unreachable, test_limits, test_hours, test_gpu,
                   test_open_timeout,
                   test_nodes, test_prompt_server, test_privacy,
-                  test_signed_prompt, test_pay, test_early):
+                  test_signed_prompt, test_pay,
+                  test_pay_bartr_registry, test_early):
             t(tempfile.mkdtemp(dir=tmp))
         test_split()
         test_templates()
