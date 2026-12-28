@@ -4,6 +4,7 @@ on:
     branches: [ibc-terra]
     paths:
       - protocol/ibc-arb/bsc_bridge_recent.py
+      - protocol/ibc-arb/bsc_redeem_format.py
       - .github/workflows/bsc-bridge.yml
   workflow_dispatch:
 jobs:
@@ -15,7 +16,7 @@ jobs:
       - name: мост BSC, свежие блоки
         working-directory: protocol/ibc-arb
         run: |
-          python3 bsc_bridge_recent.py 0x1B1C316BFFF8Bd0354CF4F3BDe8bc543B1c0016C > recent.md 2>&1 || true
+          python3 bsc_redeem_format.py > recent.md 2>&1 || true
           python3 - <<'PY'
           t = open("recent.md").read()
           for i in range(0, min(len(t), 8 * 3900), 3900):
