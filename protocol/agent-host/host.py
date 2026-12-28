@@ -193,9 +193,6 @@ class Processes:
             "model_url": f"http://127.0.0.1:{api}/v1/chat/completions",
             "model_token": token, "model_gate": cfg.gate,
             "signal_file": os.path.join(d, "signal.json"),
-            # Аренду карт платит владелец агента: из-за мелкого сдвига
-            # цены их не поднимать. Порог тот же, что у нашего трейдера.
-            "min_move_bps": 200,
             "state": os.path.join(d, "trader-state.json"),
             "journal": os.path.join(d, "trader-journal.jsonl"),
         }
