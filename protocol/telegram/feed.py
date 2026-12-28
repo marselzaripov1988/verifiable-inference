@@ -19,6 +19,7 @@
     FEED_INTERVAL=30                 как часто смотреть журналы, с
     FEED_FROM_START=0                1 — опубликовать и старые записи
     FEED_VERBOSE=0                   1 — ещё отказы и ошибки (для внутреннего канала)
+    FEED_DAILY=1                     итоги за сутки по каждому агенту в полночь МСК
     FEED_TX_URL=https://axiomechain.org/transactions/{tx}   ссылка на сделку
                                      (по умолчанию — обозреватель Axiome)
 
@@ -220,6 +221,9 @@ def fmt_digest(rec):
         tail += "."
         if b.get("taken"):
             tail += " Лучшая связка забрана."
+        txs = rec.get("txs") or []
+        if txs:
+            tail += "\nСделки:\n" + "\n".join(tx_url(h) for h in txs)
     elif rec.get("why"):
         tail = f"\nНе отправлена: {rec['why']}."
     elif int(b.get("net") or 0) <= 0:
@@ -300,6 +304,119 @@ def fmt_agents(rec, verbose=False):
 
 
 FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents}
+
+
+# --- итоги за сутки по каждому агенту ---------------------------------------
+
+MSK = 3 * 3600
+AGENT_NAMES = {"arb": "арбитражный агент (круги по связкам)",
+               "trader": "агент-трейдер (заявки в стакане)"}
+MAX_TXS = 30             # хешей в итогах дня, дальше — только число
+
+
+def msk_day(t):
+    return (int(t) + MSK) // 86400
+
+
+def day_title(day):
+    return time.strftime("%d.%m.%Y", time.gmtime(int(day) * 86400))
+
+
+def tally(name, acc, rec):
+    """Добавить запись журнала в итоги дня агента."""
+    k = rec.get("kind")
+    if name == "arb":
+        if k == "sent":
+            acc["n"] = acc.get("n", 0) + 1
+            acc["gross"] = acc.get("gross", 0) + int(rec.get("gross") or 0)
+            acc["gas"] = acc.get("gas", 0) + int(rec.get("fee") or 0)
+            acc.setdefault("txs", []).append(rec.get("txhash"))
+        elif k == "failed":
+            acc["failed"] = acc.get("failed", 0) + 1
+        elif k == "topup":
+            acc["topup"] = acc.get("topup", 0) + int(rec.get("amount") or 0)
+    elif name == "trader":
+        if k == "sent":
+            msg = (rec.get("msg") or {}).get("trade") or {}
+            what = next(iter(msg), "other")
+            acc["n"] = acc.get("n", 0) + 1
+            acc["gas"] = acc.get("gas", 0) + int(rec.get("fee") or 0)
+            ops = acc.setdefault("ops", {})
+            ops[what] = ops.get(what, 0) + 1
+            acc.setdefault("txs", []).append(rec.get("txhash"))
+        elif k == "buyback":
+            acc["profit"] = acc.get("profit", 0) + int(rec.get("profit_min") or 0)
+            acc["closed"] = acc.get("closed", 0) + 1
+
+
+def fmt_txs(txs):
+    txs = [h for h in txs or [] if h]
+    if not txs:
+        return ""
+    out = "\nСделки:\n" + "\n".join(tx_url(h) for h in txs[:MAX_TXS])
+    if len(txs) > MAX_TXS:
+        out += f"\n…и ещё {len(txs) - MAX_TXS}"
+    return out
+
+
+def fmt_day(name, day, acc):
+    """Итоги суток (МСК) одного агента."""
+    head = f"📊 Итоги за {day_title(day)} (МСК), {AGENT_NAMES.get(name, name)}:"
+    n = int(acc.get("n") or 0)
+    gas = int(acc.get("gas") or 0)
+    if name == "arb":
+        if not n:
+            body = "\nкруговых сделок не было."
+        else:
+            gross = int(acc.get("gross") or 0)
+            body = (f"\nкруговых сделок {n}, забрано {signed(gross)} AXM до "
+                    f"газа, газ {axm(gas)}, чистыми {signed(gross - gas)} AXM.")
+        if acc.get("failed"):
+            body += f"\nСорвалось кругов: {acc['failed']}."
+        if acc.get("topup"):
+            body += f"\nГаз пополнен из сейфа: {axm(acc['topup'])} AXM."
+    else:
+        if not n:
+            body = "\nсделок не было."
+        else:
+            ops = acc.get("ops") or {}
+            names = {"place_order": "заявок поставлено",
+                     "execute_order": "исполнено",
+                     "cancel_order": "снято", "swap": "обменов"}
+            parts = [f"{names.get(k, k)} {v}" for k, v in sorted(ops.items())]
+            body = f"\nтранзакций {n} ({', '.join(parts)}), газ {axm(gas)} AXM."
+        if acc.get("closed"):
+            body += (f"\nЗакрыто кругов: {acc['closed']}, прибыль от "
+                     f"{signed(acc.get('profit') or 0)} AXM.")
+    return head + body + fmt_txs(acc.get("txs"))
+
+
+def day_records(name, rec, days):
+    """Учесть запись в итогах; вернуть тексты закрытых суток."""
+    out = []
+    t = rec.get("t")
+    if t is None or name not in AGENT_NAMES:
+        return out
+    d = msk_day(t)
+    cur = days.get(name)
+    if cur and d > cur["day"]:
+        out.append(fmt_day(name, cur["day"], cur["acc"]))
+        cur = None
+    if not cur:
+        cur = days[name] = {"day": d, "acc": {}}
+    if d == cur["day"]:
+        tally(name, cur["acc"], rec)
+    return out
+
+
+def day_close(days, now):
+    """Сутки кончились, а записей после полуночи нет — закрыть по часам."""
+    out = []
+    for name, cur in list(days.items()):
+        if msk_day(now) > cur["day"]:
+            out.append(fmt_day(name, cur["day"], cur["acc"]))
+            days[name] = {"day": msk_day(now), "acc": {}}
+    return out
 
 
 # --- чтение журналов -------------------------------------------------------
@@ -396,7 +513,7 @@ class Printer:
 
 
 def run_once(journals, state, sender, from_start=False, verbose=False,
-             pause=1.0, save=None):
+             pause=1.0, save=None, daily=False, now=None):
     """Один проход по журналам. Позиция двигается и сохраняется (`save`)
     после каждой записи: сбой Telegram посреди пакета не даст дублей,
     а следующий проход начнёт с неотправленной записи. Запись, которую
@@ -412,17 +529,27 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
             state[name] = pos
             continue
         for rec, at in recs:
+            texts = []
+            was = json.loads(json.dumps(state.get("days") or {}))
+            if rec is not None and daily:
+                texts += day_records(name, rec, state.setdefault("days", {}))
             text = fmt(rec, verbose) if rec is not None else None
             if text:
+                texts.append(text)
+            for text in texts:
                 if len(text) > TG_LIMIT:
                     text = text[:TG_LIMIT - 1] + "…"
                 try:
                     sender.send(text)
                 except urllib.error.HTTPError as e:
                     if e.code != 400:
+                        state["days"] = was   # повтор не посчитает дважды
                         raise           # сеть, 5xx: повторим с этой записи
                     log.warning("Telegram отверг запись %s@%d: %s",
                                 name, at, e)
+                except Exception:
+                    state["days"] = was
+                    raise
                 else:
                     sent += 1
                     if pause:
@@ -431,6 +558,20 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
             if save:
                 save(state)
         state[name] = pos
+    if daily and state.get("days"):
+        was = json.loads(json.dumps(state["days"]))
+        for text in day_close(state["days"], time.time() if now is None else now):
+            try:
+                sender.send(text)
+                sent += 1
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    state["days"] = was
+                    raise
+                log.warning("Telegram отверг итоги дня: %s", e)
+            except Exception:
+                state["days"] = was
+                raise
     if save:
         save(state)
     return sent
@@ -458,13 +599,15 @@ def main(argv=None):
     from_start = env.get("FEED_FROM_START") == "1"
     verbose = env.get("FEED_VERBOSE") == "1"
     interval = int(env.get("FEED_INTERVAL") or 30)
+    daily = env.get("FEED_DAILY", "1") != "0"
     state = load_state(state_path)
     while True:
         try:
             n = run_once(journals, state, sender, from_start, verbose,
                          pause=0 if a.dry else 1.0,
                          save=None if a.dry else
-                         (lambda st: save_state(state_path, st)))
+                         (lambda st: save_state(state_path, st)),
+                         daily=daily)
             if n:
                 log.info("опубликовано %d", n)
         except Exception as e:  # noqa: BLE001 — сеть: следующий проход

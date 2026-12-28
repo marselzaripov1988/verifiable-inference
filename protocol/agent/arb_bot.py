@@ -445,7 +445,8 @@ class ArbBot:
 
     # круг
     # сводка за час для ленты
-    def hour_note(self, now, found=None, sent=False, why=None, got=None):
+    def hour_note(self, now, found=None, sent=False, why=None, got=None,
+                  txhash=None):
         """Сводка за час: сколько проверок, лучшая связка и почему не
         отправлена. Готовый час пишется в журнал (`digest`) часом позже:
         открытую связку не показываем, пока её могут забрать другие."""
@@ -471,6 +472,8 @@ class ArbBot:
                                "gross": o.gross, "gas": o.gas, "net": o.net}
         if sent:
             cur["sent"] += 1
+        if txhash:
+            cur.setdefault("txs", []).append(txhash)
         if got:                    # отправленный круг: выигрыш, газ по факту
             cur["got_gross"] = cur.get("got_gross", 0) + got[0]
             cur["got_gas"] = cur.get("got_gas", 0) + got[1]
@@ -857,7 +860,8 @@ class ArbBot:
         self.stats["sent"] += 1
         fee = tx_fee(res)
         self.hour_note(self.clock(), sent=True,
-                       got=(o.gross, fee, o.name(self.names)))
+                       got=(o.gross, fee, o.name(self.names)),
+                       txhash=res.get("txhash"))
         if fee:                        # сколько круг такой длины стоит на деле
             self.gas_seen[len(o.route)] = fee
         self.stats["gas"] += fee

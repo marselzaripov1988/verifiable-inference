@@ -202,6 +202,50 @@ def main():
                                  "gas": 2250000, "net": 2200000, "taken": True}})
     check("сводка с забранным кругом", "Выполнено круговых сделок: 1, забрано +4.45 AXM "
           "до газа, газ 2.38, чистыми +2.07 AXM. Лучшая связка забрана." in dgs, dgs)
+    # хеши сделок в часовой сводке
+    dgh = feed.fmt_arb({"kind": "digest", "hour": 13, "rounds": 80, "sent": 2,
+                        "got_gross": 19650000, "got_gas": 5730000,
+                        "txs": ["AA11", "BB22"],
+                        "best": {"route": "AXM→BSC→LSTB→AXM", "hops": 3,
+                                 "amount": 236250000, "gross": 15020000,
+                                 "gas": 2380000, "net": 12640000}})
+    check("хеши в сводке", "Сделки:\n" in dgh and dgh.endswith("AA11\n" + feed.tx_url("BB22")), dgh)
+
+    # итоги за сутки по каждому агенту, полночь МСК
+    jd = os.path.join(tmp, "day")
+    os.makedirs(jd)
+    ja, jt = os.path.join(jd, "arb.jsonl"), os.path.join(jd, "tr.jsonl")
+    day0 = 20000 * 86400 - 3 * 3600          # полночь МСК
+    open(ja, "w").close()
+    open(jt, "w").close()
+    st, bx = {}, Box()
+    js = {"arb": ja, "trader": jt}
+    feed.run_once(js, st, bx, pause=0, daily=True, now=day0 + 60)
+    write(ja, [{"t": day0 + 100, "kind": "sent", "route": "A→B→A", "hops": 2,
+                "amount": 1, "gross": 3000000, "fee": 2000000, "txhash": "X1"},
+               {"t": day0 + 200, "kind": "sent", "route": "A→C→A", "hops": 2,
+                "amount": 1, "gross": 5000000, "fee": 2500000, "txhash": "X2"},
+               {"t": day0 + 300, "kind": "failed", "error": "e"}])
+    write(jt, [{"t": day0 + 400, "kind": "sent", "fee": 900000, "txhash": "T1",
+                "msg": {"trade": {"place_order": {}}}}])
+    feed.run_once(js, st, bx, pause=0, daily=True, now=day0 + 500)
+    check("итогов до полуночи нет", not any("Итоги" in t for t in bx.out), bx.out)
+    bx.out.clear()
+    feed.run_once(js, st, bx, pause=0, daily=True, now=day0 + 86400 + 5)
+    da = [t for t in bx.out if "арбитражный" in t]
+    dt = [t for t in bx.out if "трейдер" in t]
+    check("итоги дня арбитража", len(da) == 1 and "круговых сделок 2, забрано +8 AXM"
+          in da[0] and "чистыми +3.5 AXM" in da[0] and "Сорвалось кругов: 1" in da[0]
+          and da[0].endswith("X1\n" + feed.tx_url("X2")), da)
+    check("итоги дня трейдера", len(dt) == 1 and "транзакций 1 (заявок поставлено 1)"
+          in dt[0] and "T1" in dt[0], dt)
+    bx.out.clear()
+    feed.run_once(js, st, bx, pause=0, daily=True, now=day0 + 86400 + 60)
+    check("итоги один раз", bx.out == [], bx.out)
+    write(ja, [{"t": day0 + 2 * 86400 + 10, "kind": "digest", "hour": 1}])
+    feed.run_once(js, st, bx, pause=0, daily=True, now=day0 + 2 * 86400 + 20)
+    check("пустой день", any("круговых сделок не было" in t for t in bx.out), bx.out)
+
     dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
                         "min_profit": 1000000, "why": "нет AXM на газ",
                         "best": {"route": "AXM→RIP→CLX→AUSD→AXM", "hops": 4,
