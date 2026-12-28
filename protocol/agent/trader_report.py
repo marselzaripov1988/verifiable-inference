@@ -100,9 +100,22 @@ def describe(msg):
     return json.dumps(t, ensure_ascii=False)
 
 
+def paid_in(v, unit="uaxm"):
+    """Сколько заплачено за ответ в единице `unit`. BARTR и AXM не
+    складываются: журналы без `denom` писались при оплате в AXM."""
+    return int(v.get("paid") or 0) if (v.get("denom") or "uaxm") == unit else 0
+
+
+def paid_text(axm, bartr):
+    parts = ([f"{human(axm)} AXM"] if axm or not bartr else []) + (
+        [f"{human(bartr)} BARTR"] if bartr else [])
+    return " и ".join(parts)
+
+
 def summary(rs):
     s = {"rounds": len(rs), "hold": 0, "place": 0, "swap": 0, "cancel": 0,
          "rejected": 0, "sent": 0, "dry": 0, "errors": 0, "paid": 0,
+         "paid_bartr": 0,
          "verified": 0, "jobs": 0, "skipped": 0}
     for r in rs:
         d = r.get("decision") or {}
@@ -114,7 +127,8 @@ def summary(rs):
         v = d.get("verification") or {}
         if v.get("job_id") is not None:
             s["jobs"] += 1
-            s["paid"] += int(v.get("paid") or 0)
+            s["paid"] += paid_in(v)
+            s["paid_bartr"] += paid_in(v, "ubartr")
             if v.get("verified") or v.get("verdict") == "confirmed":
                 s["verified"] += 1
         for e in r["events"]:
@@ -227,8 +241,10 @@ def pnl(records):
                     int(po.get("amount") or 0))
         elif k == "decision":
             v = (r.get("decision") or {}).get("verification") or {}
-            paid += int(v.get("paid") or 0)
-            tail += int(v.get("paid") or 0)
+            # BARTR куплен за AXM кошелька или сейфа раньше, и эта покупка
+            # уже видна в их балансе; второй раз она не прибавляется.
+            paid += paid_in(v)
+            tail += paid_in(v)
     if not bal1:
         return None
 
@@ -292,7 +308,7 @@ def to_md(rs, title, p=None):
            f"Отвергнуто пределами: {s['rejected']}. Сделок в цепочке: "
            f"{s['sent']}, без отправки: {s['dry']}. Ответов модели с "
            f"подтверждением проверяющих: {s['verified']} из {s['jobs']}, "
-           f"оплачено {human(s['paid'])} AXM. Кругов без вопроса модели "
+           f"оплачено {paid_text(s['paid'], s['paid_bartr'])}. Кругов без вопроса модели "
            f"(цены не сдвинулись): {s['skipped']}.", "",
            "| Время | Цена 1 AXM | Сейф (AXM / токен) | Решение модели | Проверка | Итог |",
            "|---|---|---|---|---|---|"]
@@ -345,7 +361,7 @@ def to_html(rs, title, p=None):
            ("Кругов", s["rounds"]), ("Сделок в цепочке", s["sent"]),
            ("Отвергнуто пределами", s["rejected"]),
            ("Ответов подтверждено", f"{s['verified']} из {s['jobs']}"),
-           ("Оплачено за инференс", f"{human(s['paid'])} AXM")]
+           ("Оплачено за инференс", paid_text(s["paid"], s["paid_bartr"]))]
     rows = []
     for r in rs:
         d = r.get("decision") or {}
@@ -371,7 +387,8 @@ def to_html(rs, title, p=None):
             ok = v.get("verified") or v.get("verdict") == "confirmed"
             ver = (f'задание №{esc(str(v["job_id"]))}<br><span class="'
                    f'{"ok" if ok else "no"}">{esc(str(v.get("verdict") or v.get("state")))}'
-                   f"</span><br>{human(v.get('paid') or 0)} AXM")
+                   f"</span><br>"
+                   f"{paid_text(paid_in(v), paid_in(v, 'ubartr'))}")
         dec = f"<b>{esc(d.get('action', ''))}</b>"
         if d.get("pair"):
             dec += f" {esc(d['pair'])}"

@@ -12,15 +12,19 @@
   * в режиме `answer` ответ отдаётся сразу, с `verified: false`;
   * потолок трат держится, а непрошедшая сделка его не съедает;
   * невзятое по сроку снимается;
-  * реестр с расчётом не в uaxm не обслуживается;
+  * при расчёте в BARTR токен уходит через `send`, а недостающее агент
+    покупает сам — из кошелька или из сейфа, в пределах потолков;
+  * реестр с расчётом не в uaxm и не в BARTR не обслуживается;
   * без токена API закрыт, если токен задан;
   * узлам текст отдаётся только по подписи участника задания.
 
 Запуск:  python protocol/agent/test_proxy.py
 """
 
+import base64
 import json
 import os
+import sqlite3
 import shutil
 import sys
 import tempfile
@@ -44,6 +48,11 @@ PARAMS = chain.Params(
     conformance_ref_hash="cd" * 32, conformance_lens=(1,),
     claim_ttl_seconds=600, check_ttl_seconds=3600, conformance_version=1)
 
+TOKEN, POOL = "axm1bartr", "axm1pool"
+#: Реестр после переключения: расчёт в BARTR, доля проверяющих 25%.
+IN_BARTR = replace(PARAMS, settlement={"cw20": TOKEN}, verifier_fee_bps=2500)
+ONE = 15_000_000   # один запрос: 12 BARTR узлу и 3 проверяющему
+
 FAILS = []
 
 
@@ -58,6 +67,26 @@ class Chain:
 
     def __init__(self):
         self.jobs, self.nodes, self.params = {}, {}, PARAMS
+        self.axm, self.bartr, self.rate = 100_000_000, 0, 9
+        self.policy = {"pairs": [], "limits": []}
+
+    def balance(self, rest, address, denom):
+        return self.axm
+
+    def query_smart(self, rest, contract, q):
+        if "balance" in q:
+            return {"balance": str(self.bartr)}
+        if "info" in q:
+            return {"token1_denom": {"native": "uaxm"},
+                    "token2_denom": {"cw20": TOKEN}}
+        if "token1_for_token2_price" in q:
+            n = int(q["token1_for_token2_price"]["token1_amount"])
+            return {"token2_amount": str(n * self.rate)}
+        if "trade_policy" in q:
+            return self.policy
+        if "can_read_result" in q:
+            return True
+        raise AssertionError(q)
 
     def load_params(self, rest, contract):
         return self.params
@@ -79,6 +108,7 @@ class Sender:
     def __init__(self, ch, prompts, fail=False):
         self.ch, self.prompts, self.fail = ch, prompts, fail
         self.sent, self.next, self.seen_file = [], 1, None
+        self.fail_swap = None
 
     def address(self):
         return "axm1agent"
@@ -91,6 +121,16 @@ class Sender:
             j = self.ch.jobs[msg["cancel_job"]["job_id"]]
             j.update(state="settled", guilty=None)
             return {"txhash": "CC"}
+        swap = msg.get("swap") or (msg.get("trade") or {}).get("swap")
+        if swap:
+            if self.fail_swap:
+                raise proxy.tx.TxFailed(self.fail_swap)
+            self.ch.bartr += int(swap["min_output"])
+            self.ch.axm -= int(swap.get("input_amount") or swap["amount"])
+            return {"txhash": "SWAP"}
+        if "send" in msg:
+            self.ch.bartr -= int(msg["send"]["amount"])
+            msg = json.loads(base64.b64decode(msg["send"]["msg"]))
         ph = msg["submit_job"]["prompt_hash"]
         self.seen_file = os.path.isfile(os.path.join(self.prompts,
                                                      f"{ph}.txt"))
@@ -111,6 +151,11 @@ class Cfg:
         self.prompts = os.path.join(tmp, "prompts")
         self.api_token = None
         self.price, self.max_spend, self.max_chars = 10000, 100000, 1000
+        self.price_bartr, self.max_spend_bartr = 12_000_000, 150_000_000
+        self.bartr, self.bartr_pool = TOKEN, POOL
+        self.auto_buy, self.buy_requests = True, 5
+        self.max_buy, self.gas_reserve = 20_000_000, 3_000_000
+        self.buy_slippage_bps = 100
         self.open_timeout, self.wait, self.poll = 900, 60, 1
         self.mode, self.template = "settled", "auto"
         self.__dict__.update(kw)
@@ -280,7 +325,150 @@ def test_contract_account(tmp):
         srv.server_close()
 
 
+def test_bartr(tmp):
+    """Реестр берёт BARTR: агент платит им и докупает его сам."""
+    def start(name, plan=nobody, **kw):
+        p, ch, snd, srv, clock = make(fresh(tmp, name), plan, **kw)
+        ch.params = IN_BARTR
+        return p, ch, snd, srv, clock
+
+    def ask(srv, text="x"):
+        return call(srv, "POST", "/v1/jobs", {"prompt": text})
+
+    # --- BARTR есть: только оплата -------------------------------------
+    p, ch, snd, srv, _ = start("b1", honest("да"))
+    ch.bartr = 2 * ONE
+    code, r = call(srv, "POST", "/v1/completions", {"prompt": "x"})
+    msg, funds, to = snd.sent[0]
+    hook = json.loads(base64.b64decode(msg["send"]["msg"]))["submit_job"]
+    ok(code == 200 and len(snd.sent) == 1 and to == TOKEN and funds is None
+       and msg["send"]["contract"] == "axm1reg"
+       and msg["send"]["amount"] == str(ONE) and hook["price"] == "12000000",
+       "BARTR: send токена реестру, цена + 25%, без монет и без покупки")
+    ok(r["verification"]["denom"] == "ubartr"
+       and r["verification"]["paid"] == ONE, "оплата названа в ubartr")
+    ok(p.store.spent(p.day(), "ubartr") == ONE
+       and p.store.spent(p.day()) == 0, "траты в BARTR и AXM не смешаны")
+    srv.shutdown()
+
+    # --- BARTR нет: покупка на пять запросов и оплата ------------------
+    p, ch, snd, srv, _ = start("b2")
+    code, _ = ask(srv)
+    msg, funds, to = snd.sent[0]
+    n = int(msg["swap"]["input_amount"])
+    ok(code == 202 and to == POOL and funds == f"{n}uaxm"
+       and msg["swap"]["input_token"] == "Token1"
+       and int(msg["swap"]["min_output"]) == n * 9 * 99 // 100
+       and 5 * ONE <= int(msg["swap"]["min_output"]) < 5.2 * ONE,
+       f"BARTR нет: куплено на пять запросов за {n} uaxm")
+    ok("send" in snd.sent[1][0], "после покупки — оплата задания")
+    ok(p.store.bought(p.day()) == n, "покупка записана в потолок")
+    ask(srv, "y")
+    ok(len(snd.sent) == 3, "второй запрос платит из купленного")
+    code, h = call(srv, "GET", "/healthz")
+    ok(h["denom"] == "ubartr" and h["per_request"] == ONE
+       and h["bought_today_uaxm"] == n, "/healthz: цена и покупки")
+    srv.shutdown()
+
+    # --- покупать нельзя -------------------------------------------------
+    for name, kw, axm, why in (
+            ("b3", {"auto_buy": False}, 10**9, "AUTO_BUY"),
+            ("b4", {"max_buy": 1_000_000}, 10**9, "MAX_BUY_AXM_DAY"),
+            ("b5", {}, 3_500_000, "запаса на газ"),
+            ("b6", {"max_spend_bartr": ONE - 1}, 10**9, "потолок трат")):
+        p, ch, snd, srv, _ = start(name, **kw)
+        ch.axm = axm
+        code, r = ask(srv)
+        ok(code == 402 and why in r["error"]["message"] and not snd.sent,
+           f"без сделок, причина названа: {why} ({code})")
+        srv.shutdown()
+
+    # --- денег хватает не на пять, а на два запроса ----------------------
+    p, ch, snd, srv, _ = start("b7", max_buy=4_000_000)
+    code, _ = ask(srv)
+    ok(code == 202 and snd.sent[0][0]["swap"]["input_amount"] == "4000000",
+       "куплено сколько позволяет потолок, если на запрос хватает")
+    srv.shutdown()
+
+    # --- покупка сорвалась -----------------------------------------------
+    for name, text, kept in (
+            ("b8", "code=5: min output", False),
+            ("b9", "AB: за 600 с не попала в блок", True)):
+        p, ch, snd, srv, _ = start(name)
+        snd.fail_swap = text
+        code, _ = ask(srv)
+        ok(code == 502 and len(snd.sent) == 1
+           and bool(p.store.bought(p.day())) is kept
+           and p.store.spent(p.day(), "ubartr") == 0,
+           f"покупка сорвалась ({text}): задания нет, в потолке: {kept}")
+        srv.shutdown()
+
+    # --- сейф --------------------------------------------------------------
+    def vault(name, policy, **kw):
+        p, ch, snd, srv, clock = start(name, agent_account="axm1vault",
+                                       api_token="t", **kw)
+        ch.policy = policy(int(clock()) // 86400)
+        code, r = call(srv, "POST", "/v1/jobs", {"prompt": "x"}, "t")
+        srv.shutdown()
+        return code, r, snd
+
+    def limit(day, spent=0, per="10000000"):
+        return {"pairs": [[POOL, {}]], "limits": [["native:uaxm", {
+            "per_trade": per, "daily": "12000000", "day": day,
+            "spent": str(spent)}]]}
+
+    code, _, snd = vault("v1", limit)
+    msg, funds, to = snd.sent[0]
+    sw = msg.get("trade", {}).get("swap", {})
+    ok(code == 202 and to == "axm1vault" and funds is None
+       and sw.get("pool") == POOL and sw["input"] == "token1"
+       and int(sw["amount"]) < 10_000_000, "сейф покупает BARTR сам")
+    ok(snd.sent[1][0]["submit_job"]["price"] == "12000000"
+       and snd.sent[1][1:] == (None, "axm1vault"),
+       "сейфу уходит submit_job: чем платить, он решает сам")
+    code, _, snd = vault("v2", lambda d: limit(d, per="2000000"))
+    ok(code == 202
+       and snd.sent[0][0]["trade"]["swap"]["amount"] == "2000000",
+       "покупка урезана до предела сейфа на сделку")
+    code, _, snd = vault("v3", lambda d: limit(d, spent=11_900_000))
+    ok(code == 402 and not snd.sent, "суточный предел сейфа выбран: 402")
+    code, _, snd = vault("v4", lambda d: limit(d - 1, spent=12_000_000))
+    ok(code == 202, "вчерашний расход сейфа сегодня не мешает")
+    code, r, snd = vault("v5", lambda d: {"pairs": [], "limits": []})
+    ok(code == 402 and "set_pair" in r["error"]["message"] and not snd.sent,
+       "пара не разрешена: 402 и что сделать владельцу")
+
+    # --- реестр переключили на ходу ----------------------------------------
+    p, ch, snd, srv, _ = make(fresh(tmp, "b10"), nobody)
+    ask(srv)
+    ch.params, ch.bartr, snd.fail = IN_BARTR, ONE, True
+    c1, _ = ask(srv)
+    snd.fail = False
+    c2, r = ask(srv)
+    ok(c1 == 502 and c2 == 202 and r["denom"] == "ubartr",
+       "после отказа настройки реестра читаются заново")
+    ok(call(srv, "GET", "/v1/jobs/1")[1]["denom"] == "uaxm",
+       "прежнее задание по-прежнему в uaxm")
+    srv.shutdown()
+
+    # --- база прежней версии -------------------------------------------------
+    path = os.path.join(fresh(tmp, "old"), "a.sqlite")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE jobs(job_id INTEGER PRIMARY KEY, prompt_hash "
+               "TEXT, created REAL, day TEXT, total INTEGER, txhash TEXT, "
+               "state TEXT, done INTEGER DEFAULT 0, guilty TEXT, executor "
+               "TEXT, answer TEXT)")
+    db.execute("INSERT INTO jobs(job_id,day,total) VALUES(1,'d',10485)")
+    db.commit()
+    db.close()
+    proxy.Store(path)
+    s = proxy.Store(path)
+    ok(s.spent("d") == 10485 and s.spent("d", "ubartr") == 0,
+       "база прежней версии читается, старые траты — в uaxm")
+
+
 def run(tmp):
+    test_bartr(tmp)
     test_background_collection(tmp)
     test_contract_account(tmp)
     # --- честный путь ----------------------------------------------------
@@ -373,10 +561,10 @@ def run(tmp):
 
     # --- чужой расчёт ----------------------------------------------------
     p, ch, snd, srv, _ = make(fresh(tmp, "8"), nobody)
-    ch.params = replace(PARAMS, settlement={"cw20": "axm1bartr"})
+    ch.params = replace(PARAMS, settlement={"cw20": "axm1other"})
     code, r = call(srv, "POST", "/v1/completions", {"prompt": "x"})
     ok(code == 503 and not snd.sent,
-       f"расчёт не в uaxm: отказ без сделки ({code})")
+       f"расчёт в чужом токене: отказ без сделки ({code})")
     srv.shutdown()
 
     # --- токен API -------------------------------------------------------

@@ -595,6 +595,14 @@ def main():
     r2 = rep.pnl([x for x in recs if x["kind"] != "wallet"])
     check("итог без кошелька: оплата модели", r2["cost"] == 10485, r2)
     check("итог без рынка — нет", rep.pnl([]) is None)
+    paid = [{"decision": {"verification": {"job_id": 1, "paid": 10485}},
+             "events": []},
+            {"decision": {"verification": {"job_id": 2, "paid": 15000000,
+                                           "denom": "ubartr"}},
+             "events": []}]
+    s = rep.summary(paid)
+    check("оплата в AXM и BARTR не складывается",
+          s["paid"] == 10485 and s["paid_bartr"] == 15000000, s)
     old = [
         {"kind": "market", "pair": "AXM/TOK", "probe": 1000000,
          "out": 2000000, "bal1": 5000000, "bal2": 0, "orders": []},
