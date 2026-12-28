@@ -368,6 +368,52 @@ class Bot(unittest.TestCase):
             bot.step()
             self.assertEqual(len([r for r in self.journal(d) if r["kind"] == "warn"]), 2)
 
+    def test_gas_topup_from_vault(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3]
+            lcd = FakeLcd(snap_triangle(), balance=3_000_000)   # 3 AXM на газ
+            w = FakeWallet()
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          gas_topup_axm=20, gas_topup_day_max=60),
+                                 lcd=lcd, wallet=w, clock=lambda: clock[0])
+            for _ in range(5):                       # проверка газа раз в 10 мин
+                bot.step()
+                clock[0] += 601
+            pulls = [m for m in w.sent if "withdraw" in m]
+            self.assertEqual(len(pulls), 3)          # 3 × 20 = предел 60 за сутки
+            self.assertEqual(pulls[0], {"withdraw": {"amount": "20000000"}})
+            j = self.journal(d)
+            self.assertEqual(len([r for r in j if r["kind"] == "topup"]), 3)
+            self.assertTrue(any("предел" in r.get("text", "") for r in j
+                                if r["kind"] == "warn"))
+            clock[0] += 86400                        # сутки прошли — снова можно
+            bot.step()
+            self.assertEqual(len([m for m in w.sent if "withdraw" in m]), 4)
+
+    def test_topup_on_insufficient_funds(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            real = w.send
+            state = {"broke": True}
+
+            def send(msg, contract=None):
+                if "trade" in msg and state["broke"]:
+                    raise RuntimeError("insufficient funds")
+                if "withdraw" in msg:
+                    state["broke"] = False
+                return real(msg, contract)
+            w.send = send
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          gas_topup_axm=20),
+                                 lcd=FakeLcd(snap_triangle(), balance=50_000_000),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()                               # отказ → пополнение
+            self.assertEqual(self.journal(d)[-1]["pause"], 30)
+            clock[0] = bot.pause_until
+            bot.step()                               # круг ушёл
+            self.assertTrue(any("trade" in m for m in w.sent))
+
     def test_repeated_failures_back_off(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet()
@@ -381,6 +427,75 @@ class Bot(unittest.TestCase):
                 pauses.append(self.journal(d)[-1]["pause"])
                 clock[0] = bot.pause_until
             self.assertEqual(pauses, [60, 120, 240, 480])
+
+    def test_failed_in_block_route_waits(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            calls = []
+
+            def late(msg, contract=None):
+                calls.append(msg)
+                raise RuntimeError("route return below min_return: execute wasm")
+            w.send = late
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()
+            self.assertEqual(len(calls), 1)
+            clock[0] = bot.pause_until            # пауза 60 с прошла
+            for _ in range(20):                   # этот же круг ещё ждёт
+                bot.step()
+                clock[0] += 30
+            self.assertEqual(len(calls), 1)
+            clock[0] = 86400 * 3 + 901
+            bot.step()
+            self.assertEqual(len(calls), 2)
+
+    def test_digest_says_why_not_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(
+                RuntimeError("insufficient funds"))
+            clock = [86400 * 3 + 60]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            bot.step()
+            clock[0] += 1200                  # в паузе: причина та же
+            bot.step()
+            for _ in range(2):                # сводка пишется часом позже
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"]
+            self.assertEqual(dg[0]["why"], "нет AXM на газ")
+            self.assertEqual(dg[0]["sent"], 0)
+
+    def test_digest_counts_taken_route(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3 + 60]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=FakeWallet(), clock=lambda: clock[0])
+            bot.step()
+            for _ in range(2):
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"][0]
+            self.assertEqual(dg["sent"], 1)
+            self.assertEqual(dg["got_gas"], 2925)
+            self.assertTrue(dg["best"]["taken"])
+
+    def test_gas_estimate_learns_from_simulation(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet(gas=5_000_000)
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(
+                RuntimeError("insufficient funds"))
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(bot.gas_seen[3], int(5_000_000 * 1.3 * arb_bot.gas_price(bot.cfg["gas_prices"])))
+            ok = FakeWallet()                 # круг ушёл: оценка — по комиссии
+            bot.wallet, bot.pause_until = ok, 0
+            bot.step()
+            self.assertEqual(bot.gas_seen[3], 2925)
 
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:

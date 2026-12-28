@@ -396,6 +396,15 @@ python3 routes.py --dir /root/pool-watch -o routes.md   # бэктест по з
 тот же, что у расписания), не чаще раза в `gas_warn_repeat` с. Отказ
 «insufficient funds» ставит паузу `funds_pause` и сразу предупреждает.
 
+Автопополнение: с `gas_topup_axm` > 0 бот, когда на кошельке меньше
+`gas_topup_below` AXM (5), сам снимает из сейфа `gas_topup_axm` AXM
+(`{"withdraw"}` от владельца, пишет `topup` в журнал), но не больше
+`gas_topup_day_max` AXM (60) за 24 часа. Отказ «insufficient funds» тоже
+пополняет и повторяет круг через `interval`. Пока суточного предела
+хватает, предупреждения о газе нет. Нужен ключ владельца сейфа.
+Сорвавшийся в блоке круг (`return below min_return`) не повторяется
+`route_cooldown` с (900).
+
 Журнал `arb-journal.jsonl`: `decision` (варианты, выбор модели, причина,
 номер задания и вердикт), `mandate` (мандат, ответ модели и номер её
 задания с вердиктом), `dry_run` / `sent` (круг, вход, ожидаемый выход,
