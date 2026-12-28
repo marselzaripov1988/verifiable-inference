@@ -22,7 +22,7 @@ python3 "$src/lane_arb.py" --config "$dir/lane.node.json" --check
 printf 'Отдавать круги и узлу валидатора? Напишите да: '
 read -r answer
 [ "$answer" = "да" ] || { rm -f "$dir/lane.node.json"; echo "Не включено."; exit 1; }
-cp -p "$dir/lane.json" "$dir/lane.before-node.json"
+[ -e "$dir/lane.before-node.json" ] || cp -p "$dir/lane.json" "$dir/lane.before-node.json"
 mv "$dir/lane.node.json" "$dir/lane.json"
 systemctl restart vi-lane
 sleep 5

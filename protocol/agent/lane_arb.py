@@ -152,7 +152,7 @@ class LaneBot(mem.Watcher):
         """Исход каждого отданного круга, в каком бы блоке и на каком месте
         он ни оказался. Откат — это списанная комиссия, то есть неудача."""
         changed = False
-        for h, (since, at) in list(self.day["open"].items()):
+        for h, (since, at, *until) in list(self.day["open"].items()):
             while since <= self.height:
                 txs, codes = self.node.block(since)
                 hs = [mem.tx_hash(t) for t in txs]
@@ -165,10 +165,12 @@ class LaneBot(mem.Watcher):
                     changed = True
                     break
                 since += 1
-                self.day["open"][h] = [since, at]
+                self.day["open"][h] = [since, at, *until]
                 changed = True
             else:
-                if self.clock() - at > float(self.cfg["settle_wait"]):
+                # Узел валидатора забывает круг после последнего годного блока.
+                if until and since > until[0] or \
+                        self.clock() - at > float(self.cfg["settle_wait"]):
                     del self.day["open"][h]
                     self.journal("settled", txhash=h, height=None, ok=None)
                     changed = True
@@ -270,15 +272,17 @@ class LaneBot(mem.Watcher):
             self.journal("lane_dry", ways=ways, latency_ms=self.since(trigger), **info)
         else:
             raw = self.sign(o)
+            until = self.height + int(self.cfg["lane_blocks"])
             # Записать до отправки: упавший бот не должен забыть о круге.
-            day["open"][mem.tx_hash(raw)] = [self.height + 1, self.clock()]
+            day["open"][mem.tx_hash(raw)] = [self.height + 1, self.clock()] + \
+                ([] if "mempool" in ways else [until])
             self._save()
             sent, errors = [], []
-            for way in ways:
+            # Сначала общая сеть: там место решает время прихода.
+            for way in sorted(ways, key=lambda x: x == "lane"):
                 try:
                     if way == "lane":
-                        self.lane.put(trigger, raw, self.height +
-                                      int(self.cfg["lane_blocks"]))
+                        self.lane.put(trigger, raw, until)
                     else:
                         self.wallet._broadcast(raw)
                     sent.append(way)

@@ -199,7 +199,8 @@ class Mempool(Base):
         self.node.txs = [TRIGGER]
         b.step()
         self.assertEqual([g[1] for g in self.lane.got], self.sent)
-        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["lane", "mempool"])
+        # общая сеть первой: медленный канал к узлу не должен её задерживать
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["mempool", "lane"])
         self.assertEqual(b.day["sent"], 1)
 
     def test_not_behind_a_rival(self):
@@ -298,6 +299,32 @@ class Outcomes(Base):
         b.t[0] += 901
         b.step()
         self.assertEqual(b.day["open"], {})
+
+    def test_lane_round_is_over_after_its_last_block(self):
+        b = self.bot()
+        self.give(b)
+        self.block(b, 101, [TRIGGER], [0])
+        self.assertEqual(len(b.day["open"]), 1)
+        self.block(b, 102, [], [])
+        self.assertEqual((b.day["failed"], b.day["open"]), (0, {}))
+        self.assertIsNone(self.kinds(b, "settled")[0]["ok"])
+
+    def test_lane_round_is_over_after_a_restart(self):
+        self.give(self.bot())
+        b = self.bot()
+        self.node.blocks[101] = ([], [])
+        self.block(b, 102, [], [])
+        self.assertEqual(b.day["open"], {})
+
+    def test_mempool_round_stays_open(self):
+        b = self.bot(send_to=["lane", "mempool"])
+        raw = self.give(b)
+        self.block(b, 101, [TRIGGER], [0])
+        self.block(b, 102, [], [])
+        self.block(b, 103, [], [])
+        self.assertEqual(len(b.day["open"]), 1)
+        self.block(b, 104, [raw], [5])
+        self.assertEqual((b.day["failed"], b.day["open"]), (1, {}))
 
     def test_limit_after_failures_in_later_blocks(self):
         b = self.bot(max_failed_day=5)
