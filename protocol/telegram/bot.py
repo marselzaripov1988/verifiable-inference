@@ -135,6 +135,10 @@ class Config:
         self.hours = parse_hours(env.get("HOURS", ""))
         #: Сверх цены задания с платного вопроса берётся на газ бота, uaxm.
         self.pay_gas = int(env.get("PAY_GAS", "3000"))
+        #: Цена платного вопроса в uaxm, назначенная владельцем. 0 — по
+        #: цене задания (`prices`), а это возможно, только пока реестр
+        #: сам берёт AXM.
+        self.price_axm = int(env.get("PRICE_AXM", "0"))
         #: Цена вопроса в микро-BARTR. 0 — оплата в BARTR выключена: у BARTR
         #: нет пула, и курс к AXM задаёт владелец бота.
         self.price_bartr = int(env.get("PRICE_BARTR", "0"))
@@ -884,7 +888,16 @@ class Bot:
         with urllib.request.urlopen(url, timeout=20) as r:
             bal = json.loads(r.read()).get("balances", [])
         ax = next((b["amount"] for b in bal if b["denom"] == "uaxm"), "0")
-        _, _, total = client.totals(self.params(), self.cfg.price)
+        p = self.params()
+        _, _, total = client.totals(p, self.cfg.price)
+        if "cw20" in p.settlement:
+            # Задания оплачиваются токеном, а из AXM уходит только газ.
+            have = chain.query_smart(
+                self.cfg.rest, p.settlement["cw20"],
+                {"balance": {"address": addr}})["balance"]
+            return (f"Кошелёк бота {addr}\n{money(have, p.settlement)}, "
+                    f"хватит примерно на {int(have) // total} вопросов\n"
+                    f"{money(ax, 'uaxm')} на газ")
         return (f"Кошелёк бота {addr}\n{money(ax, 'uaxm')}, хватит примерно "
                 f"на {int(ax) // (total + 1500)} вопросов")
 
@@ -931,11 +944,14 @@ class Bot:
     # --- пополнение -------------------------------------------------------
 
     def prices(self):
-        """Цена платного вопроса: {единица: микро}. AXM — цена задания в
-        реестре плюс газ бота; BARTR — по курсу владельца, если задан."""
+        """Цена платного вопроса: {единица: микро}. AXM — цена владельца
+        (`PRICE_AXM`), а без неё цена задания в реестре плюс газ бота, если
+        реестр берёт AXM; BARTR — по курсу владельца, если задан."""
         out = {}
         p = self.params()
-        if p.settlement == {"native": "uaxm"}:
+        if getattr(self.cfg, "price_axm", 0) > 0:
+            out["uaxm"] = self.cfg.price_axm
+        elif p.settlement == {"native": "uaxm"}:
             _, _, total = client.totals(p, self.cfg.price)
             out["uaxm"] = total + getattr(self.cfg, "pay_gas", 3000)
         if getattr(self.cfg, "price_bartr", 0) > 0:

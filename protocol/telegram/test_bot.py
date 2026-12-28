@@ -489,6 +489,23 @@ def test_signed_prompt(tmp):
         prefixed.server_close()
 
 
+def test_pay_bartr_registry(tmp):
+    """Реестр берёт BARTR, а люди платят боту AXM по цене владельца."""
+    from dataclasses import replace
+    b, _, _ = make(tmp)
+    b.params = lambda: replace(PARAMS, settlement={"cw20": bot.BARTR})
+    ok("не принимается" in b.pay_text(5, ""),
+       "реестр в BARTR, цены нет — оплата не принимается")
+    b.cfg.price_axm = 3_000_000
+    t = b.pay_text(5, "2")
+    ok(b.prices() == {"uaxm": 3_000_000} and "Цена вопроса: 3 AXM." in t
+       and "на 2 вопросов — 6 AXM" in t, "PRICE_AXM: 3 AXM за вопрос")
+    b.store.add_credit(5, "uaxm", 5_000_000)
+    ok(b.charge(5) == ("uaxm", 3_000_000) and b.charge(5) is None
+       and b.store.credit(5) == {"uaxm": 2_000_000},
+       "списано 3 AXM, на второй вопрос не хватает")
+
+
 def test_pay(tmp):
     import base64
     b, clock, _ = make(tmp)
