@@ -1,0 +1,23 @@
+name: мост BSC
+on:
+  push:
+    branches: [ibc-terra]
+    paths:
+      - protocol/ibc-arb/bsc_bridge_recent.py
+      - .github/workflows/bsc-bridge.yml
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: мост BSC, свежие блоки
+        working-directory: protocol/ibc-arb
+        run: |
+          python3 bsc_bridge_recent.py 0x1B1C316BFFF8Bd0354CF4F3BDe8bc543B1c0016C > recent.md 2>&1 || true
+          python3 - <<'PY'
+          t = open("recent.md").read()
+          for i in range(0, min(len(t), 8 * 3900), 3900):
+              print(f"::notice title=recent {i // 3900}::" + t[i:i + 3900].replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          PY
