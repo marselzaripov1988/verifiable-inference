@@ -14,13 +14,16 @@
 Ключ заводится на пару (сейф, номер владения). У нового владельца ключ
 другой, а прежний файл НЕ стирается: на кошельке могли остаться деньги.
 
-По умолчанию (`LIVE` не задан) трейдеры работают с `dry_run`, а прокси не
-может ничего ни купить, ни оплатить: сделок не будет, даже если на рабочем
-кошельке есть деньги.
+По умолчанию (`LIVE` не задан) трейдеры работают с `dry_run`, прокси не
+может ничего ни купить, ни оплатить, и карты не включаются. Единственная
+сделка, которую сервис тогда отправит, — возврат остатка владельцу.
+
+Баланс, аренда карт и возврат — billing.py.
 
 Запуск и настройка — README.md рядом. Только стандартная библиотека.
 """
 
+import contextlib
 import hmac
 import http.server
 import json
@@ -39,9 +42,14 @@ AGENT = os.path.join(HERE, "..", "agent")
 sys.path.insert(0, os.path.join(HERE, "..", "daemon"))
 import chain  # noqa: E402
 import sign   # noqa: E402
+import billing  # noqa: E402
 
 DENOM = "uaxm"
 ADDRESS = re.compile(r"axm1[02-9ac-hj-np-z]{38,58}")
+WALLET = re.compile(r"axm1[02-9ac-hj-np-z]{38}")      # не контракт
+BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+#: Пул AXM/AUSD: по нему доллары аренды переводятся в AXM.
+USD_POOL = "axm1gy4hevyszv5mggqzg44k2er8yed6dvm3k8kz8sd4u4npcl2segxstw5ge6"
 
 #: Состояния агента, как их видит «Кубик».
 WAITING = "waiting"          # ключ выдан, разрешения в цепочке нет
@@ -81,6 +89,23 @@ class Config:
         self.gate = os.path.abspath(
             env.get("GATE_FILE", os.path.join(self.dir, "nodes-ready")))
         self.live = env.get("LIVE", "0") == "1"
+        #: Состояние будильника: идёт ли запуск карт и во что обошёлся.
+        self.alarm = env.get("ALARM_STATE", "/opt/vecher/budilnik.json")
+        #: Куда уходит плата за аренду. Только адрес, ключа здесь нет.
+        self.service_wallet = env.get("SERVICE_WALLET", "").strip()
+        if self.live or self.service_wallet:
+            if not WALLET.fullmatch(self.service_wallet):
+                raise SystemExit("ОТКАЗ: SERVICE_WALLET — адрес кошелька "
+                                 "axm1…, на него идёт плата за аренду")
+        #: Предельная цена одного запуска карт, $. Настоящая обычно ниже
+        #: (0,36 по замеру 14.12.2026); что выше — платит проект.
+        self.rent_usd = float(env.get("RENT_USD", "0.45"))
+        #: Сколько uaxm на балансе не трогать арендой: из них агент платит
+        #: за вопросы и комиссии.
+        self.reserve = int(env.get("RESERVE", "30000000"))
+        self.max_rent = int(env.get("MAX_RENT", "5000000000"))
+        self.usd_pool = env.get("USD_POOL", USD_POOL)
+        self.bartr = env.get("BARTR_TOKEN", BARTR)
 
 
 # --- хранилище ------------------------------------------------------------
@@ -99,6 +124,22 @@ class Store:
             state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
             expires_at INTEGER NOT NULL DEFAULT 0,
             UNIQUE(vault, epoch))""")
+        have = {c["name"] for c in self.q("PRAGMA table_info(keys)")}
+        for name, kind in (
+                ("owner", "TEXT NOT NULL DEFAULT ''"),
+                ("max_rent", "INTEGER NOT NULL DEFAULT 0"),
+                ("axm", "INTEGER NOT NULL DEFAULT 0"),
+                ("bartr", "INTEGER NOT NULL DEFAULT 0"),
+                ("balance_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("retired_at", "REAL"), ("sweep_at", "REAL")):
+            if name not in have:
+                self.q(f"ALTER TABLE keys ADD COLUMN {name} {kind}")
+
+    @contextlib.contextmanager
+    def batch(self):
+        """Несколько записей разом: либо все, либо ни одной."""
+        with self.lock, self.db:
+            yield self.db
 
     def q(self, sql, *args):
         with self.lock:
@@ -121,6 +162,12 @@ class Store:
     def mark(self, slot, state, note="", expires_at=0):
         self.q("UPDATE keys SET state=?, note=?, expires_at=? WHERE slot=?",
                state, note, expires_at, slot)
+
+    def retire(self, vault, epoch, now):
+        """Владение сменилось: ключи прежних владений больше не работают,
+        деньги с них надо вернуть."""
+        self.q("UPDATE keys SET retired_at=?, sweep_at=? WHERE vault=? AND "
+               "epoch<? AND retired_at IS NULL", now, now, vault, epoch)
 
 
 # --- настройки агента из цепочки ------------------------------------------
@@ -191,7 +238,10 @@ class Processes:
             "gas_prices": cfg.gas_prices, "dry_run": not cfg.live,
             "account": row["vault"], "key_file": key, "pairs": pairs,
             "model_url": f"http://127.0.0.1:{api}/v1/chat/completions",
-            "model_token": token, "model_gate": cfg.gate,
+            "model_token": token, "model_gate": os.path.join(d, "nodes-ready"),
+            # Сдвиг цены, ради которого стоит будить карты: 2 %, как у
+            # нашего трейдера (docs/ПЕРЕДАЧА-телеграм-и-кубик.md).
+            "min_move_bps": 200,
             "signal_file": os.path.join(d, "signal.json"),
             "state": os.path.join(d, "trader-state.json"),
             "journal": os.path.join(d, "trader-journal.jsonl"),
@@ -287,12 +337,19 @@ class Processes:
 # --- диспетчер ------------------------------------------------------------
 
 class Host:
-    def __init__(self, cfg, store, procs, query=None, now=time.time):
+    def __init__(self, cfg, store, procs, query=None, now=time.time,
+                 balance=None, wallet_of=None):
         self.cfg, self.store, self.procs, self.now = cfg, store, procs, now
         self.query = query or (lambda contract, q: chain.query_smart(
             cfg.rest, contract, q))
         self.lock = threading.RLock()
         self.symbols = {}
+        self.busy = set()                # ради кого карты включены сейчас
+        self.bill = billing.Billing(
+            cfg, store, self.query, now,
+            lambda row: sign.load_key(os.path.join(procs.dir(row),
+                                                   "runtime.key")),
+            balance, wallet_of)
 
     def symbol(self, token):
         if token not in self.symbols:
@@ -300,8 +357,15 @@ class Host:
                 "symbol"]
         return self.symbols[token]
 
-    def issue(self, vault):
-        """Рабочий ключ для сейфа. Повторный вызов отдаёт тот же адрес."""
+    def issue(self, vault, max_rent=0):
+        """Рабочий ключ для сейфа и сообщение, которое подпишет владелец.
+        Повторный вызов отдаёт тот же адрес. `max_rent` — сколько uaxm
+        владелец готов отдать за один запуск карт."""
+        if (isinstance(max_rent, bool)
+                or not re.fullmatch(r"[0-9]{1,15}", str(max_rent))
+                or int(max_rent) > self.cfg.max_rent):
+            raise Refused(400, "max_rent_uaxm: целое число от 0 до "
+                               f"{self.cfg.max_rent}")
         if not isinstance(vault, str) or not ADDRESS.fullmatch(vault):
             raise Refused(400, "vault: нужен адрес axm1…")
         try:
@@ -316,8 +380,14 @@ class Host:
             raise Refused(503, "сеть Axiome не отвечает, повторите позже")
         if account["registry"] != self.cfg.registry:
             raise Refused(409, "сейф привязан к другому реестру")
+        # Владельцу-контракту (агент выставлен на рынок) остаток баланса
+        # возвращать нельзя: монеты там застрянут.
+        if not WALLET.fullmatch(account["owner"]):
+            raise Refused(409, "агент выставлен на продажу или принадлежит "
+                               "контракту")
         epoch = int(account["ownership_epoch"])
         with self.lock:
+            self.store.retire(vault, epoch, self.now())
             row = self.store.get(vault, epoch)
             if row is None:
                 active = [r for r in self.store.latest()
@@ -326,7 +396,12 @@ class Host:
                 if len(active) >= self.cfg.max_agents:
                     raise Refused(429, "свободных мест на сервисе нет")
                 row = self._new_key(vault, epoch)
-        return self.view(row)
+            if row["owner"] != account["owner"]:
+                self.store.q("UPDATE keys SET owner=? WHERE slot=?",
+                             account["owner"], row["slot"])
+        until = self.bill.offer(vault, epoch, int(max_rent))
+        return dict(self.view(self.store.get(vault, epoch)), start_msg={
+            "set_runtime": {"address": row["address"], "expires_at": until}})
 
     def _new_key(self, vault, epoch):
         while True:
@@ -356,10 +431,8 @@ class Host:
             "expires_at": row["expires_at"] or None,
             "healthy": self.procs.healthy(row["slot"]),
             "live": self.cfg.live,
-            "start_msg": {"set_runtime": {
-                "address": row["address"],
-                "expires_at": int(self.now()) + self.cfg.days * 86400}},
             "stop_msg": {"revoke_runtime": {}},
+            **self.bill.view(row, self.busy),
         }
 
     def status(self, vault):
@@ -368,6 +441,42 @@ class Host:
             raise Refused(404, "этот агент ещё не запускали")
         return self.view(row)
 
+    def withdraw(self, vault):
+        """Вернуть остаток владельцу. Адрес не спрашивается: деньги уходят
+        только тому, кто владел агентом, когда выдавался ключ."""
+        row = self.store.get(vault)
+        if row is None:
+            raise Refused(404, "этот агент ещё не запускали")
+        with self.lock:
+            try:
+                account = self.query(vault, {"account": {}})
+            except chain.ChainUnavailable:
+                raise Refused(503, "сеть Axiome не отвечает, повторите позже")
+            if (self.ours(row, account)
+                    and int(account["runtime"]["expires_at"]) > self.now()):
+                raise Refused(409, "сначала выключите агента")
+            st = self.bill.alarm()
+            if st is None or row["slot"] in self.active(st):
+                raise Refused(409, "для агента включены видеокарты, остаток "
+                                   "можно вернуть, когда они выключатся")
+            self.bill.settle(st)         # не вернуть раньше, чем посчитано
+            self.procs.stop(row["slot"])
+            if not self.bill.refund(row):
+                raise Refused(503, "остаток не прочитан, повторите позже")
+        return self.status(vault)
+
+    @staticmethod
+    def active(st):
+        """Агенты, ради которых карты включены прямо сейчас."""
+        order = st.get("agents") if st.get("up_at") else None
+        return set(order["slots"]) if isinstance(order, dict) else set()
+
+    @staticmethod
+    def ours(row, account):
+        rt = account.get("runtime")
+        return bool(rt and rt["address"] == row["address"]
+                    and int(account["ownership_epoch"]) == row["epoch"])
+
     # --- круг ---
 
     def check(self, row):
@@ -375,14 +484,16 @@ class Host:
         slot, now = row["slot"], self.now()
         try:
             account = self.query(row["vault"], {"account": {}})
-            rt = account.get("runtime")
-            ours = (rt and rt["address"] == row["address"]
-                    and int(account["ownership_epoch"]) == row["epoch"])
-            if not ours:
+            self.store.retire(row["vault"], int(account["ownership_epoch"]),
+                              now)
+            if not self.ours(row, account):
                 self.procs.stop(slot)
                 self.store.mark(slot, WAITING, "нет разрешения владельца")
                 return
-            until = int(rt["expires_at"])
+            until = int(account["runtime"]["expires_at"])
+            self.store.q("UPDATE keys SET max_rent=? WHERE slot=?",
+                         self.bill.signed_limit(row["vault"], row["epoch"],
+                                                until), slot)
             if until <= now:
                 self.procs.stop(slot)
                 self.store.mark(slot, EXPIRED, "срок разрешения вышел", until)
@@ -424,12 +535,61 @@ class Host:
             except Exception as e:  # noqa: BLE001 — один агент не мешает другим
                 print(f"агент {row['slot']}: {type(e).__name__}: {e}",
                       file=sys.stderr)
-        self.merge_signals()
+            self.bill.refresh(row)
+        try:
+            self.money()
+        except Exception as e:  # noqa: BLE001 — агенты важнее расчётов
+            print(f"расчёты: {type(e).__name__}: {e}", file=sys.stderr)
+
+    def money(self):
+        """Запуски карт, доли, переводы. Состояние будильника не прочитано
+        — ничего не решаем: он мог как раз включить карты."""
+        self.bill.update_rate()
+        st = self.bill.alarm()
+        if st is not None:
+            with self.lock:
+                self.bill.settle(st)
+                self.busy = self.active(st)
+                self.sweep()
+            self.gates(bool(st.get("up_at") and st.get("ready_at")))
+            self.merge_signals()
+        self.bill.pay()
+
+    def sweep(self):
+        """Вернуть деньги с ключей прежних владений. Проверяется не один
+        раз: снятое задание возвращает BARTR позже, и кто-то может
+        пополнить старый адрес."""
+        now = self.now()
+        for row in self.store.q("SELECT * FROM keys WHERE retired_at IS NOT "
+                                "NULL AND sweep_at<=? AND owner<>''", now):
+            if row["slot"] in self.busy or self.bill.pending(row["slot"]):
+                continue
+            self.procs.stop(row["slot"])
+            have = self.bill.refresh(row)
+            # Мелочь дешевле оставить, чем платить комиссию за перевод.
+            if have and max(have[0], have[1] // 9) > 500_000:
+                self.bill.refund(row)
+            age = now - row["retired_at"]
+            self.store.q("UPDATE keys SET sweep_at=? WHERE slot=?",
+                         now + min(86400, max(600, age)), row["slot"])
+
+    def gates(self, ready):
+        """Файл «узлы готовы» — только тем, кто оплачивает этот запуск."""
+        ready = ready and os.path.exists(self.cfg.gate)
+        for row in self.store.latest():
+            path = os.path.join(self.procs.dir(row), "nodes-ready")
+            if ready and row["slot"] in self.busy:
+                if not os.path.exists(path):
+                    write_private(path, str(int(self.now())))
+            else:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
 
     def merge_signals(self):
-        """Сигналы всех агентов одним файлом в формате будильника: один
-        запуск видеокарт обслуживает всех, кто ждёт."""
-        now, pairs, why, agents = int(self.now()), [], {}, []
+        """Общий сигнал будильнику: один запуск карт на всех, кто ждёт и
+        вместе покрывает аренду. Пока карты включены, в сигнале остаются
+        только те, ради кого их включили."""
+        now, waiting = int(self.now()), {}
         for row in self.store.latest():
             if row["state"] != RUNNING:
                 continue
@@ -439,17 +599,24 @@ class Host:
                     s = json.load(f)
             except (OSError, ValueError):
                 continue
-            if now - int(s.get("t") or 0) > 900 or not s.get("pairs"):
-                continue
-            agents.append(row["slot"])
+            if now - int(s.get("t") or 0) <= 900 and s.get("pairs"):
+                waiting[row["slot"]] = (row, s)
+        if self.busy:
+            who, share = sorted(self.busy & set(waiting)), 0
+        else:
+            who, share = self.bill.choose([w[0] for w in waiting.values()])
+        pairs, why = [], {}
+        for slot in who if self.cfg.live else ():
+            s = waiting[slot][1]
             for p in s["pairs"]:
-                name = f"a{row['slot']}:{p}"
+                name = f"a{slot}:{p}"
                 pairs.append(name)
                 why[name] = (s.get("why") or {}).get(p, "")
         write_private(os.path.join(self.cfg.dir, "signal.json"), json.dumps(
-            {"t": now, "pairs": pairs, "why": why, "agents": agents},
+            {"t": now, "pairs": pairs, "why": why, "agents": {
+                "slots": who, "share": share, "rate": self.bill.rate}},
             ensure_ascii=False))
-        return agents
+        return who
 
 
 # --- API для «Кубика» -----------------------------------------------------
@@ -488,6 +655,10 @@ def make_handler(host):
             self.guarded(lambda: host.status(m.group(1)))
 
         def do_POST(self):
+            m = re.fullmatch(r"/v1/agents/(axm1[a-z0-9]+)/withdraw",
+                             self.path)
+            if m:
+                return self.guarded(lambda: host.withdraw(m.group(1)))
             if self.path != "/v1/agents":
                 return self.reply(404, {"error": "нет такого пути"})
 
@@ -500,7 +671,7 @@ def make_handler(host):
                     vault = body["vault"]
                 except (ValueError, KeyError, TypeError):
                     raise Refused(400, 'нужно тело {"vault":"axm1…"}')
-                return host.issue(vault)
+                return host.issue(vault, body.get("max_rent_uaxm", 0))
             self.guarded(run)
 
         def log_message(self, *a):

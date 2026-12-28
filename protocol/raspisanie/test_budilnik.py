@@ -179,6 +179,26 @@ class Tick(unittest.TestCase):
         st = budilnik.load()
         self.assertNotIn("up_at", st)
         self.assertEqual(st["starts"], [T0])
+        self.assertIsNone(st["launches"][0]["ready_at"])
+        self.assertIsNone(st["launches"][0]["usd"])
+
+    def test_launch_record(self):
+        from unittest import mock
+        order = {"slots": [1, 2], "share": 5, "rate": 2000}
+        self.signal(T0, ["A"])
+        p = self.conf["budilnik"]["signal_file"]
+        with open(p) as f:
+            sig = dict(json.load(f), agents=order)
+        with open(p, "w") as f:
+            json.dump(sig, f)
+        with mock.patch.object(budilnik, "machines", lambda c: [
+                {"dph": 0.4, "start": T0}, {"dph": 0.5, "start": T0}]):
+            self.tick(T0)
+        self.signal(T0 + 1800, [])
+        self.tick(T0 + 1800)
+        rec, = budilnik.load()["launches"]
+        self.assertEqual((rec["up_at"], rec["down_at"], rec["agents"],
+                          rec["usd"]), (T0, T0 + 1800, order, 0.45))
 
 
 if __name__ == "__main__":

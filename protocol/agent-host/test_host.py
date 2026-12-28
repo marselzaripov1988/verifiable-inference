@@ -25,6 +25,7 @@ def check(name, ok, info=""):
 
 
 V1, V2, V3 = ("axm1" + c * 58 for c in "qpz")
+OWNER = "axm1" + "y" * 38
 REG, FACT, TOKEN = "axm1registry", "axm1factory", "axm1token"
 PAIR = ["axm1pool", {"orders": "axm1orders", "token1": {"native": "uaxm"},
                      "token2": {"cw20": TOKEN}}]
@@ -36,7 +37,7 @@ class Chain:
     def __init__(self):
         self.down = False
         self.acc = {v: {"registry": REG, "ownership_epoch": 0,
-                        "runtime": None} for v in (V1, V2)}
+                        "owner": OWNER, "runtime": None} for v in (V1, V2)}
         self.policy = {"pairs": [PAIR], "limits": [LIMIT]}
 
     def __call__(self, contract, q):
@@ -49,6 +50,11 @@ class Chain:
             return json.loads(json.dumps(self.acc[contract]))
         if "trade_policy" in q:
             return self.policy
+        if "token1_for_token2_price" in q:       # 2000 AXM за доллар
+            return {"token2_amount": str(int(
+                q["token1_for_token2_price"]["token1_amount"]) // 2000)}
+        if "balance" in q:
+            return {"balance": "0"}
         if "token_info" in q:
             return {"symbol": "AU SD\n{x}"}
         raise AssertionError(q)
@@ -77,11 +83,12 @@ def make(**env):
     ALL.clear()
     d = tempfile.mkdtemp()
     cfg = h.Config({"REGISTRY": REG, "FACTORY": FACT, "API_TOKEN": "secret",
-                    "PUBLIC_URI": "https://host.example/", "DIR": d, **env})
+                    "PUBLIC_URI": "https://host.example/", "DIR": d,
+                    "ALARM_STATE": os.path.join(d, "budilnik.json"), **env})
     c = Chain()
     procs = h.Processes(cfg, popen=Proc, now=lambda: T[0])
     return h.Host(cfg, h.Store(os.path.join(d, "host.sqlite")), procs,
-                  query=c, now=lambda: T[0]), c
+                  query=c, now=lambda: T[0], balance=lambda a: 0), c
 
 
 def grant(c, v, address, days=30):
@@ -217,17 +224,6 @@ c.policy["limits"][0][1].update(spent="777", day=5)
 host.tick()
 check("расход за день не перезапускает", len(ALL) == 5)
 
-# --- общий сигнал
-sig = os.path.join(host.cfg.dir, "agents/1/signal.json")
-json.dump({"t": int(T[0]), "pairs": ["AXM/X"], "why": {"AXM/X": "цена"}},
-          open(sig, "w"))
-check("сигнал агента попадает в общий", host.merge_signals() == [1])
-got = json.load(open(os.path.join(host.cfg.dir, "signal.json")))
-check("формат будильника", got["pairs"] == ["a1:AXM/X"]
-      and got["t"] == int(T[0]) and got["why"] == {"a1:AXM/X": "цена"})
-T[0] += 1000
-check("старый сигнал не считается", host.merge_signals() == [])
-
 # --- места
 host, c = make(MAX_AGENTS="1")
 a, b = host.issue(V1), host.issue(V2)
@@ -265,6 +261,9 @@ check("API выдаёт ключ", call("/v1/agents", json.dumps({"vault": V1}))
 check("API: плохое тело — 400", call("/v1/agents", "[1]")[0] == 400)
 check("API: неизвестный агент — 404", call(f"/v1/agents/{V3}")[0] == 404)
 srv.shutdown()
+
+c.acc[V3] = dict(c.acc[V1], owner="axm1" + "q" * 58)
+check("агент на рынке не включается", refused(lambda: host.issue(V3)) == 409)
 
 print(f"\nпровалов: {len(FAILS)}")
 sys.exit(bool(FAILS))

@@ -167,7 +167,38 @@ def gate(s, on):
             pass
 
 
-def down(s, st, why, no_drain=False, run=run_vecher):
+def machines(conf):
+    """Поднятые машины: [{"dph", "start"}] — цена часа и начало аренды.
+    None, если vast.ai не ответил."""
+    out = []
+    try:
+        for rec in vecher.load_state().values():
+            if not isinstance(rec, dict) or not rec.get("instance"):
+                continue
+            inst = vecher.show(conf, rec["instance"])
+            if inst is None:
+                return None
+            out.append({"dph": float(inst["dph_total"]),
+                        "start": float(inst["start_date"])})
+    except Exception as e:  # noqa: BLE001 — цена не мешает узлам работать
+        say(f"цена аренды не прочитана: {type(e).__name__}: {e}")
+        return None
+    return out or None
+
+
+def finish(st, now):
+    """Записать законченный запуск в st["launches"]: по нему общий сервис
+    агентов (../agent-host) делит аренду. usd=None — цена неизвестна,
+    ready_at=None — узлы не поднялись."""
+    m = st.pop("machines", None)
+    rec = {"up_at": st["up_at"], "ready_at": st.get("ready_at"),
+           "down_at": now, "agents": st.pop("agents", None),
+           "usd": round(sum(x["dph"] * max(0, now - x["start"]) / 3600
+                            for x in m), 4) if m else None}
+    st["launches"] = (st.get("launches") or [])[-49:] + [rec]
+
+
+def down(s, st, why, no_drain=False, run=run_vecher, clock=time.time):
     say(why)
     gate(s, False)
     rc = 1
@@ -175,6 +206,8 @@ def down(s, st, why, no_drain=False, run=run_vecher):
         rc = run(s, "down")
     if rc != 0:
         run(s, "down", "--no-drain")
+    if st.get("up_at"):
+        finish(st, int(clock()))
     st.pop("up_at", None)
     st.pop("ready_at", None)
 
@@ -245,13 +278,13 @@ def tick(conf, clock=time.time, run=run_vecher, dry=False):
         ready = int(st.get("ready_at") or 0)
         if now - up_at >= int(s["cap_min"]) * 60:
             down(s, st, f"страховка: узлы подняты {(now - up_at) // 60} мин "
-                        "назад — уничтожаю без ожидания", True, run)
+                        "назад — уничтожаю без ожидания", True, run, clock)
         elif ready and sig and int(sig["t"]) > ready and not sig["pairs"]:
             down(s, st, "модель о всех парах из сигнала спросили — "
-                        "снимаю узлы", run=run)
+                        "снимаю узлы", run=run, clock=clock)
         elif ready and now - ready >= int(s["window_min"]) * 60:
             down(s, st, f"окно {s['window_min']} мин прошло — снимаю узлы",
-                 run=run)
+                 run=run, clock=clock)
         save(st)
         return
     if not sig or not sig.get("pairs"):
@@ -270,6 +303,8 @@ def tick(conf, clock=time.time, run=run_vecher, dry=False):
     st.pop("held", None)
     starts.append(now)
     st["up_at"] = now
+    if sig.get("agents"):
+        st["agents"] = sig["agents"]      # ради кого поднимаем
     save(st)
     why = "; ".join(f"{k}: {v}" for k, v in (sig.get("why") or {}).items())
     say(f"сигнал ({why or pairs}) — поднимаю узлы, запуск "
@@ -277,10 +312,12 @@ def tick(conf, clock=time.time, run=run_vecher, dry=False):
     rc = run(s, "up")
     if rc == 0:
         gate(s, True)
+        st["machines"] = machines(conf)
         st["ready_at"] = int(clock())
         say("узлы готовы — трейдер спрашивает модель")
     else:
-        down(s, st, f"узлы не поднялись (код {rc}) — уничтожаю", True, run)
+        down(s, st, f"узлы не поднялись (код {rc}) — уничтожаю", True, run,
+             clock)
     save(st)
 
 

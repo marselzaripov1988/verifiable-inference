@@ -310,6 +310,22 @@ try:
 except ValueError:
     check("кривая цена газа — отказ", True)
 
+# --- простой перевод: живая сделка E44BB8F9…4B67 ------------------------
+
+pub = base64.b64decode("Azpdghc8Kqf3wz1djBAtygAht0/RhCyj+8cjEmgfrpgv")
+sig = base64.b64decode("3g/SMqoJ0K4vc5XIIL3+NUiuPeBkL7QOZVS56XVcvYwPZhXjfqSc"
+                       "UBPrXF/znS7mgfGwRGgolC8BtsL9DLnReg==")
+body = wallet.tx_body([(wallet.MSG_SEND, wallet.send_msg(
+    "axm1993xmxjys8yp48mpnl46df3mud4w9gkzwus3aa",
+    "axm13fwy5ezwkjxgp2p65krfkzqccj9l3fn9w584ue", [("uaxm", 19859228)]))])
+info = wallet.auth_info(pub, 0, 93848, [("uaxm", 140772)])
+check("перевод: подпись живой сделки сходится", sign.verify_digest(
+    pub, hashlib.sha256(wallet.sign_doc(body, info, "axiome-3", 73303))
+    .digest(), sig))
+check("перевод: хеш сделки известен до отправки", hashlib.sha256(
+    wallet.tx_raw(body, info, sig)).hexdigest().upper() ==
+    "E44BB8F98CF88C43604300759DCC94843356E68E90ACA8A7186AF97551D04B67")
+
 print()
 if FAILS:
     print(f"НЕ ПРОШЛО: {len(FAILS)}")

@@ -41,6 +41,7 @@ import sign
 import tx
 
 MSG_EXECUTE = "/cosmwasm.wasm.v1.MsgExecuteContract"
+MSG_SEND = "/cosmos.bank.v1beta1.MsgSend"
 PUBKEY_TYPE = "/cosmos.crypto.secp256k1.PubKey"
 SIGN_MODE_DIRECT = 1
 
@@ -121,6 +122,12 @@ def execute_msg(sender, contract, msg, funds=()):
     for d, a in funds:
         body += _msg(5, coin(d, a))
     return body
+
+
+def send_msg(sender, recipient, funds):
+    """`MsgSend`: простой перевод монет."""
+    return _str(1, sender) + _str(2, recipient) + b"".join(
+        _msg(3, coin(d, a)) for d, a in funds)
 
 
 def tx_body(messages, memo=""):
@@ -305,9 +312,14 @@ class Wallet:
 
     def _build(self, msg, funds, contract, sequence, gas, account_number,
                simulate=False, with_key=True):
-        body = tx_body([(MSG_EXECUTE, execute_msg(
+        return self._sign([(MSG_EXECUTE, execute_msg(
             self.address(), contract or self.contract, compact(msg),
-            parse_coins(funds)))])
+            parse_coins(funds)))], sequence, gas, account_number, simulate,
+            with_key)
+
+    def _sign(self, messages, sequence, gas, account_number, simulate=False,
+              with_key=True):
+        body = tx_body(messages)
         fee = math.ceil(Decimal(gas) * self.price) if gas else 0
         info = auth_info(self.pub, sequence, gas,
                          [(self.fee_denom, fee)] if fee else [],
@@ -326,11 +338,67 @@ class Wallet:
             sequence = self.account()[1]
         raw = self._build(msg, funds, contract, sequence, 0, 0,
                           simulate=True, with_key=with_key)
+        return self._gas_used(raw)
+
+    def _gas_used(self, raw):
         code, d = self.http("POST", "/cosmos/tx/v1beta1/simulate",
                             {"tx_bytes": base64.b64encode(raw).decode()})
         if code != 200:
             raise tx.TxFailed(str(d.get("message") or d)[:400])
         return int((d.get("gas_info") or {}).get("gas_used", 0))
+
+    # --- перевод, который нельзя сделать дважды ---------------------------
+
+    def prepare_transfer(self, recipient, amount, denom="uaxm", token=None,
+                         most=False):
+        """Собрать и подписать перевод, НЕ отправляя: (сделка, её хеш,
+        номер последовательности, сумма).
+
+        Хеш известен до отправки. Отправитель сначала записывает его, потом
+        шлёт сделку, и после сбоя видит по хешу, прошла ли она, вместо
+        того чтобы заплатить второй раз.
+
+        `token` — перевести CW20. `most` — если монет на сумму и комиссию
+        не хватает, перевести сколько есть. Сумма 0 — переводить нечего.
+        """
+        self._check_chain()
+        number, seq = self.account()
+
+        def messages(n):
+            if token:
+                return [(MSG_EXECUTE, execute_msg(
+                    self.address(), token, compact({"transfer": {
+                        "recipient": recipient, "amount": str(n)}})))]
+            return [(MSG_SEND, send_msg(self.address(), recipient,
+                                        [(denom, n)]))]
+        # Газ считается на переводе одной единицы: сумма на него не влияет.
+        gas = max(int(self._gas_used(self._sign(
+            messages(1), seq, 0, 0, simulate=True)) * self.gas_adjustment),
+            50000)
+        if most and not token:
+            fee = math.ceil(Decimal(gas) * self.price)
+            code, d = self.http(
+                "GET", f"/cosmos/bank/v1beta1/balances/{self.address()}"
+                       f"/by_denom?denom={denom}")
+            if code != 200:
+                raise tx.TxFailed(f"connection: остаток не прочитан: "
+                                  f"HTTP {code}")
+            have = int((d.get("balance") or {}).get("amount") or 0)
+            amount = max(0, min(int(amount), have - fee))
+            if not amount:
+                return None, None, seq, 0
+        raw = self._sign(messages(int(amount)), seq, gas, number)
+        return raw, hashlib.sha256(raw).hexdigest().upper(), seq, int(amount)
+
+    def find_tx(self, txhash):
+        """Сделка из цепочки или None, если её там нет. Непонятный ответ —
+        `TxFailed`: «не знаю» нельзя принимать за «нет»."""
+        code, d = self.http("GET", f"/cosmos/tx/v1beta1/txs/{txhash}")
+        if code == 200 and d.get("tx_response"):
+            return d["tx_response"]
+        if code == 404 or "not found" in str(d.get("message", "")):
+            return None
+        raise tx.TxFailed(f"connection: сделка {txhash}: HTTP {code}")
 
     # --- отправка ---------------------------------------------------------
 
