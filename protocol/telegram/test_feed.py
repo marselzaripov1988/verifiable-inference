@@ -195,6 +195,20 @@ def main():
           and "120 раз по 12 глубоким пулам из 67" in dg
           and "чистыми +0.75 AXM" in dg and "ниже порога 1 AXM" in dg
           and "✅" not in dg, dg)
+    dgs = feed.fmt_arb({"kind": "digest", "hour": 13, "rounds": 116, "sent": 1,
+                        "got_gross": 4450000, "got_gas": 2380000,
+                        "best": {"route": "AXM→CLX→AUSD→AXM", "hops": 3,
+                                 "amount": 252960000, "gross": 4450000,
+                                 "gas": 2250000, "net": 2200000, "taken": True}})
+    check("сводка с забранным кругом", "Выполнено круговых сделок: 1, забрано +4.45 AXM "
+          "до газа, газ 2.38, чистыми +2.07 AXM. Лучшая связка забрана." in dgs, dgs)
+    dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
+                        "min_profit": 1000000, "why": "нет AXM на газ",
+                        "best": {"route": "AXM→RIP→CLX→AUSD→AXM", "hops": 4,
+                                 "amount": 188000000, "gross": 12150000,
+                                 "gas": 3460000, "net": 8690000}})
+    check("сводка с причиной", "Не отправлена: нет AXM на газ." in dgw
+          and "ниже порога" not in dgw, dgw)
     dg0 = feed.fmt_arb({"kind": "digest", "hour": 5, "rounds": 3,
                         "best": None})
     check("сводка без связок", "Выгодных связок не было" in dg0, dg0)

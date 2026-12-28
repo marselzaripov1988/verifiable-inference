@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Прокси для автономного агента: OpenAI-совместимый API, оплата в AXM.
+"""Прокси для автономного агента: OpenAI-совместимый API, оплата в BARTR или AXM.
 
 Агент говорит с прокси как с любым OpenAI-совместимым сервером
 (`/v1/chat/completions`), а прокси превращает каждый запрос в задание
-реестра и **платит кошельком самого агента**: `submit_job` с монетой
-`uaxm` уходит в контракт от его ключа. Посредника с деньгами нет — ни
+реестра и **платит кошельком самого агента**. Чем платить, решает
+реестр: при расчёте в BARTR прокси отправляет токен через `send`, а когда
+BARTR не хватает, сам покупает его за AXM в пуле SPOT; при расчёте в AXM
+`submit_job` уходит с монетой `uaxm`. Посредника с деньгами нет — ни
 счёта у шлюза, ни баланса в базе: деньги лежат на адресе агента и
 уходят прямо в реестр, а возвраты (снятое, непроверенное, негодное)
 контракт шлёт туда же.
@@ -55,10 +57,17 @@ import wallet    # noqa: E402
 # одного правила допуска разошлись бы, и одна из них отдавала бы лишнее.
 from bot import CHAT_TEMPLATES, serve_prompts, template_for  # noqa: E402
 
-#: Агенты платят в AXM. Реестр с другим расчётом прокси не обслуживает:
-#: потолок трат и цена заданы в uaxm, и молча платить чем-то другим
-#: значило бы тратить не те деньги.
+#: Чем агент умеет платить: родной монетой и токеном BARTR. Реестр с
+#: другим расчётом прокси не обслуживает. Цена и потолок трат заданы для
+#: каждой единицы отдельно: 10000 uaxm и 10000 единиц BARTR — разные деньги,
+#: и при переключении реестра одно число не должно молча стать другим.
 DENOM = "uaxm"
+BARTR_UNIT = "ubartr"
+BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+#: Пул AXM/BARTR на SPOT: token1 — uaxm, token2 — BARTR.
+BARTR_POOL = "axm1vxx9duyqfwzgf2896avp6lkfe60yd9e2467szgaxfu40w9lxdtfscrmakd"
+#: Пробная сумма, по которой оценивается курс перед покупкой: 1 AXM.
+PROBE = 1_000_000
 
 #: Чем Qwen кончает реплику. Узел продолжает текст, и маркер конца
 #: реплики может остаться в ответе — агенту он не нужен.
@@ -123,6 +132,26 @@ class Config:
         self.price = int(env.get("PRICE", "10000"))
         #: Потолок трат в сутки (UTC), uaxm: цена + доля, без газа.
         self.max_spend = int(env.get("MAX_SPEND_DAY", "1000000"))
+        #: То же для реестра с расчётом в BARTR, в миллионных долях токена.
+        #: 12 BARTR узлу: комиссии сети за ответ около 0,95 AXM, это 9 BARTR
+        #: по курсу 28 декабря 2026, остальное — запас на курс.
+        self.price_bartr = int(env.get("PRICE_BARTR", "12000000"))
+        self.max_spend_bartr = int(env.get("MAX_SPEND_DAY_BARTR",
+                                           "150000000"))
+        self.bartr = env.get("BARTR_TOKEN", BARTR)
+        self.bartr_pool = env.get("BARTR_POOL", BARTR_POOL)
+        #: Покупать BARTR самому, когда его не хватает на запрос.
+        self.auto_buy = env.get("AUTO_BUY", "1") not in ("0", "false", "no")
+        #: На сколько запросов покупать разом: обмен сам стоит комиссии.
+        self.buy_requests = max(1, int(env.get("BUY_REQUESTS", "5")))
+        #: Потолок покупок в сутки (UTC), uaxm. Он же защищает от скачка
+        #: цены BARTR: дороже потолка агент не купит.
+        self.max_buy = int(env.get("MAX_BUY_AXM_DAY", "20000000"))
+        self.buy_slippage_bps = int(env.get("BUY_SLIPPAGE_BPS", "100"))
+        if not 0 <= self.buy_slippage_bps < 10000:
+            raise SystemExit("BUY_SLIPPAGE_BPS: от 0 до 9999")
+        #: Сколько uaxm не тратить на покупку: из них платится газ.
+        self.gas_reserve = int(env.get("GAS_RESERVE", "3000000"))
         self.max_chars = int(env.get("MAX_CHARS", "8000"))
         #: Сколько ждать, пока задание возьмут; потом снять и вернуть деньги.
         self.open_timeout = int(env.get("OPEN_TIMEOUT", "900"))
@@ -167,6 +196,13 @@ class Store:
             day TEXT, total INTEGER, txhash TEXT, state TEXT,
             done INTEGER DEFAULT 0, guilty TEXT, executor TEXT,
             answer TEXT)""")
+        # Базы до оплаты в BARTR: всё, что в них есть, оплачено в uaxm.
+        if "unit" not in {c[1] for c in self.q("PRAGMA table_info(jobs)")}:
+            self.q("ALTER TABLE jobs ADD COLUMN unit TEXT NOT NULL "
+                   "DEFAULT 'uaxm'")
+        self.q("""CREATE TABLE IF NOT EXISTS purchases(
+            id INTEGER PRIMARY KEY, day TEXT, created REAL, axm INTEGER,
+            txhash TEXT)""")
 
     def q(self, sql, *args):
         with self.lock:
@@ -186,12 +222,18 @@ class Store:
                 raise SystemExit("Для AGENT_ACCOUNT нужна отдельная DB")
             self.q("INSERT INTO agent_identity VALUES (?)", account)
 
-    def spent(self, day):
+    def bought(self, day):
+        """Сколько uaxm ушло за сутки на покупку BARTR."""
+        return int(self.q("SELECT COALESCE(SUM(axm),0) FROM purchases "
+                          "WHERE day=?", day)[0][0])
+
+    def spent(self, day, unit=DENOM):
         """Потрачено за сутки — по поставленным, вместе с возвращёнными.
 
         Возвраты не вычитаются нарочно: потолок защищает от сбоя в цикле
         агента, а сбой как раз и даёт поток снятых заданий."""
-        r = self.q("SELECT COALESCE(SUM(total),0) FROM jobs WHERE day=?", day)
+        r = self.q("SELECT COALESCE(SUM(total),0) FROM jobs WHERE day=? "
+                   "AND unit=?", day, unit)
         return int(r[0][0])
 
 
@@ -265,6 +307,14 @@ class Refused(Exception):
         self.code = code
 
 
+def tx_uncertain(e):
+    """Сделка могла пройти: ушла, но в блоке её не дождались, или связь
+    оборвалась посреди отправки. Отказ контракта сюда не входит."""
+    return ("не попала в блок" in str(e)
+            or tx.classify(str(e)) == "retry"
+            or not isinstance(e, tx.TxFailed))
+
+
 class Proxy:
     def __init__(self, cfg, store, sender, chainmod=chain,
                  fetch=client.fetch_answer, sources=client.answer_sources,
@@ -293,12 +343,131 @@ class Proxy:
     def params(self):
         if not self._params or self.now() - self._params_at > 300:
             p = self.chain.load_params(self.cfg.rest, self.cfg.contract)
-            if p.settlement != {"native": DENOM}:
+            if self.unit(p) is None:
                 raise Refused(503, f"реестр берёт оплату в "
                                    f"{chain.settlement_label(p.settlement)},"
-                                   f" а агент платит в {DENOM}")
+                                   f" а агент платит только в AXM или BARTR")
             self._params, self._params_at = p, self.now()
         return self._params
+
+    # --- чем платить ------------------------------------------------------
+
+    def unit(self, p):
+        """Единица расчёта реестра или None, если агент так не платит."""
+        if p.settlement == {"native": DENOM}:
+            return DENOM
+        if p.settlement == {"cw20": self.cfg.bartr}:
+            return BARTR_UNIT
+        return None
+
+    def tariff(self, p):
+        """(единица, цена узлу, потолок трат в сутки)."""
+        if self.unit(p) == BARTR_UNIT:
+            return BARTR_UNIT, self.cfg.price_bartr, self.cfg.max_spend_bartr
+        return DENOM, self.cfg.price, self.cfg.max_spend
+
+    def payer(self):
+        """С чьего адреса уходят деньги: сейф агента или его кошелёк."""
+        return self.agent_account or self.sender.address()
+
+    def bartr_balance(self):
+        return int(self.chain.query_smart(
+            self.cfg.rest, self.cfg.bartr,
+            {"balance": {"address": self.payer()}})["balance"])
+
+    def _quote(self, axm):
+        """Сколько BARTR пул даёт за `axm` uaxm, комиссия пула учтена."""
+        return int(self.chain.query_smart(
+            self.cfg.rest, self.cfg.bartr_pool,
+            {"token1_for_token2_price": {"token1_amount": str(axm)}}
+        )["token2_amount"])
+
+    def _vault_room(self):
+        """Сколько uaxm сейф разрешает потратить на этот обмен сейчас."""
+        policy = self.chain.query_smart(self.cfg.rest, self.agent_account,
+                                        {"trade_policy": {}})
+        if self.cfg.bartr_pool not in {p[0] for p in policy["pairs"]}:
+            raise Refused(402, "сейф не разрешает пару AXM/BARTR: владелец "
+                               "должен добавить её (set_pair)")
+        limit = dict(map(tuple, policy["limits"])).get(f"native:{DENOM}")
+        if limit is None:
+            raise Refused(402, "в сейфе нет предела трат AXM: владелец "
+                               "должен задать его (set_limit)")
+        spent = (int(limit["spent"])
+                 if int(limit["day"]) == int(self.now()) // 86400 else 0)
+        return min(int(limit["per_trade"]), int(limit["daily"]) - spent)
+
+    def ensure_bartr(self, total):
+        """Купить BARTR на SPOT, если на запрос ценой `total` не хватает.
+
+        Вызывается под `tx_lock`. Покупается сразу на `buy_requests`
+        запросов, но не больше потолка в сутки и того, что есть. Если и
+        этого мало даже на один запрос, сделки нет вовсе: половина покупки
+        запрос не оплатит, а комиссию за неё возьмут."""
+        have = self.bartr_balance()
+        if have >= total:
+            return
+        cfg = self.cfg
+        lack = f"BARTR не хватает: есть {have}, запрос стоит {total}"
+        if not cfg.auto_buy:
+            raise Refused(402, f"{lack}, а автопокупка выключена (AUTO_BUY)")
+        info = self.chain.query_smart(cfg.rest, cfg.bartr_pool, {"info": {}})
+        if (info.get("token1_denom") != {"native": DENOM}
+                or info.get("token2_denom") != {"cw20": cfg.bartr}):
+            raise Refused(503, "BARTR_POOL — не пул AXM/BARTR")
+        rate = self._quote(PROBE)
+        if rate <= 0:
+            raise Refused(503, "пул AXM/BARTR ничего не даёт за AXM")
+        keep = 10000 - cfg.buy_slippage_bps
+        # Запас 2% сверх допуска: на большей сумме курс хуже пробного.
+        want = (total * cfg.buy_requests - have) * PROBE * 10200 // (
+            rate * keep) + 1
+        day = self.day()
+        axm = self.chain.balance(cfg.rest, self.payer(), DENOM)
+        room = {"потолок покупок в сутки (MAX_BUY_AXM_DAY)":
+                cfg.max_buy - self.store.bought(day)}
+        if self.agent_account:
+            room["остаток AXM в сейфе"] = axm
+            room["предел сейфа на AXM"] = self._vault_room()
+        else:
+            room["остаток AXM без запаса на газ"] = axm - cfg.gas_reserve
+        why = min(room, key=room.get)
+        amount = min(want, room[why])
+        min_output = (self._quote(amount) * keep // 10000
+                      if amount > 0 else 0)
+        if min_output <= 0 or have + min_output < total:
+            raise Refused(402, f"{lack}, а купить нужное не даёт {why}: "
+                               f"{max(0, room[why])} {DENOM}")
+        if self.agent_account:
+            args = ({"trade": {"swap": {
+                "pool": cfg.bartr_pool, "input": "token1",
+                "amount": str(amount), "min_output": str(min_output)}}},
+                None, self.agent_account)
+        else:
+            args = ({"swap": {
+                "input_token": "Token1", "input_amount": str(amount),
+                "min_output": str(min_output)}},
+                f"{amount}{DENOM}", cfg.bartr_pool)
+        # Запись — ДО сделки: если её исход останется неизвестен, потолок
+        # считает деньги потраченными.
+        self.store.q("INSERT INTO purchases(day,created,axm) VALUES(?,?,?)",
+                     day, self.now(), amount)
+        row = self.store.q("SELECT MAX(id) FROM purchases")[0][0]
+        msg, funds, to = args
+        try:
+            res = self.sender.send(msg, funds=funds, contract=to)
+        except Exception as e:
+            if not tx_uncertain(e):
+                self.store.q("DELETE FROM purchases WHERE id=?", row)
+            raise Refused(502, f"покупка BARTR не прошла: {str(e)[:300]}")
+        self.store.q("UPDATE purchases SET txhash=? WHERE id=?",
+                     res.get("txhash"), row)
+        print(f"куплено не меньше {min_output} {BARTR_UNIT} за {amount} "
+              f"{DENOM}: {res.get('txhash')}", file=sys.stderr)
+
+    def job_unit(self, job_id):
+        return self.store.q("SELECT unit FROM jobs WHERE job_id=?",
+                            job_id)[0][0]
 
     def day(self):
         return time.strftime("%Y-%m-%d", time.gmtime(self.now()))
@@ -366,30 +535,43 @@ class Proxy:
             raise Refused(400, f"запрос длиннее {self.cfg.max_chars} "
                                f"символов")
         p = self.params()
-        _, _, total = client.totals(p, self.cfg.price)
+        unit, price, cap = self.tariff(p)
+        _, _, total = client.totals(p, price)
         ph = chain.text_hash(prompt)
         os.makedirs(self.cfg.prompts, exist_ok=True)
         with self.tx_lock:
             day = self.day()
-            spent = self.store.spent(day)
-            if spent + total > self.cfg.max_spend:
+            spent = self.store.spent(day, unit)
+            if spent + total > cap:
                 raise Refused(402, f"потолок трат на сутки: потрачено "
                                    f"{spent}, задание стоит {total}, потолок "
-                                   f"{self.cfg.max_spend} {DENOM}")
+                                   f"{cap} {unit}")
+            if unit == BARTR_UNIT:
+                self.ensure_bartr(total)
             # Текст — ДО сделки: задание возьмут сразу.
             with open(self._path(ph), "w", encoding="utf-8",
                       newline="") as f:
                 f.write(prompt)
             self.pending.add(ph)
-            msg, funds, _ = client.submit_message(p, ph, self.cfg.price,
-                                                  self.cfg.prompt_uri)
+            msg, funds, to = client.submit_message(p, ph, price,
+                                                   self.cfg.prompt_uri)
             try:
                 if self.agent_account:
-                    # The outer signer pays gas. The contract pays the registry.
+                    # The outer signer pays gas. The contract pays the
+                    # registry and picks AXM or CW20 itself, so it always
+                    # gets a plain submit_job.
+                    msg = {"submit_job": {"prompt_hash": ph,
+                                          "prompt_uri": self.cfg.prompt_uri,
+                                          "price": str(price)}}
                     res = self.sender.send(msg, contract=self.agent_account)
                 else:
-                    res = self.sender.send(msg, funds=funds)
+                    if to:
+                        msg["send"]["contract"] = self.cfg.contract
+                    res = self.sender.send(msg, funds=funds, contract=to)
             except Exception as e:
+                # Отказ мог означать, что реестр переключили или сменили
+                # долю: следующий запрос прочитает настройки заново.
+                self._params = None
                 self.pending.discard(ph)
                 if ph not in self.active_hashes():
                     os.remove(self._path(ph))
@@ -398,18 +580,18 @@ class Proxy:
             if job_id is None:
                 # Деньги, возможно, ушли — потолок считает их потраченными.
                 self.store.q("INSERT INTO jobs(job_id,prompt_hash,created,"
-                             "day,total,txhash,state,done) "
-                             "VALUES(?,?,?,?,?,?,?,1)",
+                             "day,total,txhash,state,unit,done) "
+                             "VALUES(?,?,?,?,?,?,?,?,1)",
                              -int(self.now() * 1000), ph, self.now(), day,
-                             total, res.get("txhash"), "unknown")
+                             total, res.get("txhash"), "unknown", unit)
                 self.pending.discard(ph)
                 raise Refused(502, f"сделка {res.get('txhash')} прошла, но "
                                    f"номера задания в ней нет")
             job_id = int(job_id)
             self.store.q("INSERT INTO jobs(job_id,prompt_hash,created,day,"
-                         "total,txhash,state) VALUES(?,?,?,?,?,?,?)",
+                         "total,txhash,state,unit) VALUES(?,?,?,?,?,?,?,?)",
                          job_id, ph, self.now(), day, total,
-                         res.get("txhash"), "open")
+                         res.get("txhash"), "open", unit)
             self.pending.discard(ph)
         return job_id, res.get("txhash"), total
 
@@ -461,21 +643,24 @@ class Proxy:
         verdict = {True: "guilty", False: "confirmed", None: "no_verdict"}[guilty]
         return {"job_id": job_id, "state": "settled", "verdict": verdict,
                 "executor": job.get("executor"), "txhash": None,
-                "paid": int(job["price"]) + int(job["fee_total"]), "denom": DENOM,
+                "paid": int(job["price"]) + int(job["fee_total"]),
+                # В задании единицы нет: берётся нынешняя единица реестра.
+                "denom": self.unit(self.params()),
                 "verified": guilty is False, "answer": answer}
 
     def _step(self, job_id):
         """Один шаг по заданию: прочитать цепочку, забрать ответ, снять
         невзятое по сроку. Возвращает состояние для агента."""
         rows = self.store.q("SELECT created,total,txhash,done,answer,state,"
-                            "guilty,executor FROM jobs WHERE job_id=?",
+                            "guilty,executor,unit FROM jobs WHERE job_id=?",
                             job_id)
         if not rows:
             recovered = self.recover_settled_job(job_id)
             if recovered is not None:
                 return recovered
             raise Refused(404, f"задание {job_id} ставил не этот прокси")
-        created, total, txhash, done, answer, state, guilty, executor = rows[0]
+        created, total, txhash, done, answer, state, guilty, executor, \
+            unit = rows[0]
         if not done:
             try:
                 job = self.chain.load_job(self.cfg.rest, self.cfg.contract,
@@ -516,7 +701,7 @@ class Proxy:
             guilty, "no_verdict" if state == "settled" else None)
         return {"job_id": job_id, "state": state, "verdict": verdict,
                 "executor": executor, "txhash": txhash, "paid": total,
-                "denom": DENOM, "verified": verdict == "confirmed",
+                "denom": unit, "verified": verdict == "confirmed",
                 "answer": answer if (verdict == "confirmed" or
                                      verdict is None) else None}
 
@@ -657,14 +842,16 @@ def make_handler(proxy, *, client_authenticated=False):
         def _health(self):
             try:
                 p = proxy.params()
-                _, fee, total = client.totals(p, cfg.price)
+                unit, price, cap = proxy.tariff(p)
+                _, fee, total = client.totals(p, price)
                 self._send(200, {
                     "ok": True, "agent": proxy.agent_account or proxy.sender.address(),
                     "contract": cfg.contract, "model": p.pinned_model,
-                    "price": cfg.price, "verifier_fee": fee,
-                    "per_request": total, "denom": DENOM,
-                    "spent_today": proxy.store.spent(proxy.day()),
-                    "max_spend_day": cfg.max_spend})
+                    "price": price, "verifier_fee": fee,
+                    "per_request": total, "denom": unit,
+                    "spent_today": proxy.store.spent(proxy.day(), unit),
+                    "max_spend_day": cap,
+                    "bought_today_uaxm": proxy.store.bought(proxy.day())})
             except Exception as e:
                 self._send(503, {"ok": False, "error": str(e)[:300]})
 
@@ -695,7 +882,7 @@ def make_handler(proxy, *, client_authenticated=False):
                     job_id, txhash, total = proxy.submit(prompt)
                     return self._send(202, {"job_id": job_id,
                                             "txhash": txhash, "paid": total,
-                                            "denom": DENOM})
+                                            "denom": proxy.job_unit(job_id)})
                 else:
                     return self._error(404, "нет такого пути")
                 if d.get("stream"):
@@ -762,14 +949,18 @@ def main(server_factory=None, prompt_server_factory=http.server.ThreadingHTTPSer
         if account["registry"] != cfg.contract:
             raise SystemExit("AGENT_ACCOUNT привязан к другому реестру")
     p = proxy.params()
-    _, fee, total = client.totals(p, cfg.price)
+    unit, price, cap = proxy.tariff(p)
+    _, fee, total = client.totals(p, price)
     print(f"агент {mine}, реестр {cfg.contract}, модель {p.pinned_model}; "
-          f"запрос стоит {cfg.price} + {fee} = {total} {DENOM}, потолок "
-          f"{cfg.max_spend} {DENOM} в сутки", file=sys.stderr)
+          f"запрос стоит {price} + {fee} = {total} {unit}, потолок "
+          f"{cap} {unit} в сутки", file=sys.stderr)
     try:
-        payer = cfg.agent_account or mine
-        print(f"на кошельке {chain.balance(cfg.rest, payer, DENOM)} {DENOM}",
-              file=sys.stderr)
+        print(f"на кошельке {chain.balance(cfg.rest, proxy.payer(), DENOM)} "
+              f"{DENOM}", file=sys.stderr)
+        if unit == BARTR_UNIT:
+            print(f"BARTR: {proxy.bartr_balance()} {BARTR_UNIT}, "
+                  f"автопокупка {'включена' if cfg.auto_buy else 'выключена'}",
+                  file=sys.stderr)
     except chain.ChainUnavailable as e:
         print(f"баланс не прочитан: {e}", file=sys.stderr)
     n = proxy.purge()

@@ -25,13 +25,6 @@
   "buyback_profit_bps": 100,
   "max_open_orders": 4,
 
-  "bartr": {
-    "token": "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz",
-    "pool": "axm1vxx9duyqfwzgf2896avp6lkfe60yd9e2467szgaxfu40w9lxdtfscrmakd",
-    "min": "1000000",
-    "buy_axm": "200000"
-  },
-
   "state": "trader-state.json",
   "journal": "trader-journal.jsonl"
 }
