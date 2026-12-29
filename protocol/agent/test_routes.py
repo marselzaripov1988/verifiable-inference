@@ -390,6 +390,34 @@ class Bot(unittest.TestCase):
             bot.step()
             self.assertEqual(len([m for m in w.sent if "withdraw" in m]), 4)
 
+    def test_gas_topup_from_other_vault(self):
+        with tempfile.TemporaryDirectory() as d:
+            to = []
+            w = FakeWallet()
+            real = w.send
+            w.send = lambda msg, contract=None: to.append((contract, msg)) or real(msg, contract)
+            cfg = self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                           gas_topup_axm=20, gas_topup_from="axm1trader")
+            bot = arb_bot.ArbBot(cfg, lcd=FakeLcd(snap_triangle(), balance=3_000_000),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual([c for c, m in to if "withdraw" in m], ["axm1trader"])
+            self.assertEqual({c for c, m in to if "trade" in m} - {cfg["account"]}, set())
+
+    def test_failed_topup_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(RuntimeError("owner required"))
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False, wallet_address="axm1gas",
+                                          gas_topup_axm=20),
+                                 lcd=FakeLcd(snap_triangle(), balance=3_000_000),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            said = []
+            bot.notify = said.append
+            bot.check_gas(86400 * 3)
+            self.assertEqual(len(said), 1)
+            self.assertIn("Автопополнение не прошло", said[0])
+
     def test_topup_on_insufficient_funds(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet()

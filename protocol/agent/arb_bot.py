@@ -116,8 +116,11 @@ DEFAULTS = {
     # Автопополнение газа из сейфа: на кошельке меньше gas_topup_below AXM —
     # бот снимает из сейфа gas_topup_axm AXM ({"withdraw"} от владельца),
     # не больше gas_topup_day_max AXM за 24 ч. 0 — выключено. Работает,
-    # только если ключ бота — ключ владельца сейфа.
+    # только если ключ бота — ключ владельца сейфа. gas_topup_from — другой
+    # сейф того же ключа, из которого брать газ: так основной сейф может
+    # принадлежать кошельку вне сервера, а бот торгует рабочим ключом.
     "gas_topup_axm": 0,
+    "gas_topup_from": None,
     "gas_topup_below": 5,
     "gas_topup_day_max": 60,
     "wallet_address": None,
@@ -601,7 +604,8 @@ class ArbBot:
         self.notify(text)
 
     def topup_gas(self, axm, now):
-        """Снять газ из сейфа на кошелёк владельца. True — снято."""
+        """Снять газ из сейфа (gas_topup_from или торгового) на кошелёк
+        его владельца. True — снято."""
         amount = int(float(self.cfg["gas_topup_axm"]) * 1e6)
         if amount <= 0 or axm >= float(self.cfg["gas_topup_below"]):
             return False
@@ -614,10 +618,12 @@ class ArbBot:
             return False
         try:
             res = self.wallet.send({"withdraw": {"amount": str(amount)}},
-                                   contract=self.cfg["account"])
+                                   contract=self.cfg.get("gas_topup_from")
+                                   or self.cfg["account"])
         except Exception as e:          # noqa: BLE001
             self.journal("warn", text=f"автопополнение газа не прошло: {e}"[:300],
                          gas_axm=axm)
+            self.warn_gas(axm, now, " Автопополнение не прошло.")
             return False
         self.topups.append([int(now), amount])
         self.journal("topup", amount=amount, gas_axm=axm,
