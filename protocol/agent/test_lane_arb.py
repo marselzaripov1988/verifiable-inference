@@ -203,6 +203,41 @@ class Mempool(Base):
         self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["mempool", "lane"])
         self.assertEqual(b.day["sent"], 1)
 
+    def late(self, after, **cfg):
+        """Во время паузы в мемпуле становится `after`."""
+        self.node.txs = [TRIGGER]
+        order = []
+        put, cast = self.lane.put, self.wallet._broadcast
+        self.lane.put = lambda *a: (order.append("lane"), put(*a))[1]
+        self.wallet._broadcast = lambda x: (order.append("mempool"), cast(x))
+        b = self.bot(send_to=["lane", "mempool"], mempool_delay=0.3,
+                     min_profit="50000000", **cfg)
+        with mock.patch.object(la.time, "sleep",
+                               lambda s: setattr(self.node, "txs", after)):
+            b.step()
+        return b, order
+
+    def test_pause_before_the_mempool(self):
+        b, order = self.late([TRIGGER])
+        self.assertEqual(order, ["lane", "mempool"])
+        self.assertIs(self.kinds(b, "sent")[0]["late_pays"], True)
+
+    def test_rival_during_the_pause(self):
+        b, order = self.late([TRIGGER, RIVAL])
+        self.assertEqual(order, ["lane", "mempool"])
+        self.assertIs(self.kinds(b, "sent")[0]["late_pays"], False)
+
+    def test_rival_during_the_pause_with_recheck(self):
+        b, order = self.late([TRIGGER, RIVAL], mempool_recheck=True)
+        self.assertEqual(order, ["lane"])
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["lane"])
+        self.assertEqual(len(next(iter(b.day["open"].values()))), 3)
+
+    def test_swap_is_in_a_block_after_the_pause(self):
+        b, order = self.late([], mempool_recheck=True)
+        self.assertEqual(order, ["lane", "mempool"])
+        self.assertIsNone(self.kinds(b, "sent")[0]["late_pays"])
+
     def test_not_behind_a_rival(self):
         b = self.bot(send_to=["lane", "mempool"], min_profit="50000000")
         self.node.txs = [TRIGGER, RIVAL]
@@ -390,6 +425,16 @@ class Outcomes(Base):
             self.again(b, 41)
         self.assertEqual(len(self.lane.got), 3)
         self.assertEqual(self.kinds(b, "skip"), [])
+
+    def test_not_behind_the_copies_of_the_rival(self):
+        sender = mem.tx_calls(TRIGGER)[0][0]
+        self.node.txs = [TRIGGER]
+        b = self.bot(skip_senders=[sender])
+        b.step()
+        self.assertEqual(self.lane.got, [])
+        self.assertEqual(self.kinds(b, "sent"), [])
+        self.bot(skip_senders=[]).step()
+        self.assertEqual(len(self.lane.got), 1)
 
     def test_low_profit_goes_to_the_node_only(self):
         self.node.txs = [TRIGGER]

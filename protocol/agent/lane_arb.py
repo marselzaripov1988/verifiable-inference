@@ -32,6 +32,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -63,6 +64,15 @@ DEFAULTS = {
     # Порог прибыли для узлов валидаторов, uaxm. Круг, не попавший в их блок,
     # ничего не стоит, поэтому порог может быть ниже. Пусто — min_profit.
     "lane_min_profit": "",
+    # Пауза перед отправкой в общий мемпул, с. Без неё наш круг порой доходит
+    # до сборщика блока раньше самого обмена и откатывается (29.12, 2 из 4).
+    "mempool_delay": 0,
+    # После паузы пересчитать круг за всем, что пришло следом. Не окупается —
+    # true: не отправлять, false: отправить и записать late_pays в журнал.
+    "mempool_recheck": False,
+    # За чьими сделками не вставать. Соперник шлёт по 20 копий одного круга,
+    # проходит одна: круг за остальными откатится (29.12, 2 из 4).
+    "skip_senders": ["axm1ngm4eajdmvadywz6sewqvccr62m6p47whrv0xx"],
     "lane_blocks": 2,              # на сколько блоков вперёд годен круг
     # Предел газа круга. Замер 23–24.12: 3 шага съедают 1,4–1,81 млн.
     "gas_limit_base": 300000,
@@ -287,8 +297,9 @@ class LaneBot(mem.Watcher):
         end = {p: snap[p] for p in self.pools}
         best = None
         for h, s, touched in after:
-            if any(c[0] == own for c in self.known[h]):
-                continue                   # за своей же сделкой не встаём
+            if any(c[0] == own or c[0] in self.cfg["skip_senders"]
+                   for c in self.known[h]):
+                continue                   # за своей сделкой и за соперником
             o = mem.find({p: s[p] for p in self.pools}, self.fees, touched, cfg)
             if o and (best is None or o.net > best[1].net):
                 best = (h, o)
@@ -305,6 +316,24 @@ class LaneBot(mem.Watcher):
         route = mem.routes.requote(o.route, snap, mem.share(self.fees))
         return route is not None and \
             mem.routes.at_size(route, o.amount, o.gas).net >= int(self.cfg["min_profit"])
+
+    def late_pays(self, trigger, o):
+        """Окупится ли круг за всем, что стоит в мемпуле сейчас. None — уже
+        не узнать: обмен ушёл в блок или узел не ответил."""
+        try:
+            raws = self.node.mempool()
+        except mem.NodeError:
+            return None
+        hashes = [mem.tx_hash(x) for x in raws]
+        if trigger not in hashes:
+            return None
+        snap = self.snap
+        for h, raw in zip(hashes, raws):
+            self.seen.setdefault(h, self.clock())
+            if h not in self.known:
+                self.known[h] = mem.tx_calls(raw)
+            snap, _ = mem.apply_calls(snap, self.fees, self.known[h])
+        return self.still_pays(o, {p: snap[p] for p in self.pools})
 
     def offer(self, trigger, o, busy, pays_last):
         info = {"trigger": trigger, "height": self.height,
@@ -349,8 +378,18 @@ class LaneBot(mem.Watcher):
             routes[mem.tx_hash(raw)] = key
             self._save()
             sent, errors = [], []
-            # Сначала общая сеть: там место решает время прихода.
-            for way in sorted(ways, key=lambda x: x == "lane"):
+            # Сначала общая сеть: там место решает время прихода. С паузой
+            # наоборот: узлы получают круг, пока мы ждём.
+            delay = float(self.cfg["mempool_delay"])
+            for way in sorted(ways, key=lambda x: (x == "lane") != (delay > 0)):
+                if way == "mempool" and delay > 0:
+                    time.sleep(delay)
+                    info["late_pays"] = self.late_pays(trigger, o)
+                    if info["late_pays"] is False and self.cfg["mempool_recheck"]:
+                        errors.append("mempool: за паузу круг перехватили")
+                        self.day["open"][mem.tx_hash(raw)][2:] = [until]
+                        self._save()
+                        continue
                 try:
                     if way == "lane":
                         self.lane.put(trigger, raw, until)
