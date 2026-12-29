@@ -372,9 +372,11 @@ class Wallet:
             return [(MSG_SEND, send_msg(self.address(), recipient,
                                         [(denom, n)]))]
         # Газ считается на переводе одной единицы: сумма на него не влияет.
-        gas = max(int(self._gas_used(self._sign(
-            messages(1), seq, 0, 0, simulate=True)) * self.gas_adjustment),
-            50000)
+        # Запас и сверху: перевод в блоке съедает заметно больше симуляции
+        # (64158 против 49232), и 30 % не хватало.
+        used = self._gas_used(self._sign(messages(1), seq, 0, 0,
+                                         simulate=True))
+        gas = max(int(used * self.gas_adjustment), used + 40000, 100000)
         if most and not token:
             fee = math.ceil(Decimal(gas) * self.price)
             code, d = self.http(
