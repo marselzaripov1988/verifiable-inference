@@ -6,16 +6,21 @@
 остальное подписывает скрипт. В конце всё возвращается на `BACK`.
 
     python3 proverka.py key      завести кошелёк, показать адрес
+    python3 proverka.py vse      дождаться денег, setup, дождаться запуска
+                                 карт, finish. Через сутки finish в любом
+                                 случае
     python3 proverka.py setup    создать и включить агентов, пополнить
     python3 proverka.py status   что сейчас в сети
     python3 proverka.py finish   выключить, вернуть деньги
 
 Каждый шаг сначала смотрит в сеть, поэтому повторный запуск продолжает с
-места остановки. Переводы монет записываются до отправки: если исход
-неизвестен, повтор ждёт ту же сделку, а не шлёт вторую.
+места остановки. Перевод монет подписывается один раз и записывается до
+отправки: после обрыва уходит та же самая сделка, а не вторая.
+`finish` успешен, только если в сети у агентов ничего не осталось.
 Запускать от root. Настройки сервиса берутся из /etc/vi-agent-host.env.
 """
 
+import fcntl
 import json
 import os
 import secrets
@@ -43,7 +48,13 @@ PAIRS_FROM = "axm1umz4g0zaq4atx64ufp27c33fchn5dkja48sp4jymxusq3jmga0tspcy7tg"
 POOLS = ["axm1gy4hevyszv5mggqzg44k2er8yed6dvm3k8kz8sd4u4npcl2segxstw5ge6",
          "axm1l6j9z82fvpn0mzkztmjz0zu78kj9nuh68vdd6czs8tq00ngltnxqenlqfg"]
 AXM = 1_000_000
-DEPOSIT, BALANCE, MAX_RENT = 10 * AXM, 480 * AXM, 500 * AXM
+DEPOSIT, BALANCE, MAX_RENT = 10 * AXM, 500 * AXM, 500 * AXM
+#: Запас на комиссии и на кошелёк node2.
+SPARE = 25 * AXM
+#: Меньше этого в кошельке считаем пустым: возврат стоил бы дороже.
+DUST = AXM // 2
+BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+DAY = 86400
 LIMIT = {"per_trade": str(5 * AXM), "daily": str(20 * AXM)}
 
 
@@ -76,7 +87,8 @@ def key_file():
     return path
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, soft=()):
+    """Ответ сервиса. 404 и коды из `soft` — None."""
     r = urllib.request.Request(
         API + path, None if body is None else json.dumps(body).encode(),
         {"Authorization": f"Bearer {env()['API_TOKEN']}"}, method=method)
@@ -85,6 +97,8 @@ def api(method, path, body=None):
                 urllib.request.ProxyHandler({})).open(r, timeout=60) as x:
             return json.load(x)
     except urllib.error.HTTPError as e:
+        if e.code == 404 or e.code in soft:
+            return None
         raise SystemExit(f"сервис: {e.code} {e.read().decode()}")
 
 
@@ -96,45 +110,69 @@ def axm(address):
     return chain.balance(REST, address, "uaxm")
 
 
+def cw20(token, address):
+    return int(smart(token, {"balance": {"address": address}})["balance"])
+
+
 def transfer(w, name, to, amount, most=False):
-    """Один перевод на имя. Хеш записан до отправки."""
-    st = state()
-    p = st.get(name)
-    if p is None:
-        for attempt in range(5):
-            raw, txhash, seq, n = w.prepare_transfer(
-                to, amount, most=most)
-            p = st[name] = {"txhash": txhash, "seq": seq, "to": to,
-                            "amount": n}
+    """Один перевод на имя, сколько бы раз скрипт ни запускали."""
+    refused = 0
+    until = time.time() + 600
+    while True:
+        st = state()
+        p = st.get(name)
+        if p is None:
+            raw, txhash, seq, n = w.prepare_transfer(to, amount, most=most)
+            if raw is None:
+                return
+            st[name] = {"raw": raw.hex(), "txhash": txhash, "seq": seq,
+                        "to": to, "amount": n, "at": time.time()}
             state(st)
             try:
                 w._broadcast(raw)
-                break
             except tx.TxFailed as e:
-                # `code=` — сеть сделку не приняла, её точно не будет.
-                # Обычная причина: LCD ещё показывает прежний номер счёта.
-                if not str(e).startswith("code=") or "already" in str(e):
+                # `code=` на первую отправку: сеть сделку не приняла, и её
+                # не будет. Обычно LCD ещё показывал прежний номер счёта.
+                if str(e).startswith("code=") and "already" not in str(e):
+                    refused += 1
+                    if refused == 5:
+                        raise
+                    del st[name]
+                    state(st)
+                else:
                     print(f"{name}: {e}")
-                    break
-                del st[name]
-                state(st)
-                if attempt == 4:
-                    raise
-                time.sleep(6)
-    if p.get("done"):
-        return
-    for _ in range(100):
+            time.sleep(6)
+            continue
+        if p.get("done"):
+            return
+        # Сначала номер счёта, потом поиск: наоборот сделка могла бы пройти
+        # между чтениями и показаться пропавшей.
+        _, seq = w.account()
         r = w.find_tx(p["txhash"])
-        if r is not None:
-            if int(r.get("code") or 0):
-                raise SystemExit(f"{name}: перевод отвергнут: {r['raw_log']}")
+        if r is not None and not int(r.get("code") or 0):
             p["done"] = True
             state(st)
             print(f"{name}: {p['amount'] / AXM:g} AXM → {to}, {p['txhash']}")
             return
-        time.sleep(3)
-    raise SystemExit(f"{name}: исход перевода {p['txhash']} неизвестен, "
-                     "повторите команду позже")
+        age = time.time() - p["at"]
+        if r is not None or (seq > p["seq"] and age > 180):
+            # Отвергнута в блоке или её номер занят другой: не пройдёт.
+            print(f"{name}: {p['txhash']} не прошла, собираю заново")
+            refused += 1
+            if refused == 5:
+                raise SystemExit(f"{name}: перевод не проходит")
+            del st[name]
+            state(st)
+            continue
+        if seq <= p["seq"] and age > 30:
+            try:
+                w._broadcast(bytes.fromhex(p["raw"]))
+            except tx.TxFailed as e:
+                print(f"{name}: {e}")
+        if time.time() > until:
+            raise SystemExit(f"{name}: исход {p['txhash']} неизвестен, "
+                             "повторите команду позже")
+        time.sleep(6)
 
 
 def vaults(w):
@@ -146,10 +184,11 @@ def setup(w):
     have = axm(w.address())
     print(f"на проверочном кошельке {have / AXM:g} AXM")
     st = state()
-    need = 2 * (DEPOSIT + BALANCE) + 20 * AXM
-    if not vaults(w) and have < need:
-        raise SystemExit(f"нужно {need / AXM:g} AXM на {w.address()}")
-    if st.get("vaults") is None:
+    if st.get("finishing"):
+        raise SystemExit("проверка уже завершается: запустите finish")
+    if not st.get("vaults") and not vaults(w) and have < NEED:
+        raise SystemExit(f"нужно {NEED / AXM:g} AXM на {w.address()}")
+    if not st.get("vaults"):
         while len(vaults(w)) < 2:
             n = len(vaults(w))
             w.send({"create_account": {"daily_limit": str(AXM)}},
@@ -161,7 +200,7 @@ def setup(w):
             else:
                 raise SystemExit("агент создан, но в сети его ещё не видно: "
                                  "повторите команду")
-        st["vaults"] = vaults(w)
+        st["vaults"] = vaults(w)[:2]
         state(st)
     pairs = dict(map(tuple, smart(PAIRS_FROM, {"trade_policy": {}})["pairs"]))
     for i, (v, pool) in enumerate(zip(st["vaults"], POOLS), 1):
@@ -182,7 +221,7 @@ def setup(w):
             address = a["runtime"]
         else:
             address = rt["address"]
-        if api("GET", f"/v1/agents/{v}")["runtime"] != address:
+        if (api("GET", f"/v1/agents/{v}") or {}).get("runtime") != address:
             raise SystemExit(f"{v}: разрешение выдано не ключу сервиса")
         transfer(w, f"баланс агента {i}", address, BALANCE)
     if axm(NODE2) < 5 * AXM:
@@ -192,51 +231,150 @@ def setup(w):
 
 def status(w):
     print(f"проверочный кошелёк {w.address()}: {axm(w.address()) / AXM:g} AXM")
-    for v in state().get("vaults") or []:
-        a = api("GET", f"/v1/agents/{v}")
-        print(json.dumps(a, ensure_ascii=False))
+    for v in vaults(w):
+        print(json.dumps(api("GET", f"/v1/agents/{v}"), ensure_ascii=False))
         print(f"  в сейфе {axm(v) / AXM:g} AXM")
+
+
+def orders_of(v, contract):
+    """Открытые заявки сейфа, постранично."""
+    out, after = [], None
+    while True:
+        q = {"limit": 30, **({} if after is None else {"start_after": after})}
+        page = smart(contract, {"orders": q})
+        out += [i for i, o in page if o["owner"] == v]
+        if len(page) < 30:
+            return out
+        after = page[-1][0]
+
+
+def empty_vault(w, v):
+    """Снять заявки и забрать из сейфа всё. Возвращает список токенов."""
+    tokens = set()
+    for pool, p in smart(v, {"trade_policy": {}})["pairs"]:
+        for oid in orders_of(v, p["orders"]):
+            w.send({"trade": {"cancel_order": {"pool": pool, "id": oid}}},
+                   contract=v)
+        tokens |= {t["cw20"] for t in (p["token1"], p["token2"])
+                   if "cw20" in t}
+    for t in sorted(tokens):
+        n = cw20(t, v)
+        if n:
+            w.send({"withdraw_cw20": {"token": t, "amount": str(n)}},
+                   contract=v)
+    n = axm(v)
+    if n:
+        w.send({"withdraw": {"amount": str(n)}}, contract=v)
+    return tokens
+
+
+def refund(v):
+    """Вернуть баланс агента. True — в сети на нём уже ничего нет."""
+    a = api("GET", f"/v1/agents/{v}")
+    if a is None:                                # ключ ещё не выдавался
+        return True
+    if any(x["state"] == "pending" for x in a["refunds"] + a["launches"]):
+        return False
+    # Сервис обновляет остаток раз в полминуты, поэтому смотрим в сеть.
+    if axm(a["runtime"]) < DUST:
+        return True
+    # 409 — ещё горят карты, 503 — сеть не ответила: повторим позже.
+    api("POST", f"/v1/agents/{v}/withdraw", soft=(409, 503))
+    return False
 
 
 def finish(w):
     st = state()
-    for v in st["vaults"]:
+    st["finishing"] = True
+    state(st)
+    mine = vaults(w)                             # из сети, а не из записи
+    for v in mine:
         if smart(v, {"account": {}})["runtime"] is not None:
             w.send({"revoke_runtime": {}}, contract=v)
-        a = api("GET", f"/v1/agents/{v}")
-        if int(a["balance"]["uaxm"]) or int(a["balance"]["ubartr"]):
-            api("POST", f"/v1/agents/{v}/withdraw")
-        n = axm(v)
+    until = time.time() + 3 * 3600
+    while not all([refund(v) for v in mine]):
+        if time.time() > until:
+            raise SystemExit("возврат ещё идёт, повторите команду позже")
+        time.sleep(20)
+    tokens = {BARTR}
+    for v in mine:
+        tokens |= empty_vault(w, v)
+    for t in sorted(tokens):
+        n = cw20(t, w.address())
         if n:
-            w.send({"withdraw": {"amount": str(n)}}, contract=v)
-    for _ in range(60):
-        left = [api("GET", f"/v1/agents/{v}") for v in st["vaults"]]
-        if not any(x["state"] == "pending" for a in left
-                   for x in a["refunds"] + a["launches"]):
+            w.send({"transfer": {"recipient": BACK, "amount": str(n)}},
+                   contract=t)
+    # Незаконченный возврат доводится до конца, новый — под новым номером.
+    for _ in range(5):
+        n = state().get("returns", 0)
+        if n:
+            transfer(w, f"возврат {n}", BACK, 10 ** 15, most=True)
+        time.sleep(10)                           # LCD мог отстать от блока
+        if axm(w.address()) < DUST:
             break
-        time.sleep(10)
-    else:
-        raise SystemExit("возврат ещё идёт, повторите команду позже")
-    token = smart(chain_bartr(), {"balance": {"address": w.address()}})
-    if int(token["balance"]):
-        w.send({"transfer": {"recipient": BACK, "amount": token["balance"]}},
-               contract=chain_bartr())
-    transfer(w, "возврат", BACK, 10 ** 15, most=True)
-    status(w)
+        state({**state(), "returns": n + 1})
+    left = {}
+    for v in mine:
+        a = api("GET", f"/v1/agents/{v}")
+        left[v] = axm(v)
+        if a:
+            left[a["runtime"]] = axm(a["runtime"])
+    left[w.address()] = axm(w.address())
+    left = {k: n for k, n in left.items() if n >= DUST}
+    if left:
+        raise SystemExit(f"вернулось не всё, повторите finish: {left}")
+    print("ГОТОВО: всё, что осталось, возвращено на " + BACK)
 
 
-def chain_bartr():
-    return "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+def launched(v):
+    """Карты для агента включались, выключились, и доля посчитана."""
+    return any(x["ok"] and x["ended_at"] and x["state"] != "pending"
+               for x in api("GET", f"/v1/agents/{v}")["launches"])
+
+
+def vse(w):
+    """Всё от перевода до возврата. После обрыва продолжает с места."""
+    st = state()
+    if not st.get("finishing"):
+        while not vaults(w) and axm(w.address()) < NEED:
+            print(f"жду {NEED / AXM:g} AXM на {w.address()}", flush=True)
+            time.sleep(60)
+        if not st.get("began"):
+            state({**state(), "began": time.time()})
+        setup(w)
+        print("агенты включены, жду запуска карт", flush=True)
+        while time.time() < state()["began"] + DAY:
+            try:
+                if all(launched(v) for v in state()["vaults"]):
+                    print("запуск прошёл и посчитан")
+                    break
+            except OSError as e:                 # сервис перезапускают
+                print(f"сервис не ответил: {e}")
+            time.sleep(60)
+        else:
+            print("за сутки запуска не было, возвращаю деньги")
+    finish(w)
+
+
+NEED = 2 * (DEPOSIT + BALANCE) + SPARE
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     w = wallet.Wallet("", sign.load_key(key_file()), rest=REST,
                       chain_id="axiome-3", gas_prices="1.5uaxm", wait=300)
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "key":
         print(w.address())
-    elif cmd in ("setup", "status", "finish"):
-        {"setup": setup, "status": status, "finish": finish}[cmd](w)
+    elif cmd == "status":
+        status(w)
+    elif cmd in ("setup", "finish", "vse"):
+        lock = open(os.path.join(HOME, "lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("проверка уже идёт в другом окне")
+        {"setup": setup, "finish": finish, "vse": vse}[cmd](w)
     else:
         raise SystemExit(__doc__)
 
