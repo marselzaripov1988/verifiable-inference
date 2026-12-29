@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import budilnik
@@ -203,6 +204,23 @@ class Tick(unittest.TestCase):
                           rec["usd"]), (T0, T0 + 1800, order, 0.45))
         with open(copy) as f:
             self.assertEqual(json.load(f), {"launches": [rec]})
+
+
+class Bill(unittest.TestCase):
+    def test_download_is_in_the_bill(self):
+        """Счёт vast.ai за 29.12.2026: карты 0,082 + 0,080, диски 0,008 +
+        0,013, скачивание 0,378 + 0,566 — всего 1,127 $."""
+        price = {1: {"gpu": 0.4099, "disk": 0.0278, "download": 0.377},
+                 2: {"gpu": 0.4, "disk": 0.0444, "download": 0.5655}}
+        start = 1_798_000_000
+        with mock.patch.object(budilnik.vecher, "load_state", lambda: {
+                f"node{i}": {"instance": i, "price": p}
+                for i, p in price.items()}), \
+                mock.patch.object(budilnik.vecher, "show", lambda c, i: {
+                    "dph_total": 9, "start_date": start}):
+            st = {"up_at": start, "machines": budilnik.machines({})}
+        budilnik.finish(st, start + int(0.2 * 3600))
+        self.assertAlmostEqual(st["launches"][0]["usd"], 1.127, delta=0.02)
 
 
 if __name__ == "__main__":

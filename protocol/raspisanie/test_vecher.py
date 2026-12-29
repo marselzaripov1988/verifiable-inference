@@ -132,15 +132,106 @@ class Offers(unittest.TestCase):
               {"id": 2, "machine_id": 11, "dph_total": 0.40},
               {"id": 3, "machine_id": 12, "dph_total": 0.70}]
 
+    CONF = {"max_dph": 0.6, "disk": 60}
+
+    def test_download_price_counts(self):
+        # Настоящие цены: дешёвая карта с дорогим трафиком проигрывает.
+        cheap = {"id": 1, "machine_id": 1, "dph_total": 0.31,
+                 "dph_base": 0.3067, "storage_cost": 0.2,
+                 "inet_down_cost": 0.039}
+        far = {"id": 2, "machine_id": 2, "dph_total": 0.45,
+               "dph_base": 0.4486, "storage_cost": 0.2,
+               "inet_down_cost": 0.0026}
+        self.assertEqual(vecher.pick_offer([cheap, far], self.CONF, set(),
+                                           set())["id"], 2)
+
     def test_cheapest(self):
-        self.assertEqual(vecher.pick_offer(self.OFFERS, 0.6, set(), set())["id"], 1)
+        self.assertEqual(vecher.pick_offer(self.OFFERS, self.CONF, set(), set())["id"], 1)
 
     def test_skips_used_machine_and_tried_offer(self):
-        self.assertEqual(vecher.pick_offer(self.OFFERS, 0.6, {10}, set())["id"], 2)
-        self.assertEqual(vecher.pick_offer(self.OFFERS, 0.6, set(), {1})["id"], 2)
+        self.assertEqual(vecher.pick_offer(self.OFFERS, self.CONF, {10}, set())["id"], 2)
+        self.assertEqual(vecher.pick_offer(self.OFFERS, self.CONF, set(), {1})["id"], 2)
 
     def test_price_cap(self):
-        self.assertIsNone(vecher.pick_offer(self.OFFERS, 0.6, {10, 11}, set()))
+        self.assertIsNone(vecher.pick_offer(self.OFFERS, self.CONF, {10, 11}, set()))
+
+
+class FakeVast:
+    """vast.ai в памяти: `reply` — что ответить на create, `born` —
+    появилась ли при этом машина."""
+
+    def __init__(self, reply, born, stuck=False):
+        self.reply, self.born, self.stuck = reply, born, stuck
+        self.live, self.args = {7: {"id": 7, "label": "чужая"}}, None
+
+    def vast(self, conf, *a, timeout=120):
+        if a[:2] == ("destroy", "instance"):
+            if not self.stuck:
+                self.live.pop(a[2], None)
+            return 0, "ok"
+        if a[:2] == ("show", "instances"):
+            return 0, json.dumps(list(self.live.values())) + "\nDEPRECATED"
+        if a[:2] == ("show", "instance"):
+            return 0, json.dumps(self.live.get(a[2]))
+        if a[0] == "search":
+            return 0, json.dumps([{
+                "id": 1, "machine_id": 5, "dph_total": 0.4, "dph_base": 0.39,
+                "storage_cost": 0.2, "inet_down_cost": 0.026}])
+        self.args = a
+        if self.born:
+            self.live[55] = {"id": 55, "label": a[a.index("--label") + 1]}
+        return 0, self.reply
+
+
+class Rent(unittest.TestCase):
+    CONF = {"max_dph": 0.6, "disk": 60, "offer_query": "", "image": "i"}
+    REFUSED = json.dumps({"instance_api_key": "СЕКРЕТ", "new_contract": 55,
+                          "success": False})
+
+    def rent(self, fake):
+        log, told = [], []
+        with tempfile.TemporaryDirectory() as d, patch.multiple(
+                vecher, HOME=Path(d), vast=fake.vast,
+                log=lambda n, m: log.append(m),
+                notify=lambda c, t: told.append(t)), \
+                patch.object(vecher.time, "sleep"):
+            got = vecher.rent(self.CONF, "node1", set(), set())
+            return got, vecher.load_state(), "\n".join(log), told
+
+    def test_refusal_with_a_machine_is_destroyed(self):
+        fake = FakeVast(self.REFUSED, True)
+        got, st, log, told = self.rent(fake)
+        self.assertIsNone(got)
+        self.assertEqual((set(fake.live), st, told), ({7}, {}, []))
+        self.assertNotIn("СЕКРЕТ", log)
+        self.assertIn("--cancel-unavail", fake.args)
+
+    def test_machine_is_found_when_the_answer_is_lost(self):
+        fake = FakeVast("не JSON", True)
+        self.assertIsNone(self.rent(fake)[0])
+        self.assertEqual(set(fake.live), {7})
+
+    def test_admin_hears_about_a_machine_that_stays(self):
+        told = self.rent(FakeVast(self.REFUSED, True, stuck=True))[3]
+        self.assertEqual(len(told), 1)
+        self.assertIn("55", told[0])
+
+    def test_success_keeps_the_price(self):
+        fake = FakeVast('{"success": true, "new_contract": 55}', True)
+        got, st, _, _ = self.rent(fake)
+        self.assertEqual((got, set(fake.live)), (55, {7, 55}))
+        # Счёт за 29.12.2026: скачивание 14,5 ГБ по 0,026 — 0,378 $.
+        self.assertAlmostEqual(st["node1"]["price"]["download"], 0.377)
+        self.assertAlmostEqual(st["node1"]["price"]["disk"], 1 / 60)
+
+    def test_sweep_spares_known_and_foreign_machines(self):
+        fake = FakeVast("", False)
+        for i in (8, 9):
+            fake.live[i] = {"id": i, "label": "vi-node-node1-1"}
+        with patch.multiple(vecher, vast=fake.vast, log=lambda n, m: None,
+                            load_state=lambda: {"node1": {"instance": 8}}):
+            vecher.sweep({})
+        self.assertEqual(set(fake.live), {7, 8})
 
 
 class Unfinished(unittest.TestCase):

@@ -56,6 +56,15 @@ class Tick(unittest.TestCase):
         self.assertTrue(out[1][0].startswith("▶️ Поднялась chat (5)"))
         self.assertIn("Уничтожена chat (5), работала 2.0 ч, ≈$0.40", out[2][0])
 
+    def test_never_started_machine_is_reported(self):
+        # 28.12.2026: две машины висели 22 часа, и сторож о них молчал.
+        t0 = at("00:30")
+        a = inst(5, status="created")
+        out = self.run_ticks([(t0, []), (t0 + 300, [a]), (t0 + 2400, [a]),
+                              (t0 + 2700, [a]), (t0 + 25000, [a])])
+        idle = [[m for m in x if "не работает" in m] for x in out]
+        self.assertEqual([len(x) for x in idle], [0, 0, 1, 0, 1])
+
     def test_stopped(self):
         t0 = at("12:00")
         out = self.run_ticks([(t0, [inst(5, image="w")]),

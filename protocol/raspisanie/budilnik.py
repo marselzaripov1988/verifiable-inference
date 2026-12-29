@@ -183,8 +183,9 @@ def gate(s, on):
 
 
 def machines(conf):
-    """Поднятые машины: [{"dph", "start"}] — цена часа и начало аренды.
-    None, если vast.ai не ответил."""
+    """Поднятые машины: [{"dph", "start", "once"}] — цена часа карты с
+    диском, начало аренды и плата за скачивание. None, если vast.ai не
+    ответил."""
     out = []
     try:
         for rec in vecher.load_state().values():
@@ -193,7 +194,10 @@ def machines(conf):
             inst = vecher.show(conf, rec["instance"])
             if inst is None:
                 return None
-            out.append({"dph": float(inst["dph_total"]),
+            p = rec.get("price")
+            out.append({"dph": p["gpu"] + p["disk"] if p
+                        else float(inst["dph_total"]),
+                        "once": p["download"] if p else 0,
                         "start": float(inst["start_date"])})
     except Exception as e:  # noqa: BLE001 — цена не мешает узлам работать
         say(f"цена аренды не прочитана: {type(e).__name__}: {e}")
@@ -209,7 +213,8 @@ def finish(st, now):
     rec = {"up_at": st["up_at"], "ready_at": st.get("ready_at"),
            "down_at": now, "agents": st.pop("agents", None),
            "usd": round(sum(x["dph"] * max(0, now - x["start"]) / 3600
-                            for x in m), 4) if m else None}
+                            + x.get("once", 0) for x in m), 4)
+           if m else None}
     st["launches"] = (st.get("launches") or [])[-49:] + [rec]
 
 

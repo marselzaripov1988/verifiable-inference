@@ -152,7 +152,7 @@ class Proc:
 def make(n=1, limit=2000, balance=1000, **env):
     """Сервис с `n` включёнными агентами и настоящий будильник рядом."""
     d = tempfile.mkdtemp()
-    cfg = h.Config({"REGISTRY": REG, "FACTORY": FACT, "API_TOKEN": "x",
+    cfg = h.Config({"REGISTRY": REG, "FACTORY": FACT, "RENT_USD": "0.45", "API_TOKEN": "x",
                     "PUBLIC_URI": "https://h", "DIR": d, "LIVE": "1",
                     "SERVICE_WALLET": SERVICE,
                     "ALARM_STATE": os.path.join(d, "budilnik.json"), **env})

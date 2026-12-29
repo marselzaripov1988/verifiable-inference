@@ -7,6 +7,7 @@
 О чём он пишет:
 - ▶️ машина поднялась; для машины с веб-чатом — когда чат ответил;
 - ⏹ машина остановилась или исчезла: сколько работала и сколько стоила;
+- ⚠️ машина создана, но за idle_min минут не заработала: диск платный;
 - по расписанию (время московское, из storozh в vecher.json):
   в up_check — поднялись ли все узлы (✅ или ⚠️ с перечнем),
   в down_check — остановились ли (✅ или ⚠️ «не остановилась»);
@@ -33,6 +34,7 @@ DEFAULTS = {
     "down_check": "20:40",    # к этому — быть уничтожены
     "long_hours": 3,
     "repeat_min": 60,
+    "idle_min": 30,           # машина создана, но так и не запустилась
     "ready_min": 40,          # сколько ждать ответа веб-чата
     "chat_port": 8080,        # порт Open WebUI внутри машины
 }
@@ -153,6 +155,14 @@ def tick(conf, insts, st, now, chat_check=chat_ok):
                             f"{inst.get('actual_status')}), работала {h:.1f} ч, "
                             f"≈${cost(inst, h):.2f}. Диск остановленной машины "
                             f"оплачивается — уничтожьте, если не нужна")
+        # создана, но ни разу не работала: карты нет, а за диск платим
+        if not run and not rec.get("up_at") and not first \
+                and now - rec["since"] >= s["idle_min"] * 60 \
+                and now - rec.get("idle_told", 0) >= 6 * 3600 - 30:
+            rec["idle_told"] = now
+            msgs.append(f"⚠️ {rec['name']} создана, но не работает (статус "
+                        f"{inst.get('actual_status')}). За диск идут деньги: "
+                        "уничтожьте её, если не нужна")
         # веб-чат: ответил / не ответил
         if run and has_chat(inst, s) and not is_node(inst, conf, nodes) \
                 and not rec.get("ready"):

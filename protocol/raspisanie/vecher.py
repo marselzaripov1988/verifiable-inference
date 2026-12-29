@@ -109,13 +109,15 @@ def load_state():
 _state_lock = threading.Lock()
 
 
-def save_instance(name, inst_id):
+def save_instance(name, inst_id, price=None):
+    """Запомнить машину узла. `price` — из чего складывается её цена."""
     with _state_lock:
         st = load_state()
         if inst_id is None:
             st.pop(name, None)
         else:
-            st[name] = {"instance": int(inst_id)}
+            st[name] = {"instance": int(inst_id),
+                        **({"price": price} if price else {})}
         tmp = HOME / "state.json.tmp"
         tmp.write_text(json.dumps(st, indent=1))
         tmp.replace(HOME / "state.json")
@@ -150,7 +152,8 @@ def vast(conf, *args, timeout=120):
 def vast_json(conf, *args):
     code, out = vast(conf, *args, "--raw")
     try:
-        return json.loads(out)
+        # После JSON утилита бывает дописывает предупреждение в stderr.
+        return json.JSONDecoder().raw_decode(out)[0]
     except ValueError:
         raise RuntimeError(f"vastai {' '.join(map(str, args[:2]))}: {out[-300:]}")
 
@@ -229,37 +232,124 @@ def destroy(conf, name, inst_id):
     log(name, f"уничтожена {inst_id}: {out[-120:]}")
 
 
-def pick_offer(offers, max_dph, avoid_machines, avoid_offers):
-    for o in offers:
-        if o.get("dph_total", 99) > max_dph:
-            return None  # отсортированы по цене: дальше только дороже
-        if o.get("machine_id") in avoid_machines or o.get("id") in avoid_offers:
+#: По метке видно, что машину создал этот скрипт.
+LABEL = "vi-node-"
+
+#: Сколько гигабайт машина скачивает на запуске: образ и модель.
+#: По счетам vast.ai 29.12.2026 — 14,5 ГБ на каждой из двух машин.
+DOWNLOAD_GB = 14.5
+
+#: Сколько часов обычно длится оплата машины: ради сравнения предложений.
+RENT_HOURS = 0.5
+
+
+def price_parts(offer, conf):
+    """Цена машины по частям, как в счёте vast.ai: карта и диск в $/ч,
+    скачивание — $ за весь запуск. `dph_total` предложения посчитан с
+    диском 5 ГБ и без скачивания, а оно бывает дороже самой карты."""
+    base = offer.get("dph_base")
+    total = float(offer.get("dph_total") or 0)
+    disk = float(offer.get("storage_cost") or 0) * float(conf["disk"]) / 720
+    return {"gpu": float(base) if base is not None else total, "disk": disk,
+            "download": float(offer.get("inet_down_cost") or 0)
+            * float(conf.get("download_gb") or DOWNLOAD_GB)}
+
+
+def price_for(parts, hours):
+    return (parts["gpu"] + parts["disk"]) * hours + parts["download"]
+
+
+def pick_offer(offers, conf, avoid_machines, avoid_offers):
+    """Самое дешёвое предложение, считая весь запуск, а не только карту."""
+    ok = [o for o in offers if o.get("dph_total", 99) <= conf["max_dph"]
+          and o.get("machine_id") not in avoid_machines
+          and o.get("id") not in avoid_offers]
+    return min(ok, default=None, key=lambda o: price_for(
+        price_parts(o, conf), RENT_HOURS))
+
+
+def our_machines(conf, label=LABEL):
+    """Номера машин аккаунта с нашей меткой."""
+    d = vast_json(conf, "show", "instances")
+    if isinstance(d, dict):
+        d = d.get("instances") or []
+    return [int(i["id"]) for i in d
+            if str(i.get("label") or "").startswith(label)]
+
+
+def drop_failed(conf, name, label, inst_id=None):
+    """vast.ai ответил отказом, но машину мог создать: 28.12.2026 так
+    остались две, и за их диски сутки шли деньги. Ищем и по номеру из
+    ответа, и по метке: ответа могло не быть совсем."""
+    left = {int(inst_id)} if inst_id else set()
+    for attempt in range(4):
+        for i in left:
+            destroy(conf, name, i)
+        time.sleep(5)
+        try:
+            found = set(our_machines(conf, label))
+        except Exception as e:  # noqa: BLE001
+            log(name, f"список машин не прочитан: {type(e).__name__}")
             continue
-        return o
-    return None
+        left = found | {i for i in left if show(conf, i) is not None}
+        # Без номера машина может показаться в списке не сразу.
+        if not left and (inst_id or attempt):
+            return True
+    who = ", ".join(map(str, sorted(left))) or "номер неизвестен"
+    notify(conf, f"⚠️ После неудачной аренды на vast.ai могла остаться "
+                 f"машина ({who}), удалить её не вышло. За диск идут деньги: "
+                 "проверьте https://cloud.vast.ai/instances/")
+    return False
+
+
+def sweep(conf):
+    """Перед новым запуском удалить свои машины, которых нет в записи."""
+    known = {v.get("instance") for v in load_state().values()
+             if isinstance(v, dict)}
+    try:
+        lost = [i for i in our_machines(conf) if i not in known]
+    except Exception as e:  # noqa: BLE001 — запуску это не мешает
+        log("уборка", f"список машин не прочитан: {type(e).__name__}")
+        return
+    for i in lost:
+        destroy(conf, "уборка", i)
 
 
 def rent(conf, name, avoid_machines, tried):
     with _rent_lock:
         offers = vast_json(conf, "search", "offers", conf["offer_query"],
                            "-o", "dph_total")
-        o = pick_offer(offers, conf["max_dph"], avoid_machines, tried)
+        o = pick_offer(offers, conf, avoid_machines, tried)
         if o is None:
             log(name, f"нет предложений 4090 не дороже ${conf['max_dph']}/ч")
             return None
         tried.add(o["id"])
         avoid_machines.add(o.get("machine_id"))
-        log(name, f"арендую предложение {o['id']}: ${o['dph_total']:.3f}/ч, "
+        parts = price_parts(o, conf)
+        log(name, f"арендую предложение {o['id']}: ${o['dph_total']:.3f}/ч и "
+                  f"${parts['download']:.2f} за скачивание, "
                   f"{o.get('geolocation', '?')}")
+        label = f"{LABEL}{name}-{int(time.time())}"
         network = [] if conf.get("relay_url") else ["--direct", "--env", "-p 8081:8081"]
-        d = vast_json(conf, "create", "instance", o["id"], "--image", conf["image"],
-                      "--disk", conf["disk"], "--ssh", *network,
-                      "--onstart-cmd", "sleep infinity")
+        try:
+            # --cancel-unavail: не вышло запустить — вернуть отказ, а не
+            # оставить остановленную машину с платным диском.
+            d = vast_json(conf, "create", "instance", o["id"], "--image", conf["image"],
+                          "--disk", conf["disk"], "--ssh", *network,
+                          "--label", label, "--cancel-unavail",
+                          "--onstart-cmd", "sleep infinity")
+        except Exception as e:  # noqa: BLE001 — машина могла появиться
+            d = {"error": f"{type(e).__name__}: {e}"}
+    if not isinstance(d, dict):
+        d = {"error": str(d)}
     if not d.get("success") or not d.get("new_contract"):
-        log(name, f"аренда не удалась: {json.dumps(d)[:200]}")
+        # Весь ответ в журнал нельзя: в нём ключ машины.
+        why = d.get("error") or d.get("msg") or "без причины"
+        log(name, f"аренда не удалась: {str(why)[:200]}")
+        drop_failed(conf, name, label, d.get("new_contract"))
         return None
     inst_id = int(d["new_contract"])
-    save_instance(name, inst_id)
+    save_instance(name, inst_id, parts)
     return inst_id
 
 
@@ -624,6 +714,7 @@ def cmd_up(conf):
     # Хосты, на которых узел недавно не завёлся, не берём несколько дней:
     # самые дешёвые предложения часто и есть такие (медленная загрузка
     # модели, сбой пробы), и без памяти их брали бы снова каждый вечер.
+    sweep(conf)
     avoid, tried, results = set(bad_machines()), set(), {}
     if avoid:
         log("аренда", f"не беру хосты {sorted(avoid)}: недавно не завелись")
