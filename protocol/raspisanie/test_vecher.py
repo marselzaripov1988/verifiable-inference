@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 import vecher
@@ -160,12 +160,15 @@ class FakeVast:
     """vast.ai в памяти: `reply` — что ответить на create, `born` —
     появилась ли при этом машина."""
 
-    def __init__(self, reply, born, stuck=False):
+    def __init__(self, reply, born, stuck=False, hang=False):
         self.reply, self.born, self.stuck = reply, born, stuck
+        self.hang = hang
         self.live, self.args = {7: {"id": 7, "label": "чужая"}}, None
 
     def vast(self, conf, *a, timeout=120):
         if a[:2] == ("destroy", "instance"):
+            if self.hang:
+                raise TimeoutExpired("vastai", timeout)
             if not self.stuck:
                 self.live.pop(a[2], None)
             return 0, "ok"
@@ -185,7 +188,8 @@ class FakeVast:
 
 class Rent(unittest.TestCase):
     CONF = {"max_dph": 0.6, "disk": 60, "offer_query": "", "image": "i"}
-    REFUSED = json.dumps({"instance_api_key": "СЕКРЕТ", "new_contract": 55,
+    SECRET = "ab12" * 16
+    REFUSED = json.dumps({"instance_api_key": SECRET, "new_contract": 55,
                           "success": False})
 
     def rent(self, fake):
@@ -203,13 +207,20 @@ class Rent(unittest.TestCase):
         got, st, log, told = self.rent(fake)
         self.assertIsNone(got)
         self.assertEqual((set(fake.live), st, told), ({7}, {}, []))
-        self.assertNotIn("СЕКРЕТ", log)
+        self.assertNotIn(self.SECRET, log)
         self.assertIn("--cancel-unavail", fake.args)
 
     def test_machine_is_found_when_the_answer_is_lost(self):
-        fake = FakeVast("не JSON", True)
-        self.assertIsNone(self.rent(fake)[0])
+        fake = FakeVast("не JSON " + self.REFUSED, True)
+        got, _, log, _ = self.rent(fake)
+        self.assertIsNone(got)
         self.assertEqual(set(fake.live), {7})
+        self.assertNotIn(self.SECRET, log)
+
+    def test_hanging_destroy_does_not_break_the_start(self):
+        got, _, _, told = self.rent(FakeVast(self.REFUSED, True, hang=True))
+        self.assertIsNone(got)
+        self.assertEqual(len(told), 1)
 
     def test_admin_hears_about_a_machine_that_stays(self):
         told = self.rent(FakeVast(self.REFUSED, True, stuck=True))[3]
@@ -226,12 +237,22 @@ class Rent(unittest.TestCase):
 
     def test_sweep_spares_known_and_foreign_machines(self):
         fake = FakeVast("", False)
-        for i in (8, 9):
-            fake.live[i] = {"id": i, "label": "vi-node-node1-1"}
-        with patch.multiple(vecher, vast=fake.vast, log=lambda n, m: None,
-                            load_state=lambda: {"node1": {"instance": 8}}):
-            vecher.sweep({})
-        self.assertEqual(set(fake.live), {7, 8})
+        ours = vecher.our_label() + "node1-1"
+        for i, label in ((8, ours), (9, ours),
+                         (10, "vi-node-00000000-node1-1")):  # другая папка
+            fake.live[i] = {"id": i, "label": label}
+        for hang in (True, False):
+            fake.hang = hang
+            with patch.multiple(vecher, vast=fake.vast,
+                                log=lambda n, m: None, load_state=lambda: {
+                                    "node1": {"instance": 8}}):
+                vecher.sweep({})
+        self.assertEqual(set(fake.live), {7, 8, 10})
+
+    def test_label_belongs_to_the_folder(self):
+        with patch.object(vecher, "HOME", Path("/opt/other")):
+            other = vecher.our_label()
+        self.assertNotEqual(other, vecher.our_label())
 
 
 class Unfinished(unittest.TestCase):

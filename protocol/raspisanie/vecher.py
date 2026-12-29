@@ -34,6 +34,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -232,8 +233,17 @@ def destroy(conf, name, inst_id):
     log(name, f"уничтожена {inst_id}: {out[-120:]}")
 
 
-#: По метке видно, что машину создал этот скрипт.
-LABEL = "vi-node-"
+def our_label():
+    """Начало метки наших машин. В нём признак папки VECHER_HOME: на том
+    же аккаунте vast.ai бывают узлы из другой папки с теми же именами."""
+    home = hashlib.sha256(str(HOME.resolve()).encode()).hexdigest()[:8]
+    return f"vi-node-{home}-"
+
+
+def hide_keys(text):
+    """Без длинных шестнадцатеричных строк: так выглядят ключи машин."""
+    return re.sub(r"[0-9a-fA-F]{24,}", "<скрыто>", str(text))
+
 
 #: Сколько гигабайт машина скачивает на запуске: образ и модель.
 #: По счетам vast.ai 29.12.2026 — 14,5 ГБ на каждой из двух машин.
@@ -268,13 +278,22 @@ def pick_offer(offers, conf, avoid_machines, avoid_offers):
         price_parts(o, conf), RENT_HOURS))
 
 
-def our_machines(conf, label=LABEL):
+def our_machines(conf, label=None):
     """Номера машин аккаунта с нашей меткой."""
+    label = label or our_label()
     d = vast_json(conf, "show", "instances")
     if isinstance(d, dict):
         d = d.get("instances") or []
     return [int(i["id"]) for i in d
             if str(i.get("label") or "").startswith(label)]
+
+
+def try_destroy(conf, name, inst_id):
+    """Зависший vast.ai не должен ронять запуск узлов."""
+    try:
+        destroy(conf, name, inst_id)
+    except Exception as e:  # noqa: BLE001
+        log(name, f"машина {inst_id} не удалена: {type(e).__name__}")
 
 
 def drop_failed(conf, name, label, inst_id=None):
@@ -284,14 +303,14 @@ def drop_failed(conf, name, label, inst_id=None):
     left = {int(inst_id)} if inst_id else set()
     for attempt in range(4):
         for i in left:
-            destroy(conf, name, i)
+            try_destroy(conf, name, i)
         time.sleep(5)
         try:
-            found = set(our_machines(conf, label))
-        except Exception as e:  # noqa: BLE001
+            left = set(our_machines(conf, label)) | {
+                i for i in left if show(conf, i) is not None}
+        except Exception as e:  # noqa: BLE001 — в том числе таймаут
             log(name, f"список машин не прочитан: {type(e).__name__}")
             continue
-        left = found | {i for i in left if show(conf, i) is not None}
         # Без номера машина может показаться в списке не сразу.
         if not left and (inst_id or attempt):
             return True
@@ -312,7 +331,7 @@ def sweep(conf):
         log("уборка", f"список машин не прочитан: {type(e).__name__}")
         return
     for i in lost:
-        destroy(conf, "уборка", i)
+        try_destroy(conf, "уборка", i)
 
 
 def rent(conf, name, avoid_machines, tried):
@@ -329,7 +348,7 @@ def rent(conf, name, avoid_machines, tried):
         log(name, f"арендую предложение {o['id']}: ${o['dph_total']:.3f}/ч и "
                   f"${parts['download']:.2f} за скачивание, "
                   f"{o.get('geolocation', '?')}")
-        label = f"{LABEL}{name}-{int(time.time())}"
+        label = f"{our_label()}{name}-{int(time.time())}"
         network = [] if conf.get("relay_url") else ["--direct", "--env", "-p 8081:8081"]
         try:
             # --cancel-unavail: не вышло запустить — вернуть отказ, а не
@@ -345,7 +364,7 @@ def rent(conf, name, avoid_machines, tried):
     if not d.get("success") or not d.get("new_contract"):
         # Весь ответ в журнал нельзя: в нём ключ машины.
         why = d.get("error") or d.get("msg") or "без причины"
-        log(name, f"аренда не удалась: {str(why)[:200]}")
+        log(name, f"аренда не удалась: {hide_keys(why)[:200]}")
         drop_failed(conf, name, label, d.get("new_contract"))
         return None
     inst_id = int(d["new_contract"])
@@ -707,6 +726,7 @@ def cmd_balance(conf):
 
 
 def cmd_up(conf):
+    sweep(conf)
     left = check_balance(conf)
     if left is not None and left <= 0:
         log("итог", "денег на vast.ai нет — узлы не поднимаю")
@@ -714,7 +734,6 @@ def cmd_up(conf):
     # Хосты, на которых узел недавно не завёлся, не берём несколько дней:
     # самые дешёвые предложения часто и есть такие (медленная загрузка
     # модели, сбой пробы), и без памяти их брали бы снова каждый вечер.
-    sweep(conf)
     avoid, tried, results = set(bad_machines()), set(), {}
     if avoid:
         log("аренда", f"не беру хосты {sorted(avoid)}: недавно не завелись")
