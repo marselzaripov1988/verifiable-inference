@@ -60,6 +60,9 @@ DEFAULTS = {
     "lane_token_file": "",
     # Несколько узлов: [{"name", "url", "token_file"}, …] вместо двух строк выше.
     "lanes": [],
+    # Порог прибыли для узлов валидаторов, uaxm. Круг, не попавший в их блок,
+    # ничего не стоит, поэтому порог может быть ниже. Пусто — min_profit.
+    "lane_min_profit": "",
     "lane_blocks": 2,              # на сколько блоков вперёд годен круг
     # Предел газа круга. Замер 23–24.12: 3 шага съедают 1,4–1,81 млн.
     "gas_limit_base": 300000,
@@ -276,6 +279,9 @@ class LaneBot(mem.Watcher):
         cfg = {**self.cfg, "max_trade": self.room,
                "gas_base": int(self.cfg["gas_limit_base"] * self.price),
                "gas_per_hop": int(self.cfg["gas_limit_per_hop"] * self.price)}
+        if "lane" in self.cfg["send_to"] and self.cfg["lane_min_profit"]:
+            cfg["min_profit"] = min(int(self.cfg["lane_min_profit"]),
+                                    int(self.cfg["min_profit"]))
         # Для общего мемпула круг выгоден, только если он выгоден и за всем,
         # что уже ждёт: перед соперником он там не встанет.
         end = {p: snap[p] for p in self.pools}
@@ -291,7 +297,8 @@ class LaneBot(mem.Watcher):
         if best is None:
             return
         busy = own and any(c[0] == own for h in hashes for c in self.known[h])
-        self.offer(*best, busy, self.still_pays(best[1], end))
+        self.offer(*best, busy, best[1].net >= int(self.cfg["min_profit"])
+                   and self.still_pays(best[1], end))
 
     def still_pays(self, o, snap):
         """Тот же круг и лот на резервах после всего мемпула."""
@@ -310,8 +317,12 @@ class LaneBot(mem.Watcher):
         day["cool"] = {k: t for k, t in day.setdefault("cool", {}).items()
                        if t > now}
         routes = day.setdefault("routes", {})
-        again = any(r == key and h in day["open"] and
-                    now - day["open"][h][1] < float(self.cfg["route_gap"])
+        # Круги, отданные только узлам, не мешают: в мемпуле их нет, номер у
+        # них общий, и в блок попадёт не больше одного.
+        common = {h: x for h, x in day["open"].items() if len(x) == 2}
+        pending = len(common) + (len(common) < len(day["open"]))
+        again = any(r == key and h in common and
+                    now - common[h][1] < float(self.cfg["route_gap"])
                     for h, r in routes.items())
         ways = [x for x in self.cfg["send_to"] if x == "lane" or pays_last]
         why = "в общем мемпуле уже стоит соперник" if not ways else \
@@ -320,7 +331,7 @@ class LaneBot(mem.Watcher):
             self.coins < o.gas + int(self.cfg["min_wallet"]) else \
             "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
             "предел неудач на сутки" if day["failed"] + \
-            len(day["open"]) >= int(self.cfg["max_failed_day"]) else \
+            pending >= int(self.cfg["max_failed_day"]) else \
             "этот круг недавно сорвался" if key in day["cool"] else \
             "этот же круг уже отдан, ждём исхода" if again else \
             self.node.refusal(self.raws[trigger])

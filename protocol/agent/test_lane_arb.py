@@ -384,8 +384,32 @@ class Outcomes(Base):
         b.step()
         self.node.txs = []
 
-    def test_same_route_is_not_given_twice(self):
+    def test_lane_only_round_does_not_block_the_next_one(self):
+        b = self.bot(max_failed_day=2)
+        for i in range(3):
+            self.again(b, 41)
+        self.assertEqual(len(self.lane.got), 3)
+        self.assertEqual(self.kinds(b, "skip"), [])
+
+    def test_low_profit_goes_to_the_node_only(self):
+        self.node.txs = [TRIGGER]
         b = self.bot()
+        b.step()
+        net = self.kinds(b, "sent")[0]["net"]
+        os.remove(self.state)
+        self.lane.got.clear()
+        both = dict(send_to=["lane", "mempool"], min_profit=str(net + 1))
+        b = self.bot(**both)
+        b.step()
+        self.assertEqual((self.lane.got, self.sent), ([], []))
+        b = self.bot(**both, lane_min_profit="1000000")
+        b.step()
+        self.assertEqual((len(self.lane.got), self.sent), (1, []))
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["lane"])
+        self.assertEqual(len(next(iter(b.day["open"].values()))), 3)
+
+    def test_same_route_is_not_given_twice(self):
+        b = self.bot(send_to=["lane", "mempool"])
         self.give(b)
         b.t[0] += 10
         self.again(b, 42)
