@@ -34,6 +34,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,6 +58,8 @@ DEFAULTS = {
     "send_to": ["lane"],           # "lane", "mempool" или оба
     "lane_url": "http://127.0.0.1:26680",
     "lane_token_file": "",
+    # Несколько узлов: [{"name", "url", "token_file"}, …] вместо двух строк выше.
+    "lanes": [],
     "lane_blocks": 2,              # на сколько блоков вперёд годен круг
     # Предел газа круга. Замер 23–24.12: 3 шага съедают 1,4–1,81 млн.
     "gas_limit_base": 300000,
@@ -102,6 +105,38 @@ class Lane:
         return self._call("/backrun", {
             "target": target, "tx": base64.b64encode(raw).decode(),
             "until_height": until})["tx"]
+
+
+class Lanes:
+    """Несколько узлов сразу. Круг один и тот же, номер у него один, поэтому
+    в блок он попадёт не больше одного раза: у того узла, чей ход раньше."""
+
+    def __init__(self, lanes):
+        self.lanes = lanes                 # имя -> Lane
+        self.failed = []                   # отказы последней отправки
+        self.pool = ThreadPoolExecutor(len(lanes))
+
+    def _all(self, call):
+        jobs = {n: self.pool.submit(call, x) for n, x in self.lanes.items()}
+        good, bad = {}, []
+        for n, job in jobs.items():
+            try:
+                good[n] = job.result()
+            except LaneError as e:
+                bad.append(f"{n}: {e}")
+        return good, bad
+
+    def status(self):
+        good, bad = self._all(lambda x: x.status())
+        if bad:
+            raise LaneError("; ".join(bad))
+        return good
+
+    def put(self, target, raw, until):
+        good, self.failed = self._all(lambda x: x.put(target, raw, until))
+        if not good:
+            raise LaneError("; ".join(self.failed))
+        return next(iter(good.values()))
 
 
 class LaneBot(mem.Watcher):
@@ -283,6 +318,8 @@ class LaneBot(mem.Watcher):
                 try:
                     if way == "lane":
                         self.lane.put(trigger, raw, until)
+                        errors += [x[:300] for x in
+                                   getattr(self.lane, "failed", [])]
                     else:
                         self.wallet._broadcast(raw)
                     sent.append(way)
@@ -389,9 +426,17 @@ def load_config(path):
     ways = cfg["send_to"]
     if not ways or set(ways) - {"lane", "mempool"}:
         raise SystemExit(f"send_to: \"lane\", \"mempool\" или оба, а не {ways}")
+    lanes = cfg["lanes"]
+    if any(not x.get(k) for x in lanes for k in ("name", "url", "token_file")):
+        raise SystemExit("lanes: у каждого узла нужны name, url и token_file")
+    if any(len({x[k] for x in lanes}) < len(lanes) for k in ("name", "url")):
+        raise SystemExit("lanes: имена и адреса узлов не должны повторяться")
+    if lanes and cfg["lane_token_file"]:
+        raise SystemExit("задайте или lanes, или lane_token_file")
     need = ["account"]
     if not cfg["dry_run"]:
-        need += ["key_file"] + ["lane_token_file"] * ("lane" in ways)
+        need += ["key_file"] + \
+            ["lane_token_file"] * ("lane" in ways and not lanes)
     missing = [k for k in need if not cfg[k]]
     if missing:
         raise SystemExit("в настройках нет " + ", ".join(missing))
@@ -408,6 +453,9 @@ def build(cfg):
     lane = wallet = None
     if cfg["lane_token_file"]:
         lane = Lane(cfg["lane_url"], _read(cfg["lane_token_file"]))
+    elif cfg["lanes"]:
+        lane = Lanes({x["name"]: Lane(x["url"], _read(x["token_file"]))
+                      for x in cfg["lanes"]})
     if not cfg["dry_run"]:
         wallet = wl.Wallet(cfg["account"], bytes.fromhex(_read(cfg["key_file"])),
                            rest=cfg["rest"], chain_id=cfg["chain_id"],

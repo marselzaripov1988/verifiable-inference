@@ -222,6 +222,38 @@ class Mempool(Base):
         self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["mempool"])
         self.assertEqual(len(self.kinds(b, "send_failed")), 1)
 
+    def test_several_nodes(self):
+        two = {"a": FakeLane(), "b": FakeLane()}
+        self.lane = la.Lanes(two)
+        self.node.txs = [TRIGGER]
+        b = self.bot()
+        b.step()
+        self.assertEqual(two["a"].got, two["b"].got)
+        self.assertEqual(len(two["a"].got), 1)
+        self.assertEqual(b.day["sent"], 1)
+        self.assertEqual(self.kinds(b, "send_failed"), [])
+
+    def test_one_of_the_nodes_is_down(self):
+        two = {"a": FakeLane(), "b": FakeLane()}
+        two["a"].error = "узел не ответил"
+        self.lane = la.Lanes(two)
+        self.node.txs = [TRIGGER]
+        b = self.bot()
+        b.step()
+        self.assertEqual(len(two["b"].got), 1)
+        self.assertEqual(self.kinds(b, "sent")[0]["ways"], ["lane"])
+        self.assertIn("a: ", self.kinds(b, "send_failed")[0]["errors"][0])
+
+    def test_all_nodes_are_down(self):
+        one = FakeLane()
+        one.error = "узел не ответил"
+        self.lane = la.Lanes({"a": one})
+        self.node.txs = [TRIGGER]
+        b = self.bot()
+        b.step()
+        self.assertEqual(self.kinds(b, "sent"), [])
+        self.assertEqual(len(self.kinds(b, "send_failed")), 1)
+
     def test_lane_only_by_default(self):
         self.node.txs = [TRIGGER]
         self.bot().step()
@@ -451,6 +483,16 @@ class Config(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "send_to"):
                 self.load(account=SAFE, send_to=bad)
         self.load(account=SAFE, dry_run=False, key_file="k", send_to=["mempool"])
+
+    def test_lanes(self):
+        a = {"name": "a", "url": "http://x:1", "token_file": "t"}
+        live = dict(account=SAFE, dry_run=False, key_file="k")
+        self.load(**live, lanes=[a, {**a, "name": "b", "url": "http://x:2"}])
+        for bad in ([{"name": "a"}], [a, a], [a, {**a, "name": "b"}]):
+            with self.assertRaisesRegex(SystemExit, "lanes"):
+                self.load(**live, lanes=bad)
+        with self.assertRaisesRegex(SystemExit, "lanes"):
+            self.load(**live, lanes=[a], lane_token_file="t")
 
     def test_required(self):
         with self.assertRaises(SystemExit):

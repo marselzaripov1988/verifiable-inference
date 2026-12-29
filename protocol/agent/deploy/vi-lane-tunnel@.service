@@ -1,0 +1,20 @@
+[Unit]
+Description=Закрытый канал к узлу валидатора %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# /etc/vi-lane/<имя>.env: LANE_HOST=адрес сервера, LANE_PORT=порт SSH,
+# LANE_LOCAL=свободный порт здесь, LANE_REMOTE=порт дополнения на том сервере
+EnvironmentFile=/etc/vi-lane/%i.env
+ExecStart=/usr/bin/ssh -N -i /root/.ssh/axm_lane_ed25519 -p ${LANE_PORT} \
+  -L 127.0.0.1:${LANE_LOCAL}:127.0.0.1:${LANE_REMOTE} \
+  -o UserKnownHostsFile=/etc/vi-lane/known_hosts -o StrictHostKeyChecking=yes \
+  -o IdentitiesOnly=yes -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+  axm-lane@${LANE_HOST}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
