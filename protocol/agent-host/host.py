@@ -79,6 +79,7 @@ class Config:
         self.api_host = env.get("API_HOST", "127.0.0.1")
         self.api_port = int(env.get("API_PORT", "8070"))
         self.base_port = int(env.get("BASE_PORT", "20000"))
+        self.prompt_host = env.get("PROMPT_HOST", "127.0.0.1")
         self.max_agents = int(env.get("MAX_AGENTS", "20"))
         self.rest = env.get("REST", "https://axm-lcd.trickle.pro")
         self.chain_id = env.get("CHAIN_ID", "axiome-3")
@@ -259,7 +260,7 @@ class Processes:
             base, CONTRACT=cfg.registry, SIGN_KEY=key, REST=cfg.rest,
             CHAIN_ID=cfg.chain_id, GAS_PRICES=cfg.gas_prices,
             PROMPT_URI=f"{cfg.public_uri}/a{row['slot']}",
-            PROMPT_PORT=str(prompts), API_PORT=str(api), API_TOKEN=token,
+            PROMPT_PORT=str(prompts), PROMPT_HOST=cfg.prompt_host, API_PORT=str(api), API_TOKEN=token,
             DB=os.path.join(d, "proxy.sqlite"),
             PROMPTS_DIR=os.path.join(d, "prompts"))
         if not cfg.live:

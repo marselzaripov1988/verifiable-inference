@@ -191,6 +191,8 @@ class Tick(unittest.TestCase):
             sig = dict(json.load(f), agents=order)
         with open(p, "w") as f:
             json.dump(sig, f)
+        copy = os.path.join(os.path.dirname(p), "copy.json")
+        self.conf["budilnik"]["state_copy"] = copy
         with mock.patch.object(budilnik, "machines", lambda c: [
                 {"dph": 0.4, "start": T0}, {"dph": 0.5, "start": T0}]):
             self.tick(T0)
@@ -199,6 +201,8 @@ class Tick(unittest.TestCase):
         rec, = budilnik.load()["launches"]
         self.assertEqual((rec["up_at"], rec["down_at"], rec["agents"],
                           rec["usd"]), (T0, T0 + 1800, order, 0.45))
+        with open(copy) as f:
+            self.assertEqual(json.load(f), {"launches": [rec]})
 
 
 if __name__ == "__main__":

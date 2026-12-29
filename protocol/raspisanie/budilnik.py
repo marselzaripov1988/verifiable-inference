@@ -40,6 +40,11 @@ DEFAULTS = {
     "cap_min": 50,             # от запуска — уничтожить без ожидания
     "vecher": "/opt/vecher/vecher.py",
     "log": "/var/log/vecher.log",
+    # Копия состояния, открытая для чтения: по ней общий сервис агентов
+    # (../agent-host) видит, идёт ли запуск и во что обошёлся. Каталог
+    # этого файла и gate_file должен принадлежать root: будильник пишет
+    # туда с правами root.
+    "state_copy": None,
     # Кошельки, платящие газ: {"node1": "axm1…", "агент": "axm1…"}. Раз в
     # сутки остатки пишутся в журнал, а ниже min_axm — предупреждение
     # админам в Telegram: при газе 1,5 вопрос стоит ≈ 1 AXM газа.
@@ -125,11 +130,21 @@ def load():
         return {}
 
 
+#: Куда save() кладёт копию (настройка state_copy), задаёт tick().
+COPY = None
+
+
 def save(st):
     tmp = state_path().with_suffix(".tmp")
     tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1),
                    encoding="utf-8")
     tmp.replace(state_path())
+    if COPY:
+        with open(COPY + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({k: st[k] for k in ("up_at", "ready_at", "agents",
+                                          "launches") if k in st}, f)
+        os.chmod(COPY + ".tmp", 0o644)
+        os.replace(COPY + ".tmp", COPY)
 
 
 def read_signal(s, now):
@@ -266,9 +281,11 @@ def dry_tick(conf, s, st, sig, now):
 
 
 def tick(conf, clock=time.time, run=run_vecher, dry=False):
+    global COPY
     s = settings(conf)
     now = int(clock())
     st = load()
+    COPY = None if dry else s["state_copy"]
     sig = read_signal(s, now)
     if dry:
         return dry_tick(conf, s, st, sig, now)

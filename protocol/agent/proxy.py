@@ -105,6 +105,8 @@ class Config:
         #: localhost: исполнитель стоит на чужой машине.
         self.prompt_uri = need("PROMPT_URI").rstrip("/")
         self.prompt_port = int(env.get("PROMPT_PORT", "8090"))
+        #: За HTTPS-прокси на той же машине достаточно 127.0.0.1.
+        self.prompt_host = env.get("PROMPT_HOST", "0.0.0.0")
         self.prompts = env.get("PROMPTS_DIR", "./prompts")
         #: API для агента. По умолчанию только с этой машины: кто достучится
         #: до порта, тратит деньги агента.
@@ -968,7 +970,8 @@ def main(server_factory=None, prompt_server_factory=http.server.ThreadingHTTPSer
         print(f"стёрто текстов закрытых заданий: {n}", file=sys.stderr)
     serve_prompts(cfg.prompts, cfg.prompt_port, allowed=proxy.active_hashes,
                   auth=proxy.authorize, prefix=urlsplit(cfg.prompt_uri).path,
-                  server_factory=prompt_server_factory)
+                  server_factory=prompt_server_factory,
+                  host=cfg.prompt_host)
     print(f"тексты узлам: :{cfg.prompt_port}, снаружи {cfg.prompt_uri}",
           file=sys.stderr)
     if server_factory is None:

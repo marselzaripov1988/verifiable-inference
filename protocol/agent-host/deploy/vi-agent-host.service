@@ -1,0 +1,40 @@
+[Unit]
+Description=Общий сервис агентов (protocol/agent-host)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vi-agents
+Group=vi-agents
+EnvironmentFile=/etc/vi-agent-host.env
+ExecStart=/usr/bin/python3 -u /opt/vi-agent-host/protocol/agent-host/host.py
+Restart=always
+RestartSec=10
+UMask=0077
+StateDirectory=vi-agent-host
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/vi-agent-host
+# Соседям по серверу сервис мешать не должен и видеть их не может.
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+InaccessiblePaths=-/opt/vecher -/opt/vi-agent -/opt/vi-bot -/etc/vi-lane -/var/run/docker.sock
+
+[Install]
+WantedBy=multi-user.target
