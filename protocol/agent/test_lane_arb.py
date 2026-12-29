@@ -359,7 +359,7 @@ class Outcomes(Base):
         self.assertEqual((b.day["failed"], b.day["open"]), (1, {}))
 
     def test_limit_after_failures_in_later_blocks(self):
-        b = self.bot(max_failed_day=5)
+        b = self.bot(max_failed_day=5, route_cooldown=0)
         n = 0
         for i in range(12):
             self.node.txs = [TRIGGER]
@@ -374,6 +374,36 @@ class Outcomes(Base):
             self.block(b, self.node.h + 1, [], [])
             self.block(b, self.node.h + 1, [x[1] for x in new], [5] * len(new))
         self.assertEqual((n, b.day["failed"]), (5, 5))
+
+    def again(self, b, seq):
+        self.node.txs = [TRIGGER]
+        self.wallet.account = lambda: (7, seq)
+        b.done.clear()
+        b.last = ()
+        b.safe_at = -1
+        b.step()
+        self.node.txs = []
+
+    def test_same_route_is_not_given_twice(self):
+        b = self.bot()
+        self.give(b)
+        b.t[0] += 10
+        self.again(b, 42)
+        self.assertEqual(len(self.lane.got), 1)
+        self.assertIn("уже отдан", self.kinds(b, "skip")[-1]["why"])
+
+    def test_failed_route_waits(self):
+        b = self.bot()
+        raw = self.give(b)
+        self.block(b, 101, [raw], [5])
+        b.t[0] += 120
+        self.again(b, 42)
+        self.assertEqual(len(self.lane.got), 1)
+        self.assertIn("сорвался", self.kinds(b, "skip")[-1]["why"])
+        b = self.bot()                       # после перезапуска тоже
+        b.t[0] += 900
+        self.again(b, 42)
+        self.assertEqual(len(self.lane.got), 2)
 
     def test_failures_stop_the_bot_after_a_restart_too(self):
         b = self.bot(max_failed_day=1)

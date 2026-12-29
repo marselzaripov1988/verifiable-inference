@@ -68,6 +68,11 @@ DEFAULTS = {
     "max_sent_day": 200,           # кругов, отданных узлу, за сутки UTC
     "max_failed_day": 5,           # неудачных в блоке за сутки UTC
     "settle_wait": 900,            # с искать отданный круг в блоках
+    # Тот же круг (те же пулы и стороны) не отдавать снова, пока прошлый
+    # ждёт исхода, но не дольше route_gap с; сорвался в блоке — не отдавать
+    # route_cooldown с. 29.12 три одинаковых круга за 17 с сожгли 10 AXM.
+    "route_gap": 60,
+    "route_cooldown": 900,
     "state": "lane-state.json",
     "journal": "lane-journal.jsonl",
 }
@@ -155,7 +160,9 @@ class LaneBot(mem.Watcher):
         d = int(self.clock()) // 86400
         if self.day["day"] != d:
             self.day = {"day": d, "sent": 0, "failed": 0,
-                        "open": self.day["open"]}
+                        "open": self.day["open"],
+                        "routes": self.day.get("routes", {}),
+                        "cool": self.day.get("cool", {})}
         return self.day
 
     def _load(self):
@@ -163,11 +170,14 @@ class LaneBot(mem.Watcher):
             with open(self.cfg["state"], encoding="utf-8") as f:
                 d = json.load(f)
             return {**{k: int(d[k]) for k in ("day", "sent", "failed")},
-                    "open": dict(d["open"])}
+                    "open": dict(d["open"]),
+                    "routes": dict(d.get("routes") or {}),
+                    "cool": dict(d.get("cool") or {})}
         except FileNotFoundError:
             # open: отданные круги без известного исхода → [с какого блока
             # искать, когда отдан]
-            return {"day": 0, "sent": 0, "failed": 0, "open": {}}
+            return {"day": 0, "sent": 0, "failed": 0, "open": {},
+                    "routes": {}, "cool": {}}
 
     def _count(self, key):
         self._today()[key] += 1
@@ -194,6 +204,10 @@ class LaneBot(mem.Watcher):
                 if h in hs:
                     ok = codes[hs.index(h)] == 0
                     del self.day["open"][h]
+                    route = self.day.setdefault("routes", {}).pop(h, None)
+                    if not ok and route:
+                        self.day.setdefault("cool", {})[route] = \
+                            self.clock() + float(self.cfg["route_cooldown"])
                     if not ok:
                         self._count("failed")
                     self.journal("settled", txhash=h, height=since, ok=ok)
@@ -207,6 +221,7 @@ class LaneBot(mem.Watcher):
                 if until and since > until[0] or \
                         self.clock() - at > float(self.cfg["settle_wait"]):
                     del self.day["open"][h]
+                    self.day.setdefault("routes", {}).pop(h, None)
                     self.journal("settled", txhash=h, height=None, ok=None)
                     changed = True
         if changed:
@@ -291,6 +306,13 @@ class LaneBot(mem.Watcher):
         w = {"at": self.clock(), "from": self.height + 1, "net": o.net,
              "pools": {x.pool for x in o.route}, "own": None}
         day = self._today()
+        key, now = o.key(), self.clock()
+        day["cool"] = {k: t for k, t in day.setdefault("cool", {}).items()
+                       if t > now}
+        routes = day.setdefault("routes", {})
+        again = any(r == key and h in day["open"] and
+                    now - day["open"][h][1] < float(self.cfg["route_gap"])
+                    for h, r in routes.items())
         ways = [x for x in self.cfg["send_to"] if x == "lane" or pays_last]
         why = "в общем мемпуле уже стоит соперник" if not ways else \
             "ждёт другая сделка кошелька" if busy else \
@@ -299,6 +321,8 @@ class LaneBot(mem.Watcher):
             "предел кругов на сутки" if day["sent"] >= int(self.cfg["max_sent_day"]) else \
             "предел неудач на сутки" if day["failed"] + \
             len(day["open"]) >= int(self.cfg["max_failed_day"]) else \
+            "этот круг недавно сорвался" if key in day["cool"] else \
+            "этот же круг уже отдан, ждём исхода" if again else \
             self.node.refusal(self.raws[trigger])
         if why:
             self.journal("skip", why=why, **info)
@@ -311,6 +335,7 @@ class LaneBot(mem.Watcher):
             # Записать до отправки: упавший бот не должен забыть о круге.
             day["open"][mem.tx_hash(raw)] = [self.height + 1, self.clock()] + \
                 ([] if "mempool" in ways else [until])
+            routes[mem.tx_hash(raw)] = key
             self._save()
             sent, errors = [], []
             # Сначала общая сеть: там место решает время прихода.
