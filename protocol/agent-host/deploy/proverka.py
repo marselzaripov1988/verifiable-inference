@@ -10,6 +10,7 @@
                                  карт, finish. Через сутки finish в любом
                                  случае
     python3 proverka.py setup    создать и включить агентов, пополнить
+    python3 proverka.py para     дать обоим агентам обе пары
     python3 proverka.py status   что сейчас в сети
     python3 proverka.py finish   выключить, вернуть деньги
 
@@ -229,6 +230,22 @@ def setup(w):
     status(w)
 
 
+def para(w):
+    """Дать обоим агентам обе пары: в одном пуле цена может стоять, и
+    тогда агент не просит карты, а второму одному аренду не оплатить."""
+    pairs = dict(map(tuple, smart(PAIRS_FROM, {"trade_policy": {}})["pairs"]))
+    for v in state()["vaults"]:
+        have = {pool for pool, _ in smart(v, {"trade_policy": {}})["pairs"]}
+        for pool in POOLS:
+            if pool not in have:
+                p = pairs[pool]
+                w.send({"trade": {"set_pair": {
+                    "pool": pool, "orders": p["orders"],
+                    "token1": p["token1"], "token2": p["token2"]}}},
+                    contract=v)
+                print(f"{v}: добавлена пара {pool}")
+
+
 def status(w):
     print(f"проверочный кошелёк {w.address()}: {axm(w.address()) / AXM:g} AXM")
     for v in vaults(w):
@@ -368,6 +385,8 @@ def main():
         print(w.address())
     elif cmd == "status":
         status(w)
+    elif cmd == "para":                          # пока vse только ждёт
+        para(w)
     elif cmd in ("setup", "finish", "vse"):
         lock = open(os.path.join(HOME, "lock"), "w")
         try:
