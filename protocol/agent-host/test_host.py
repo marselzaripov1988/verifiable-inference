@@ -36,6 +36,7 @@ LIMIT = ["native:uaxm", {"per_trade": "5000000", "daily": "3000000",
 class Chain:
     def __init__(self):
         self.down = False
+        self.maker, self.looked = {}, 0
         self.acc = {v: {"registry": REG, "ownership_epoch": 0,
                         "owner": OWNER, "runtime": None} for v in (V1, V2)}
         self.policy = {"pairs": [PAIR], "limits": [LIMIT]}
@@ -43,6 +44,11 @@ class Chain:
     def __call__(self, contract, q):
         if self.down:
             raise h.chain.ChainUnavailable("нет связи")
+        if "accounts_of" in q:                   # страницами по одному
+            m, self.looked = q["accounts_of"], self.looked + 1
+            got = sorted(v for v in self.acc if v > m.get("start_after", "")
+                         and self.maker.get(v, OWNER) == m["creator"])
+            return {"accounts": got[:m["limit"]]}
         if "creator_of" in q:
             a = q["creator_of"]["account"]
             return "axm1creator" if a in self.acc else None
@@ -182,6 +188,53 @@ c.acc[V1].update(ownership_epoch=2, runtime=None)
 grant(c, V1, b["runtime"])
 host.tick()
 check("ключ прошлого владения не запускает", not alive())
+
+# --- одна подпись: ключ выдан раньше, чем создан агент
+host, c = make()
+c.acc = {}
+n = host.reserve(OWNER, 700)
+check("ключ для нового агента без сейфа", n["setup_runtime"]["address"]
+      == n["runtime"] and n["setup_runtime"]["expires_at"] > T[0])
+check("повторная просьба даёт тот же ключ",
+      host.reserve(OWNER, 700)["setup_runtime"] == n["setup_runtime"])
+check("другому владельцу другой ключ",
+      host.reserve("axm1" + "x" * 38)["runtime"] != n["runtime"])
+check("контракту и мусору ключа нет", refused(lambda: host.reserve(V1))
+      == refused(lambda: host.reserve(None)) == 400)
+host.tick()
+check("пока агента нет, процессов нет", not ALL)
+
+
+def born(v, owner, address):
+    c.acc[v] = {"registry": REG, "ownership_epoch": 0, "owner": owner,
+                "runtime": {"address": address, "expires_at":
+                            n["setup_runtime"]["expires_at"]}}
+    c.maker[v] = owner
+
+
+born(V2, "axm1" + "z" * 38, n["runtime"])       # чужой указал наш адрес
+check("чужой агент ключ не получает",
+      refused(lambda: host.status(V2)) == 404)
+born(V1, OWNER, n["runtime"])
+T[0] += 60
+host.tick()                                      # нашёл сам, без «Кубика»
+host.tick()
+check("созданный агент найден и работает", len(alive()) == 2
+      and host.status(V1)["state"] == h.RUNNING
+      and host.status(V1)["runtime"] == n["runtime"])
+check("подписанный предел перешёл к агенту",
+      host.status(V1)["rent"]["max_uaxm"] == "700")
+second = host.reserve(OWNER)
+check("для следующего агента новый ключ", second["runtime"] != n["runtime"])
+born(V3, OWNER, second["runtime"])
+check("агент виден сразу после создания",
+      host.status(V3)["runtime"] == second["runtime"])
+seen = c.looked
+for _ in range(100):
+    T[0] += 60
+    host.tick()
+check("брошенный ключ ищут всё реже", 0 < c.looked - seen < 60,
+      c.looked - seen)
 
 # --- выдача нового ключа, пока старый ещё работает
 host, c = make()

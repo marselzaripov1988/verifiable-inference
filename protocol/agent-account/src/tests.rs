@@ -12,6 +12,7 @@ fn setup(deps: DepsMut) {
             daily_limit: Uint128::new(21_000),
             owner: None,
             collection: None,
+            setup: None,
         },
     )
     .unwrap();
@@ -274,6 +275,7 @@ fn creator_can_name_another_owner() {
             daily_limit: Uint128::new(1),
             owner: Some("alice".into()),
             collection: None,
+            setup: None,
         },
     )
     .unwrap();

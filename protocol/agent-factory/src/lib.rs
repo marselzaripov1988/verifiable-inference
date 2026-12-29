@@ -65,6 +65,9 @@ pub enum ExecuteMsg {
         label: Option<String>,
         /// Ссылка на JSON карточки агента (имя, картинка, описание) для NFT.
         token_uri: Option<String>,
+        /// Пары, пределы, разрешение рабочему ключу и пополнение его
+        /// баланса из приложенных монет: всё одной подписью.
+        setup: Option<AccountSetup>,
     },
     UpdateConfig {
         account_code_id: Option<u64>,
@@ -102,12 +105,56 @@ pub struct AccountsResponse {
 
 /// Тело instantiate аккаунта. Совпадает с `agent_account::InstantiateMsg`;
 /// объявлено здесь, чтобы фабрика не тянула код аккаунта в свой wasm.
+/// Поля `setup` те же, что у `agent_account::Setup`.
+#[cw_serde]
+#[derive(Default)]
+pub struct AccountSetup {
+    #[serde(default)]
+    pub pairs: Vec<PairSetup>,
+    #[serde(default)]
+    pub limits: Vec<LimitSetup>,
+    pub runtime: Option<RuntimeSetup>,
+    #[serde(default)]
+    pub runtime_funds: Uint128,
+}
+
+#[cw_serde]
+pub enum AssetInput {
+    Native(String),
+    Cw20(String),
+}
+
+#[cw_serde]
+pub struct PairSetup {
+    pub pool: String,
+    pub orders: String,
+    pub token1: AssetInput,
+    pub token2: AssetInput,
+}
+
+#[cw_serde]
+pub struct LimitSetup {
+    pub asset: AssetInput,
+    pub per_trade: Uint128,
+    pub daily: Uint128,
+}
+
+#[cw_serde]
+pub struct RuntimeSetup {
+    pub address: String,
+    pub expires_at: u64,
+}
+
 #[cw_serde]
 struct AccountInstantiate {
     registry: String,
     daily_limit: Uint128,
     owner: Option<String>,
     collection: Option<String>,
+    /// Код сейфа до этой версии поля не знает и отверг бы его, поэтому
+    /// пустое не пишется.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<AccountSetup>,
 }
 
 /// `Mint` коллекции CW721 (cw721-base 0.18).
@@ -158,6 +205,7 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
             registry,
             label,
             token_uri,
+            setup,
         } => {
             if matches!(token_uri, Some(ref uri) if uri.is_empty() || uri.len() > URI_MAX) {
                 return Err(bad("token_uri must be 1..512 bytes"));
@@ -187,6 +235,7 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
                     daily_limit,
                     owner: Some(info.sender.to_string()),
                     collection: config.collection.map(Addr::into_string),
+                    setup,
                 })?,
                 funds: info.funds,
                 label,
@@ -224,6 +273,14 @@ pub fn execute(deps: DepsMut, _env: Env, info: MessageInfo, msg: ExecuteMsg) -> 
             Ok(Response::new().add_attribute("action", "update_config"))
         }
     }
+}
+
+/// Новый код фабрики на прежнем адресе: список аккаунтов и право выпускать
+/// NFT остаются. Формат хранения не менялся.
+#[entry_point]
+pub fn migrate(deps: DepsMut, _env: Env, _msg: Empty) -> StdResult<Response> {
+    CONFIG.load(deps.storage)?;
+    Ok(Response::new().add_attribute("action", "migrate"))
 }
 
 #[entry_point]

@@ -175,6 +175,7 @@ impl Env_ {
                     registry: None,
                     label: None,
                     token_uri: Some("https://example.org/agent.json".into()),
+                    setup: None,
                 },
                 &if deposit == 0 { vec![] } else { coins(deposit, NATIVE_DENOM) },
             )

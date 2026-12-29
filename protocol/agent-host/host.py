@@ -52,6 +52,8 @@ BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
 USD_POOL = "axm1gy4hevyszv5mggqzg44k2er8yed6dvm3k8kz8sd4u4npcl2segxstw5ge6"
 
 #: Состояния агента, как их видит «Кубик».
+#: Вместо адреса сейфа у ключа, агента для которого ещё не создали.
+NEW = "new:"
 WAITING = "waiting"          # ключ выдан, разрешения в цепочке нет
 RUNNING = "running"
 NEEDS_SETUP = "needs_setup"  # разрешение есть, но торговать нечем
@@ -345,6 +347,7 @@ class Host:
             cfg.rest, contract, q))
         self.lock = threading.RLock()
         self.symbols = {}
+        self.look_at = {}                # когда снова искать агента ключа
         self.busy = set()                # ради кого карты включены сейчас
         self.bill = billing.Billing(
             cfg, store, self.query, now,
@@ -358,15 +361,92 @@ class Host:
                 "symbol"]
         return self.symbols[token]
 
-    def issue(self, vault, max_rent=0):
-        """Рабочий ключ для сейфа и сообщение, которое подпишет владелец.
-        Повторный вызов отдаёт тот же адрес. `max_rent` — сколько uaxm
-        владелец готов отдать за один запуск карт."""
+    def rent_limit(self, max_rent):
         if (isinstance(max_rent, bool)
                 or not re.fullmatch(r"[0-9]{1,15}", str(max_rent))
                 or int(max_rent) > self.cfg.max_rent):
             raise Refused(400, "max_rent_uaxm: целое число от 0 до "
                                f"{self.cfg.max_rent}")
+        return int(max_rent)
+
+    def room(self, vault=None):
+        active = [r for r in self.store.latest()
+                  if r["state"] in (RUNNING, NEEDS_SETUP)
+                  and r["vault"] != vault]
+        if len(active) >= self.cfg.max_agents:
+            raise Refused(429, "свободных мест на сервисе нет")
+
+    def reserve(self, owner, max_rent=0):
+        """Ключ для агента, которого ещё нет. Его адрес войдёт в сделку,
+        которая создаёт агента, поэтому владельцу хватает одной подписи.
+        До создания у владельца один такой ключ, повторный вызов отдаёт
+        его же."""
+        max_rent = self.rent_limit(max_rent)
+        if not isinstance(owner, str) or not WALLET.fullmatch(owner):
+            raise Refused(400, "owner: нужен адрес обычного кошелька axm1…")
+        name = NEW + owner
+        with self.lock:
+            row = self.store.get(name)
+            if row is None:
+                self.room()
+                row = self._new_key(name, 0)
+                self.store.q("UPDATE keys SET owner=? WHERE slot=?", owner,
+                             row["slot"])
+            until = self.bill.offer(name, 0, max_rent)
+        return {"owner": owner, "runtime": row["address"], "setup_runtime": {
+            "address": row["address"], "expires_at": until}}
+
+    def adopt(self, vault):
+        """Найти ключ, с которым владелец уже создал этого агента. Верим
+        только сети: сейф нашей фабрики, владелец тот, кому выдан ключ."""
+        account = self.query(vault, {"account": {}})
+        rt = account.get("runtime")
+        with self.lock:
+            row = self.store.q(
+                "SELECT * FROM keys WHERE vault=? AND address=?",
+                NEW + account["owner"], rt["address"] if rt else "")
+            if not row or account["registry"] != self.cfg.registry:
+                return None
+            if not self.query(self.cfg.factory,
+                              {"creator_of": {"account": vault}}):
+                return None
+            old, epoch = row[0]["vault"], int(account["ownership_epoch"])
+            if self.store.get(vault, epoch):     # ключ уже выдан иначе
+                return None
+            with self.store.batch() as db:
+                db.execute("UPDATE keys SET vault=?, epoch=?, state=? WHERE "
+                           "slot=?", (vault, epoch, WAITING, row[0]["slot"]))
+                db.execute("UPDATE offers SET vault=?, epoch=? WHERE "
+                           "vault=?", (vault, epoch, old))
+            return self.store.get(vault, epoch)
+
+    def find_vault(self, row):
+        """Искать созданного агента самим: деньги уже на ключе, а «Кубик»
+        мог закрыться сразу после подписи. Чем старше ключ, тем реже."""
+        now = self.now()
+        if now < self.look_at.get(row["slot"], 0):
+            return
+        self.look_at[row["slot"]] = now + max(
+            20, (now - row["created"]) / 20)
+        after = None
+        while True:
+            q = {"creator": row["owner"], "limit": 30}
+            if after:
+                q["start_after"] = after
+            page = self.query(self.cfg.factory, {"accounts_of": q})[
+                "accounts"]
+            for vault in page:
+                if not self.store.get(vault) and self.adopt(vault):
+                    return
+            if len(page) < 30:
+                return
+            after = page[-1]
+
+    def issue(self, vault, max_rent=0):
+        """Рабочий ключ для сейфа и сообщение, которое подпишет владелец.
+        Повторный вызов отдаёт тот же адрес. `max_rent` — сколько uaxm
+        владелец готов отдать за один запуск карт."""
+        max_rent = self.rent_limit(max_rent)
         if not isinstance(vault, str) or not ADDRESS.fullmatch(vault):
             raise Refused(400, "vault: нужен адрес axm1…")
         try:
@@ -391,16 +471,12 @@ class Host:
             self.store.retire(vault, epoch, self.now())
             row = self.store.get(vault, epoch)
             if row is None:
-                active = [r for r in self.store.latest()
-                          if r["state"] in (RUNNING, NEEDS_SETUP)
-                          and r["vault"] != vault]
-                if len(active) >= self.cfg.max_agents:
-                    raise Refused(429, "свободных мест на сервисе нет")
+                self.room(vault)
                 row = self._new_key(vault, epoch)
             if row["owner"] != account["owner"]:
                 self.store.q("UPDATE keys SET owner=? WHERE slot=?",
                              account["owner"], row["slot"])
-        until = self.bill.offer(vault, epoch, int(max_rent))
+        until = self.bill.offer(vault, epoch, max_rent)
         return dict(self.view(self.store.get(vault, epoch)), start_msg={
             "set_runtime": {"address": row["address"], "expires_at": until}})
 
@@ -438,6 +514,11 @@ class Host:
 
     def status(self, vault):
         row = self.store.get(vault)
+        if row is None:
+            try:
+                row = self.adopt(vault)          # только что создан
+            except (chain.ChainUnavailable, KeyError, TypeError):
+                pass
         if row is None:
             raise Refused(404, "этот агент ещё не запускали")
         return self.view(row)
@@ -532,7 +613,10 @@ class Host:
                 self.procs.stop(slot)
         for row in rows:
             try:
-                self.check(row)
+                if row["vault"].startswith(NEW):
+                    self.find_vault(row)
+                else:
+                    self.check(row)
             except Exception as e:  # noqa: BLE001 — один агент не мешает другим
                 print(f"агент {row['slot']}: {type(e).__name__}: {e}",
                       file=sys.stderr)
@@ -669,10 +753,15 @@ def make_handler(host):
                     if not 0 < n <= 4096:
                         raise ValueError
                     body = json.loads(self.rfile.read(n))
-                    vault = body["vault"]
-                except (ValueError, KeyError, TypeError):
-                    raise Refused(400, 'нужно тело {"vault":"axm1…"}')
-                return host.issue(vault, body.get("max_rent_uaxm", 0))
+                    if ("vault" in body) == ("owner" in body):
+                        raise ValueError
+                except (ValueError, TypeError):
+                    raise Refused(400, 'нужно тело {"owner":"axm1…"} для '
+                                       'нового агента или {"vault":"axm1…"}')
+                rent = body.get("max_rent_uaxm", 0)
+                if "owner" in body:
+                    return host.reserve(body["owner"], rent)
+                return host.issue(body["vault"], rent)
             self.guarded(run)
 
         def log_message(self, *a):

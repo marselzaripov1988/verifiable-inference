@@ -28,10 +28,53 @@ pub struct InstantiateMsg {
     /// считается держатель токена с `token_id` = адрес сейфа, а передача
     /// и продажа идут через коллекцию. Без поля — прежний режим «токена №1».
     pub collection: Option<String>,
+    /// Настройка сразу при создании: пользователь подписывает одну сделку
+    /// вместо пяти. Без поля сейф создаётся пустым, как раньше.
+    pub setup: Option<Setup>,
+}
+
+/// Всё, что нужно агенту для работы, одним сообщением.
+#[cw_serde]
+#[derive(Default)]
+pub struct Setup {
+    #[serde(default)]
+    pub pairs: Vec<PairSetup>,
+    #[serde(default)]
+    pub limits: Vec<LimitSetup>,
+    /// Разрешение рабочему ключу. Без поля прежнее остаётся.
+    pub runtime: Option<RuntimeSetup>,
+    /// Сколько uaxm перевести из сейфа на кошелёк рабочего ключа: это
+    /// баланс, из которого агент платит за видеокарты.
+    #[serde(default)]
+    pub runtime_funds: Uint128,
+}
+
+#[cw_serde]
+pub struct PairSetup {
+    pub pool: String,
+    pub orders: String,
+    pub token1: trade::AssetInput,
+    pub token2: trade::AssetInput,
+}
+
+#[cw_serde]
+pub struct LimitSetup {
+    pub asset: trade::AssetInput,
+    pub per_trade: Uint128,
+    pub daily: Uint128,
+}
+
+#[cw_serde]
+pub struct RuntimeSetup {
+    pub address: String,
+    pub expires_at: u64,
 }
 
 #[cw_serde]
 pub enum ExecuteMsg {
+    /// Владелец: настроить и пополнить одной подписью. Единственный вызов,
+    /// который принимает монеты (только uaxm).
+    Setup(Setup),
     #[cfg(feature = "ica")]
     Ica(ica::Execute),
     /// Торговля в SPOT AXIOME: пары, пределы, своп, заявки.
@@ -289,6 +332,68 @@ fn bad(message: &str) -> StdError {
     StdError::generic_err(message)
 }
 
+fn set_runtime(
+    deps: Deps,
+    env: &Env,
+    account: &mut Account,
+    address: &str,
+    expires_at: u64,
+) -> StdResult<()> {
+    if expires_at <= env.block.time.seconds() {
+        return Err(bad("runtime expiration must be in the future"));
+    }
+    account.runtime = Some(Runtime {
+        address: deps.api.addr_validate(address)?,
+        expires_at,
+    });
+    Ok(())
+}
+
+/// Применить настройку от имени владельца. Вызывающий сам проверяет
+/// подпись и сохраняет `account`.
+fn apply_setup(
+    mut deps: DepsMut,
+    env: &Env,
+    account: &mut Account,
+    setup: Setup,
+) -> StdResult<Option<BankMsg>> {
+    let info = MessageInfo {
+        sender: account.owner.clone(),
+        funds: vec![],
+    };
+    let pairs = setup.pairs.into_iter().map(|p| trade::Execute::SetPair {
+        pool: p.pool,
+        orders: p.orders,
+        token1: p.token1,
+        token2: p.token2,
+    });
+    let limits = setup.limits.into_iter().map(|l| trade::Execute::SetLimit {
+        asset: l.asset,
+        per_trade: l.per_trade,
+        daily: l.daily,
+    });
+    for action in pairs.chain(limits) {
+        trade::execute(deps.branch(), env, &info, account, action)?;
+    }
+    if let Some(key) = setup.runtime {
+        set_runtime(deps.as_ref(), env, account, &key.address, key.expires_at)?;
+    }
+    if setup.runtime_funds.is_zero() {
+        return Ok(None);
+    }
+    let Some(key) = account
+        .runtime
+        .as_ref()
+        .filter(|key| env.block.time.seconds() < key.expires_at)
+    else {
+        return Err(bad("runtime_funds needs an active runtime"));
+    };
+    Ok(Some(BankMsg::Send {
+        to_address: key.address.to_string(),
+        amount: vec![coin(setup.runtime_funds.u128(), DENOM)],
+    }))
+}
+
 fn check_token(token_id: &str) -> StdResult<()> {
     if token_id == TOKEN_ID {
         Ok(())
@@ -306,7 +411,7 @@ pub(crate) fn runtime_authorized(account: &Account, addr: &Addr, seconds: u64) -
 
 #[entry_point]
 pub fn instantiate(
-    deps: DepsMut,
+    mut deps: DepsMut,
     env: Env,
     info: MessageInfo,
     msg: InstantiateMsg,
@@ -320,19 +425,21 @@ pub fn instantiate(
         .collection
         .map(|addr| deps.api.addr_validate(&addr))
         .transpose()?;
-    STATE.save(
-        deps.storage,
-        &Account {
-            owner: owner.clone(),
-            registry,
-            runtime: None,
-            ownership_epoch: 0,
-            daily_limit: msg.daily_limit,
-            spending_day: env.block.time.seconds() / DAY,
-            spent: Uint128::zero(),
-            collection,
-        },
-    )?;
+    let mut account = Account {
+        owner: owner.clone(),
+        registry,
+        runtime: None,
+        ownership_epoch: 0,
+        daily_limit: msg.daily_limit,
+        spending_day: env.block.time.seconds() / DAY,
+        spent: Uint128::zero(),
+        collection,
+    };
+    let topup = match msg.setup {
+        Some(setup) => apply_setup(deps.branch(), &env, &mut account, setup)?,
+        None => None,
+    };
+    STATE.save(deps.storage, &account)?;
     PROFILE.save(
         deps.storage,
         &Profile {
@@ -341,13 +448,24 @@ pub fn instantiate(
         },
     )?;
     Ok(Response::new()
+        .add_messages(topup)
         .add_attribute("token_id", TOKEN_ID)
         .add_attribute("owner", owner))
 }
 
 #[entry_point]
-pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> StdResult<Response> {
-    if !info.funds.is_empty() {
+pub fn execute(
+    mut deps: DepsMut,
+    env: Env,
+    info: MessageInfo,
+    msg: ExecuteMsg,
+) -> StdResult<Response> {
+    if matches!(msg, ExecuteMsg::Setup(_)) {
+        // Другую монету из сейфа потом не вывести.
+        if info.funds.iter().any(|c| c.denom != DENOM) {
+            return Err(bad("setup accepts only uaxm"));
+        }
+    } else if !info.funds.is_empty() {
         return Err(bad("fund the account with a bank transfer"));
     }
     let resolved = resolve(deps.as_ref(), &env, STATE.load(deps.storage)?)?;
@@ -396,6 +514,9 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
         return Err(bad("owner required"));
     }
     let response = match msg {
+        ExecuteMsg::Setup(setup) => Response::new()
+            .add_messages(apply_setup(deps.branch(), &env, &mut account, setup)?)
+            .add_attribute("action", "setup"),
         ExecuteMsg::TransferNft {
             recipient,
             token_id,
@@ -424,13 +545,7 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             address,
             expires_at,
         } => {
-            if expires_at <= env.block.time.seconds() {
-                return Err(bad("runtime expiration must be in the future"));
-            }
-            account.runtime = Some(Runtime {
-                address: deps.api.addr_validate(&address)?,
-                expires_at,
-            });
+            set_runtime(deps.as_ref(), &env, &mut account, &address, expires_at)?;
             Response::new().add_attribute("action", "set_runtime")
         }
         ExecuteMsg::RevokeRuntime {} => {
