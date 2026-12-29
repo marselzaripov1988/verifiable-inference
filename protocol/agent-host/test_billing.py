@@ -97,7 +97,7 @@ class Ledger:
             if "/balances/" in path:
                 return 200, {"balance": {"amount": str(self.axm.get(me, 0))}}
             if path.endswith("/simulate"):
-                return 200, {"gas_info": {"gas_used": "100000"}}
+                return 200, {"gas_info": {"gas_used": "60000"}}
             if method == "POST":
                 x = hashlib.sha256(base64.b64decode(
                     body["tx_bytes"])).hexdigest().upper()
