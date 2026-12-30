@@ -347,6 +347,7 @@ class Host:
             cfg.rest, contract, q))
         self.lock = threading.RLock()
         self.symbols = {}
+        self.lost = {}                   # с каких пор деньги без агента
         self.look_at = {}                # когда снова искать агента ключа
         self.busy = set()                # ради кого карты включены сейчас
         self.bill = billing.Billing(
@@ -441,6 +442,27 @@ class Host:
             if len(page) < 30:
                 return
             after = page[-1]
+
+    def return_lost(self, slot, have):
+        """Деньги пришли на ключ, а агента с ним за час не нашлось: его
+        успели продать или сменили ему ключ. Вернуть тому, кто просил."""
+        if not have or have[0] <= 500_000:
+            self.lost.pop(slot, None)
+            return
+        now = self.now()
+        with self.lock:
+            row = self.store.q("SELECT * FROM keys WHERE slot=?", slot)[0]
+            if not row["vault"].startswith(NEW):         # агент нашёлся
+                self.lost.pop(slot, None)
+            elif (now - self.lost.setdefault(slot, now) >= 3600
+                    and not self.bill.pending(slot)):
+                self.look_at.pop(slot, None)
+                self.find_vault(row)                     # последний раз
+                row = self.store.q("SELECT * FROM keys WHERE slot=?",
+                                   slot)[0]
+                if row["vault"].startswith(NEW):
+                    self.bill.refund(row)
+                self.lost.pop(slot, None)
 
     def issue(self, vault, max_rent=0):
         """Рабочий ключ для сейфа и сообщение, которое подпишет владелец.
@@ -620,7 +642,13 @@ class Host:
             except Exception as e:  # noqa: BLE001 — один агент не мешает другим
                 print(f"агент {row['slot']}: {type(e).__name__}: {e}",
                       file=sys.stderr)
-            self.bill.refresh(row)
+            have = self.bill.refresh(row)
+            try:
+                if row["vault"].startswith(NEW):
+                    self.return_lost(row["slot"], have)
+            except Exception as e:  # noqa: BLE001 — поиск не удался: ждём
+                print(f"ключ {row['slot']}: {type(e).__name__}: {e}",
+                      file=sys.stderr)
         try:
             self.money()
         except Exception as e:  # noqa: BLE001 — агенты важнее расчётов

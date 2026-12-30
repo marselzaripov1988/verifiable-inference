@@ -57,6 +57,8 @@ class Ledger:
             return "axm1creator"
         if "account" in q:
             return json.loads(json.dumps(self.acc[contract]))
+        if "accounts_of" in q:
+            return {"accounts": []}
         if "trade_policy" in q:
             return {"pairs": [["axm1pool", {
                 "orders": "axm1o", "token1": {"native": "uaxm"},
@@ -465,6 +467,35 @@ check("возврат виден", [x["token"] for x in R] == ["AXM", "BARTR"]
       and {x["state"] for x in R} == {"done"} and R[0]["to"] == OWNER, R)
 check("неизвестный агент — 404",
       refused(lambda: host.withdraw(VAULTS[2])) == 404)
+
+# --- ключ нового агента: деньги есть, а агента с ним нет
+host, c = make()
+n = host.reserve(OWNER2, 0)["runtime"]
+c.axm[n] = 300 * AXM
+for _ in range(60):
+    T[0] += 30
+    host.tick()
+check("полчаса ищем агента, деньги не трогаем", c.axm[n] == 300 * AXM)
+real = host.query
+
+
+def down(contract, q):
+    if "accounts_of" in q:
+        raise h.chain.ChainUnavailable("нет связи")
+    return real(contract, q)
+
+
+host.query = down
+for _ in range(80):
+    T[0] += 30
+    host.tick()
+check("без связи с сетью не возвращаем", c.axm[n] == 300 * AXM)
+host.query = real
+for _ in range(6):
+    T[0] += 30
+    host.tick()
+check("за час не нашёлся — вернули тому, кто просил ключ",
+      c.axm[OWNER2] == 300 * AXM - FEE and c.axm[n] == 0, c.axm)
 
 # --- продажа: остаток прежнему владельцу, новый начинает с нуля
 host, c = make()
