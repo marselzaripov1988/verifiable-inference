@@ -14,7 +14,7 @@ g() { git -C "$src" "$@"; }
 
 [ -z "$(g status --porcelain --untracked-files=no)" ] || { echo "В $src чужие правки, ничего не меняю"; exit 1; }
 old=$(g rev-parse HEAD)
-if [ "$old" = "$commit" ]; then echo "Уже стоит $commit"; exit 0; fi
+if [ "$old" = "$commit" ] && [ $# = 0 ]; then echo "Уже стоит $commit"; exit 0; fi
 g fetch -q https://github.com/marselzaripov1988/verifiable-inference "${LANE_BRANCH:-lane-sender}"
 g cat-file -e "$commit^{commit}"
 
