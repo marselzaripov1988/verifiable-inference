@@ -207,6 +207,8 @@ def fmt_digest(rec):
             f"связки проверены {rec.get('rounds', 0)} раз{where}.")
     b = rec.get("best")
     if not b:
+        if not rec.get("rounds") and rec.get("why"):
+            return head + f"\nСвязки не проверялись: {rec['why']}."
         return head + "\nВыгодных связок не было."
     line = (f"\nЛучшая: {b.get('route')} на {axm(b.get('amount'))} AXM — "
             f"{signed(b.get('gross'))} AXM до газа, газ {axm(b.get('gas'))}, "

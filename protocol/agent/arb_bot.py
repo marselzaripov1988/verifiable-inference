@@ -507,6 +507,8 @@ class ArbBot:
         snap = self.reserves()
         cap = self.room()
         if cap <= 0:
+            self.hour_note(now, why="дневной предел сейфа исчерпан"
+                           if self.limit else "в сейфе нет предела на AXM")
             self._save_state()
             return None
         price = gas_price(self.cfg["gas_prices"])

@@ -253,6 +253,10 @@ def main():
                                  "gas": 3460000, "net": 8690000}})
     check("сводка с причиной", "Не отправлена: нет AXM на газ." in dgw
           and "ниже порога" not in dgw, dgw)
+    dgl = feed.fmt_arb({"kind": "digest", "hour": 12, "rounds": 0, "best": None,
+                        "why": "дневной предел сейфа исчерпан"})
+    check("сводка: предел исчерпан", "Связки не проверялись: дневной предел "
+          "сейфа исчерпан." in dgl, dgl)
     dg0 = feed.fmt_arb({"kind": "digest", "hour": 5, "rounds": 3,
                         "best": None})
     check("сводка без связок", "Выгодных связок не было" in dg0, dg0)

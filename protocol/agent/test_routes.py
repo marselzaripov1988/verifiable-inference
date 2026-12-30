@@ -512,6 +512,22 @@ class Bot(unittest.TestCase):
             self.assertTrue(dg["best"]["taken"])
             self.assertEqual(dg["txs"], ["ABC"])
 
+    def test_digest_says_daily_limit_is_spent(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3 + 60]
+            lim = {"per_trade": "10000000", "daily": "30000000",
+                   "day": 3, "spent": "30000000"}
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False),
+                                 lcd=FakeLcd(snap_triangle(), limit=lim),
+                                 wallet=FakeWallet(), clock=lambda: clock[0])
+            bot.step()
+            for _ in range(2):
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"][0]
+            self.assertEqual((dg["rounds"], dg["why"]),
+                             (0, "дневной предел сейфа исчерпан"))
+
     def test_gas_estimate_learns_from_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(gas=5_000_000)
