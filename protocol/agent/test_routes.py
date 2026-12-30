@@ -184,7 +184,7 @@ class FakeWallet:
     def __init__(self, gas=900_000, fail=False):
         self.sent, self.gas, self.fail = [], gas, fail
 
-    def simulate(self, msg, contract=None):
+    def simulate(self, msg, contract=None, sequence=None):
         if self.fail:
             raise RuntimeError("route return below min_return")
         return self.gas
@@ -541,6 +541,23 @@ class Bot(unittest.TestCase):
             bot.wallet, bot.pause_until = ok, 0
             bot.step()
             self.assertEqual(bot.gas_seen[3], 2925)
+
+    def test_simulation_retries_sequence_of_other_bot(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            seen = []
+
+            def sim(msg, contract=None, sequence=None):
+                seen.append(sequence)
+                if sequence != 218:
+                    raise RuntimeError("account sequence mismatch, expected 218, got 217")
+                return 900_000
+            w.simulate = sim
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(seen, [None, 218])
+            self.assertEqual(len(w.sent), 1)
 
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:

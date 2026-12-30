@@ -338,7 +338,7 @@ class Wallet:
         """Отправить и ДОЖДАТЬСЯ `code=0` в блоке. Иначе — `TxFailed`."""
         with self._lock:
             self._check_chain()
-            for attempt in range(2):
+            for attempt in range(3):
                 if self._account is None:
                     self._account = self.account()
                 number, seq = self._account
@@ -349,7 +349,7 @@ class Wallet:
                     h = self._broadcast(raw)
                 except tx.TxFailed as e:
                     expected = re.search(r"expected (\d+), got (\d+)", str(e))
-                    if expected and attempt == 0:
+                    if expected and attempt < 2:
                         self._account = (number, int(expected.group(1)))
                         continue
                     # Номер мог разойтись с цепочкой (сетевой сбой посреди
