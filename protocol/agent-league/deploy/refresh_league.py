@@ -81,7 +81,7 @@ def main():
     for i in range(0, len(stale), BATCH):
         batch = stale[i:i + BATCH]
         tx = league.execute({"refresh": {"agents": batch}}, wallet).wait_to_complete()
-        print(f"refresh {len(batch)} агентов: сделка {tx.tx_hash}, газ {tx.gas_used}")
+        print(f"refresh {len(batch)} агентов: сделка {tx.tx_hash}, газ {getattr(tx.response, 'gas_used', '?')}")
 
 
 if __name__ == "__main__":
