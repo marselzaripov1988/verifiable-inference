@@ -307,13 +307,45 @@ def fmt_agents(rec, verbose=False):
     return None
 
 
-FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents}
+# --- бэкран (vi-lane, lane_arb.py) -----------------------------------------
+
+#: отданные круги бэкрана до исхода: txhash → запись sent (в state["lane_open"]).
+LANE = {}
+
+
+def fmt_lane(rec, verbose=False):
+    """Бэкран отдаёт круг узлу валидатора (`sent`), исход виден позже
+    (`settled`). В канал — только исход: прошёл или сорвался. Расчётный
+    выигрыш из журнала бэкрана не публикуем, итог — в сделке по ссылке."""
+    k = rec.get("kind")
+    if k == "sent" and rec.get("txhash"):
+        LANE[rec["txhash"]] = {x: rec.get(x) for x in
+                               ("route", "amount", "fee", "t")}
+        return None
+    if k == "settled":
+        w = LANE.pop(rec.get("txhash"), None)
+        if w is None or rec.get("ok") is None:
+            return None
+        what = (f"{w.get('route')} на {axm(w.get('amount'))} AXM"
+                if w.get("route") else "круг")
+        if rec.get("ok"):
+            return (f"🔄 Круг за чужой сделкой прошёл: {what}, газ "
+                    f"{axm(w.get('fee'))} AXM." + tx_link(rec.get("txhash")))
+        return (f"⚠️ Круг за чужой сделкой сорвался: {what}. Сейф откатил "
+                f"круг, потерян только газ {axm(w.get('fee'))} AXM."
+                + tx_link(rec.get("txhash")))
+    return None
+
+
+FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents,
+              "lane": fmt_lane}
 
 
 # --- итоги за сутки по каждому агенту ---------------------------------------
 
 MSK = 3 * 3600
-AGENT_NAMES = {"arb": "арбитражный агент (круги по связкам)",
+AGENT_NAMES = {"lane": "бэкран (круги за чужими сделками)",
+               "arb": "арбитражный агент (круги по связкам)",
                "trader": "агент-трейдер (заявки в стакане)"}
 MAX_TXS = 30             # хешей в итогах дня, дальше — только число
 
@@ -339,6 +371,15 @@ def tally(name, acc, rec):
             acc["failed"] = acc.get("failed", 0) + 1
         elif k == "topup":
             acc["topup"] = acc.get("topup", 0) + int(rec.get("amount") or 0)
+    elif name == "lane":
+        if k == "settled" and rec.get("ok") is not None:
+            w = LANE.get(rec.get("txhash")) or {}
+            acc["gas"] = acc.get("gas", 0) + int(w.get("fee") or 0)
+            if rec.get("ok"):
+                acc["n"] = acc.get("n", 0) + 1
+                acc.setdefault("txs", []).append(rec.get("txhash"))
+            else:
+                acc["failed"] = acc.get("failed", 0) + 1
     elif name == "trader":
         if k == "sent":
             msg = (rec.get("msg") or {}).get("trade") or {}
@@ -379,6 +420,11 @@ def fmt_day(name, day, acc):
             body += f"\nСорвалось кругов: {acc['failed']}."
         if acc.get("topup"):
             body += f"\nГаз пополнен из сейфа: {axm(acc['topup'])} AXM."
+    elif name == "lane":
+        body = (f"\nкругов прошло {n}, газ {axm(gas)} AXM." if n or gas
+                else "\nкругов не было.")
+        if acc.get("failed"):
+            body += f"\nСорвалось кругов: {acc['failed']}."
     else:
         if not n:
             body = "\nсделок не было."
@@ -531,6 +577,8 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
     Telegram отвергает насовсем (400), пропускается с пометкой в логе,
     чтобы журнал не встал."""
     sent = 0
+    global LANE
+    LANE = state.setdefault("lane_open", {})
     for name, path in journals.items():
         fmt = FORMATTERS.get(name)
         if not fmt:

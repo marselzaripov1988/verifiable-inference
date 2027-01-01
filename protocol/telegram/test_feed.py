@@ -265,6 +265,30 @@ def main():
     check("имя агента в итогах дня", sorted(t.split("\n")[0] for t in bx.out) ==
           ["🤖 Агент arb-2.agents.axm", "🤖 Агент onidel.agents.axm"], bx.out)
 
+    # бэкран: только исход круга
+    jl = os.path.join(jd, "lane.jsonl")
+    open(jl, "w").close()
+    js2, st2, b2 = {"lane": jl}, {}, Box()
+    feed.run_once(js2, st2, b2, pause=0, daily=True, now=day0 + 10,
+                  agents={"lane": "arb-2.agents.axm · бэкран"})
+    write(jl, [{"t": day0 + 20, "kind": "sent", "txhash": "L1", "route": "AXM→AUSD→BREAD→AXM",
+                "amount": 5000000000, "fee": 3375000, "gross": 123},
+               {"t": day0 + 30, "kind": "sent", "txhash": "L2", "route": "AXM→BSC→AXM",
+                "amount": 300000000, "fee": 3375000},
+               {"t": day0 + 40, "kind": "settled", "txhash": "L1", "ok": True},
+               {"t": day0 + 50, "kind": "settled", "txhash": "L2", "ok": False}])
+    feed.run_once(js2, st2, b2, pause=0, daily=True, now=day0 + 60,
+                  agents={"lane": "arb-2.agents.axm · бэкран"})
+    check("бэкран: прошёл и сорвался", len(b2.out) == 2
+          and b2.out[0].startswith("🤖 Агент arb-2.agents.axm · бэкран\n🔄 Круг за чужой")
+          and "на 5 000 AXM" in b2.out[0] and "сорвался" in b2.out[1]
+          and "123" not in b2.out[0], b2.out)
+    b2.out.clear()
+    feed.run_once(js2, st2, b2, pause=0, daily=True, now=day0 + 86400 + 5,
+                  agents={"lane": "x"})
+    check("бэкран: итоги дня", len(b2.out) == 1 and "кругов прошло 1, газ 6.75 AXM"
+          in b2.out[0] and "Сорвалось кругов: 1" in b2.out[0], b2.out)
+
     dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
                         "min_profit": 1000000, "why": "нет AXM на газ",
                         "best": {"route": "AXM→RIP→CLX→AUSD→AXM", "hops": 4,
