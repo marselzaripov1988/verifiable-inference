@@ -289,6 +289,39 @@ def main():
     check("бэкран: итоги дня", len(b2.out) == 1 and "кругов прошло 1, газ 6.75 AXM"
           in b2.out[0] and "Сорвалось кругов: 1" in b2.out[0], b2.out)
 
+    # задания на инференс: один пост после итога
+    jj = os.path.join(jd, "jobs.jsonl")
+    open(jj, "w").close()
+    js3, st3, b3 = {"jobs": jj}, {}, Box()
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 5)
+    stage = lambda st, tx, **k: {"t": day0 + 100, "kind": "job_stage", "job": 59,
+                                 "stage": st, "tx": tx, **k}
+    write(jj, [stage("submit_job", "P1", by="axm1payer", price="12000000",
+                     verifier_fee="3000000", total="15000000", denom="BARTR"),
+               stage("claim_job", "C1", by="axm1node"),
+               stage("submit_answer", "A1", by="axm1node"),
+               stage("submit_check", "K1", by="axm1checker", collected="1")])
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 200)
+    check("задание: до итога молчим", b3.out == [], b3.out)
+    write(jj, [stage("finalize", "F1", by="axm1node", mismatched="0",
+                     guilty="false", verifier_fees="3000000", settled="12000000")])
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 300)
+    check("задание: пост со всеми стадиями", len(b3.out) == 1 and all(
+        x in b3.out[0] for x in ("задание №59", "15 BARTR", "P1", "C1", "A1",
+                                 "K1", "F1", "ответы совпали")), b3.out)
+    write(jj, [{"t": day0 + 400, "kind": "rating", "updated_at": day0,
+                "rows": [{"agent": "axm1x", "name": "arb-2.agents.axm",
+                          "pnl": 21028354, "trades": 6, "drawdown": 0,
+                          "score": 7885632}]}])
+    b3.out.clear()
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 500)
+    check("рейтинг", len(b3.out) == 1 and "1. arb-2.agents.axm: +21.03 AXM, "
+          "сделок 6" in b3.out[0], b3.out)
+    b3.out.clear()
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 86400 + 5)
+    check("задания: итоги дня", len(b3.out) == 1 and "заданий проверено 1, "
+          "узлам и проверяющим выплачено 15 BARTR" in b3.out[0], b3.out)
+
     dgw = feed.fmt_arb({"kind": "digest", "hour": 7, "rounds": 2, "sent": 0,
                         "min_profit": 1000000, "why": "нет AXM на газ",
                         "best": {"route": "AXM→RIP→CLX→AUSD→AXM", "hops": 4,

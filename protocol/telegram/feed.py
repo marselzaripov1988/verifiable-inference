@@ -337,14 +337,91 @@ def fmt_lane(rec, verbose=False):
     return None
 
 
+# --- задания на инференс и рейтинг (jobs_watch.py) -------------------------
+
+#: стадии незавершённых заданий: номер → {стадия: запись} (в state["jobs_open"]).
+JOBS = {}
+
+
+def who_short(a):
+    return short(a) if a else "?"
+
+
+def fmt_jobs(rec, verbose=False):
+    """Задание на инференс — одним постом после итога, со ссылкой на
+    каждую стадию: оплата, узел взял, ответ, проверка, итог."""
+    k = rec.get("kind")
+    if k == "rating":
+        return fmt_rating(rec)
+    if k != "job_stage":
+        return None
+    job, stage = str(rec.get("job")), rec.get("stage")
+    if stage in ("cancel_job", "release_job"):
+        JOBS.pop(job, None)
+        return None
+    st = JOBS.setdefault(job, {})
+    if stage == "submit_check":
+        st.setdefault("checks", []).append(rec)
+    else:
+        st[stage] = rec
+    if stage not in ("finalize", "resolve_dispute"):
+        return None
+    JOBS.pop(job, None)
+    pay = st.get("submit_job") or {}
+    cur = pay.get("denom") or "BARTR"
+    node = (st.get("claim_job") or {}).get("by")
+    lines = [f"🧠 Инференс на узле сети, задание №{job}"]
+    if pay:
+        lines.append(f"Оплата: {axm(pay.get('total'))} {cur} (узлу "
+                     f"{axm(pay.get('price'))}, проверяющим "
+                     f"{axm(pay.get('verifier_fee'))}), заказчик "
+                     f"{who_short(pay.get('by'))}: {tx_url(pay.get('tx'))}")
+    if st.get("claim_job"):
+        lines.append(f"Узел {who_short(node)} взял задание: "
+                     f"{tx_url(st['claim_job'].get('tx'))}")
+    if st.get("submit_answer"):
+        lines.append(f"Ответ узла: {tx_url(st['submit_answer'].get('tx'))}")
+    for c in st.get("checks") or []:
+        lines.append(f"Проверяющий {who_short(c.get('by'))} пересчитал ответ: "
+                     f"{tx_url(c.get('tx'))}")
+    if stage == "finalize":
+        bad = int(rec.get("mismatched") or 0)
+        verdict = ("ответы совпали ✅" if not bad else
+                   f"ответ разошёлся у {bad} проверяющих ⚠️")
+        if str(rec.get("guilty")).lower() == "true":
+            verdict += ", узел наказан"
+        lines.append(f"Итог: {verdict}; узлу {axm(rec.get('settled'))} {cur}, "
+                     f"проверяющим {axm(rec.get('verifier_fees'))} {cur}: "
+                     f"{tx_url(rec.get('tx'))}")
+    else:
+        lines.append(f"Итог по спору: {tx_url(rec.get('tx'))}")
+    return "\n".join(lines)
+
+
+def fmt_rating(rec):
+    rows = rec.get("rows") or []
+    if not rows:
+        return None
+    when = time.strftime("%d.%m.%Y %H:%M", time.gmtime(int(rec.get("updated_at") or 0) + MSK))
+    out = [f"🏆 Рейтинг агентов (лига в сети Axiome), оценки на {when} МСК:"]
+    for i, r in enumerate(rows, 1):
+        out.append(f"{i}. {r.get('name') or short(r.get('agent'))}: "
+                   f"{signed(r.get('pnl'))} AXM, сделок {r.get('trades')}, "
+                   f"просадка {axm(r.get('drawdown'))}, оценка {signed(r.get('score'))}")
+    out.append("Оценка = прибыль × доверие по числу сделок − половина просадки; "
+               "считаются только официальные пулы SPOT.")
+    return "\n".join(out)
+
+
 FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents,
-              "lane": fmt_lane}
+              "lane": fmt_lane, "jobs": fmt_jobs}
 
 
 # --- итоги за сутки по каждому агенту ---------------------------------------
 
 MSK = 3 * 3600
-AGENT_NAMES = {"lane": "бэкран (круги за чужими сделками)",
+AGENT_NAMES = {"jobs": "инференс на узлах сети",
+               "lane": "бэкран (круги за чужими сделками)",
                "arb": "арбитражный агент (круги по связкам)",
                "trader": "агент-трейдер (заявки в стакане)"}
 MAX_TXS = 30             # хешей в итогах дня, дальше — только число
@@ -371,6 +448,13 @@ def tally(name, acc, rec):
             acc["failed"] = acc.get("failed", 0) + 1
         elif k == "topup":
             acc["topup"] = acc.get("topup", 0) + int(rec.get("amount") or 0)
+    elif name == "jobs":
+        if k == "job_stage" and rec.get("stage") == "finalize":
+            acc["n"] = acc.get("n", 0) + 1
+            acc["paid"] = acc.get("paid", 0) + int(rec.get("settled") or 0) + \
+                int(rec.get("verifier_fees") or 0)
+            if int(rec.get("mismatched") or 0):
+                acc["failed"] = acc.get("failed", 0) + 1
     elif name == "lane":
         if k == "settled" and rec.get("ok") is not None:
             w = LANE.get(rec.get("txhash")) or {}
@@ -420,6 +504,11 @@ def fmt_day(name, day, acc):
             body += f"\nСорвалось кругов: {acc['failed']}."
         if acc.get("topup"):
             body += f"\nГаз пополнен из сейфа: {axm(acc['topup'])} AXM."
+    elif name == "jobs":
+        body = (f"\nзаданий проверено {n}, узлам и проверяющим выплачено "
+                f"{axm(acc.get('paid') or 0)} BARTR." if n else "\nзаданий не было.")
+        if acc.get("failed"):
+            body += f"\nРасхождений в ответах: {acc['failed']}."
     elif name == "lane":
         body = (f"\nкругов прошло {n}, газ {axm(gas)} AXM." if n or gas
                 else "\nкругов не было.")
@@ -577,8 +666,9 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
     Telegram отвергает насовсем (400), пропускается с пометкой в логе,
     чтобы журнал не встал."""
     sent = 0
-    global LANE
+    global LANE, JOBS
     LANE = state.setdefault("lane_open", {})
+    JOBS = state.setdefault("jobs_open", {})
     for name, path in journals.items():
         fmt = FORMATTERS.get(name)
         if not fmt:

@@ -1,0 +1,15 @@
+[Unit]
+Description=Сторож заданий на инференс и рейтинга агентов → журнал для ленты
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=JOBS_LCD=http://127.0.0.1:1317
+Environment=JOBS_JOURNAL=/root/jobs-live/jobs-journal.jsonl
+Environment=JOBS_STATE=/root/jobs-live/jobs-state.json
+ExecStart=/usr/bin/python3 /opt/vi-feed/jobs_watch.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
