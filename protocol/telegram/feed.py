@@ -20,6 +20,8 @@
     FEED_FROM_START=0                1 — опубликовать и старые записи
     FEED_VERBOSE=0                   1 — ещё отказы и ошибки (для внутреннего канала)
     FEED_DAILY=1                     итоги за сутки по каждому агенту в полночь МСК
+    FEED_AGENTS=arb=arb-2.agents.axm,trader=onidel.agents.axm
+                                     имя агента в каждом посте этого журнала
     FEED_TX_URL=https://axiomechain.org/transactions/{tx}   ссылка на сделку
                                      (по умолчанию — обозреватель Axiome)
 
@@ -207,6 +209,8 @@ def fmt_digest(rec):
             f"связки проверены {rec.get('rounds', 0)} раз{where}.")
     b = rec.get("best")
     if not b:
+        if not rec.get("rounds") and rec.get("why"):
+            return head + f"\nСвязки не проверялись: {rec['why']}."
         return head + "\nВыгодных связок не было."
     line = (f"\nЛучшая: {b.get('route')} на {axm(b.get('amount'))} AXM — "
             f"{signed(b.get('gross'))} AXM до газа, газ {axm(b.get('gas'))}, "
@@ -303,13 +307,45 @@ def fmt_agents(rec, verbose=False):
     return None
 
 
-FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents}
+# --- бэкран (vi-lane, lane_arb.py) -----------------------------------------
+
+#: отданные круги бэкрана до исхода: txhash → запись sent (в state["lane_open"]).
+LANE = {}
+
+
+def fmt_lane(rec, verbose=False):
+    """Бэкран отдаёт круг узлу валидатора (`sent`), исход виден позже
+    (`settled`). В канал — только исход: прошёл или сорвался. Расчётный
+    выигрыш из журнала бэкрана не публикуем, итог — в сделке по ссылке."""
+    k = rec.get("kind")
+    if k == "sent" and rec.get("txhash"):
+        LANE[rec["txhash"]] = {x: rec.get(x) for x in
+                               ("route", "amount", "fee", "t")}
+        return None
+    if k == "settled":
+        w = LANE.pop(rec.get("txhash"), None)
+        if w is None or rec.get("ok") is None:
+            return None
+        what = (f"{w.get('route')} на {axm(w.get('amount'))} AXM"
+                if w.get("route") else "круг")
+        if rec.get("ok"):
+            return (f"🔄 Круг за чужой сделкой прошёл: {what}, газ "
+                    f"{axm(w.get('fee'))} AXM." + tx_link(rec.get("txhash")))
+        return (f"⚠️ Круг за чужой сделкой сорвался: {what}. Сейф откатил "
+                f"круг, потерян только газ {axm(w.get('fee'))} AXM."
+                + tx_link(rec.get("txhash")))
+    return None
+
+
+FORMATTERS = {"trader": fmt_trader, "arb": fmt_arb, "agents": fmt_agents,
+              "lane": fmt_lane}
 
 
 # --- итоги за сутки по каждому агенту ---------------------------------------
 
 MSK = 3 * 3600
-AGENT_NAMES = {"arb": "арбитражный агент (круги по связкам)",
+AGENT_NAMES = {"lane": "бэкран (круги за чужими сделками)",
+               "arb": "арбитражный агент (круги по связкам)",
                "trader": "агент-трейдер (заявки в стакане)"}
 MAX_TXS = 30             # хешей в итогах дня, дальше — только число
 
@@ -335,6 +371,15 @@ def tally(name, acc, rec):
             acc["failed"] = acc.get("failed", 0) + 1
         elif k == "topup":
             acc["topup"] = acc.get("topup", 0) + int(rec.get("amount") or 0)
+    elif name == "lane":
+        if k == "settled" and rec.get("ok") is not None:
+            w = LANE.get(rec.get("txhash")) or {}
+            acc["gas"] = acc.get("gas", 0) + int(w.get("fee") or 0)
+            if rec.get("ok"):
+                acc["n"] = acc.get("n", 0) + 1
+                acc.setdefault("txs", []).append(rec.get("txhash"))
+            else:
+                acc["failed"] = acc.get("failed", 0) + 1
     elif name == "trader":
         if k == "sent":
             msg = (rec.get("msg") or {}).get("trade") or {}
@@ -375,6 +420,11 @@ def fmt_day(name, day, acc):
             body += f"\nСорвалось кругов: {acc['failed']}."
         if acc.get("topup"):
             body += f"\nГаз пополнен из сейфа: {axm(acc['topup'])} AXM."
+    elif name == "lane":
+        body = (f"\nкругов прошло {n}, газ {axm(gas)} AXM." if n or gas
+                else "\nкругов не было.")
+        if acc.get("failed"):
+            body += f"\nСорвалось кругов: {acc['failed']}."
     else:
         if not n:
             body = "\nсделок не было."
@@ -410,11 +460,12 @@ def day_records(name, rec, days):
 
 
 def day_close(days, now):
-    """Сутки кончились, а записей после полуночи нет — закрыть по часам."""
+    """Сутки кончились, а записей после полуночи нет — закрыть по часам.
+    Возвращает [(журнал, текст)]."""
     out = []
     for name, cur in list(days.items()):
         if msk_day(now) > cur["day"]:
-            out.append(fmt_day(name, cur["day"], cur["acc"]))
+            out.append((name, fmt_day(name, cur["day"], cur["acc"])))
             days[name] = {"day": msk_day(now), "acc": {}}
     return out
 
@@ -512,14 +563,22 @@ class Printer:
         print(text + "\n---")
 
 
+def who(name, agents):
+    """Первая строка поста: какой агент это сделал."""
+    a = (agents or {}).get(name)
+    return f"🤖 Агент {a}\n" if a else ""
+
+
 def run_once(journals, state, sender, from_start=False, verbose=False,
-             pause=1.0, save=None, daily=False, now=None):
+             pause=1.0, save=None, daily=False, now=None, agents=None):
     """Один проход по журналам. Позиция двигается и сохраняется (`save`)
     после каждой записи: сбой Telegram посреди пакета не даст дублей,
     а следующий проход начнёт с неотправленной записи. Запись, которую
     Telegram отвергает насовсем (400), пропускается с пометкой в логе,
     чтобы журнал не встал."""
     sent = 0
+    global LANE
+    LANE = state.setdefault("lane_open", {})
     for name, path in journals.items():
         fmt = FORMATTERS.get(name)
         if not fmt:
@@ -537,6 +596,7 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
             if text:
                 texts.append(text)
             for text in texts:
+                text = who(name, agents) + text
                 if len(text) > TG_LIMIT:
                     text = text[:TG_LIMIT - 1] + "…"
                 try:
@@ -560,9 +620,10 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
         state[name] = pos
     if daily and state.get("days"):
         was = json.loads(json.dumps(state["days"]))
-        for text in day_close(state["days"], time.time() if now is None else now):
+        for name, text in day_close(state["days"],
+                                    time.time() if now is None else now):
             try:
-                sender.send(text)
+                sender.send(who(name, agents) + text)
                 sent += 1
             except urllib.error.HTTPError as e:
                 if e.code != 400:
@@ -600,6 +661,7 @@ def main(argv=None):
     verbose = env.get("FEED_VERBOSE") == "1"
     interval = int(env.get("FEED_INTERVAL") or 30)
     daily = env.get("FEED_DAILY", "1") != "0"
+    agents = parse_journals(env.get("FEED_AGENTS") or "")
     state = load_state(state_path)
     while True:
         try:
@@ -607,7 +669,7 @@ def main(argv=None):
                          pause=0 if a.dry else 1.0,
                          save=None if a.dry else
                          (lambda st: save_state(state_path, st)),
-                         daily=daily)
+                         daily=daily, agents=agents)
             if n:
                 log.info("опубликовано %d", n)
         except Exception as e:  # noqa: BLE001 — сеть: следующий проход

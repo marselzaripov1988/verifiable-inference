@@ -184,7 +184,7 @@ class FakeWallet:
     def __init__(self, gas=900_000, fail=False):
         self.sent, self.gas, self.fail = [], gas, fail
 
-    def simulate(self, msg, contract=None):
+    def simulate(self, msg, contract=None, sequence=None):
         if self.fail:
             raise RuntimeError("route return below min_return")
         return self.gas
@@ -512,6 +512,22 @@ class Bot(unittest.TestCase):
             self.assertTrue(dg["best"]["taken"])
             self.assertEqual(dg["txs"], ["ABC"])
 
+    def test_digest_says_daily_limit_is_spent(self):
+        with tempfile.TemporaryDirectory() as d:
+            clock = [86400 * 3 + 60]
+            lim = {"per_trade": "10000000", "daily": "30000000",
+                   "day": 3, "spent": "30000000"}
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False),
+                                 lcd=FakeLcd(snap_triangle(), limit=lim),
+                                 wallet=FakeWallet(), clock=lambda: clock[0])
+            bot.step()
+            for _ in range(2):
+                clock[0] += 3600
+                bot.step()
+            dg = [r for r in self.journal(d) if r["kind"] == "digest"][0]
+            self.assertEqual((dg["rounds"], dg["why"]),
+                             (0, "дневной предел сейфа исчерпан"))
+
     def test_gas_estimate_learns_from_simulation(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet(gas=5_000_000)
@@ -525,6 +541,23 @@ class Bot(unittest.TestCase):
             bot.wallet, bot.pause_until = ok, 0
             bot.step()
             self.assertEqual(bot.gas_seen[3], 2925)
+
+    def test_simulation_retries_sequence_of_other_bot(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            seen = []
+
+            def sim(msg, contract=None, sequence=None):
+                seen.append(sequence)
+                if sequence != 218:
+                    raise RuntimeError("account sequence mismatch, expected 218, got 217")
+                return 900_000
+            w.simulate = sim
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: 86400 * 3)
+            bot.step()
+            self.assertEqual(seen, [None, 218])
+            self.assertEqual(len(w.sent), 1)
 
     def test_simulation_failure_skips(self):
         with tempfile.TemporaryDirectory() as d:

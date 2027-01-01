@@ -507,6 +507,8 @@ class ArbBot:
         snap = self.reserves()
         cap = self.room()
         if cap <= 0:
+            self.hour_note(now, why="дневной предел сейфа исчерпан"
+                           if self.limit else "в сейфе нет предела на AXM")
             self._save_state()
             return None
         price = gas_price(self.cfg["gas_prices"])
@@ -799,6 +801,22 @@ class ArbBot:
             return None
         return self.send(o, price)
 
+    def simulate(self, msg):
+        """Симуляция. Тем же ключом подписывает и второй бот: пока его
+        сделка ждёт в мемпуле, номер сделки в цепочке на шаг отстаёт, и
+        узел отвечает «expected N, got M». Тогда повторить с номером N."""
+        seq = None
+        for _ in range(3):
+            try:
+                return self.wallet.simulate(msg, contract=self.cfg["account"],
+                                            sequence=seq)
+            except Exception as e:      # noqa: BLE001
+                m = re.search(r"expected (\d+), got (\d+)", str(e))
+                if not m:
+                    raise
+                seq = int(m.group(1))
+        return self.wallet.simulate(msg, contract=self.cfg["account"], sequence=seq)
+
     def send(self, o, price):
         msg = o.message(int(self.cfg["slippage_bps"]))
         info = {"route": o.name(self.names), "hops": len(o.route),
@@ -809,7 +827,7 @@ class ArbBot:
             return None
         if self.cfg["simulate"]:
             try:
-                g = self.wallet.simulate({"trade": msg}, contract=self.cfg["account"])
+                g = self.simulate({"trade": msg})
                 gas = int(g * float(getattr(self.wallet, "gas_adjustment", 1.3)) * price)
             except Exception as e:      # симуляция упала: сейф не пропустит
                 self.journal("skip", why=f"симуляция: {e}"[:300], **info)
