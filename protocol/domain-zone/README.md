@@ -91,3 +91,14 @@ python deploy/deploy_zone.py --key-file C:/Users/x/Desktop/axiome-keys/admin-att
 ```
 
 Скрипт загружает код, создаёт зону, резервирует бренды и сверяет настройки запросами к сети. Состояние — `deploy/deployed-axiome3.json`.
+
+## Имена агентов одной сделкой
+
+[agent_names.py](deploy/agent_names.py) приводит поддомены к таблице `agent_names.json` рядом со скриптом ([пример](deploy/agent_names.example.json)): недостающие и изменённые имена создаёт, убранные из таблицы удаляет. Подписывает владелец родительского имени. Зона берётся из поля `parent`, другую можно указать через `--parent agents.axm`.
+
+```sh
+python agent_names.py --dry-run --names agent_names.json
+python agent_names.py --send --names agent_names.json --key-file <файл ключа>
+```
+
+После передачи родительского имени прежние поддомены перестают действовать, и таблицу нужно применить заново уже ключом нового владельца.

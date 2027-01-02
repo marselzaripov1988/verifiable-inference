@@ -156,7 +156,19 @@ def verify(args):
     return sign.address(pub)
 
 
-def fetch_evidence(endpoint, client_cert, client_key):
+def check_evidence(evidence, fields):
+    if not isinstance(evidence, dict) or set(evidence) != fields:
+        raise ValueError("invalid runtime evidence response")
+    if not isinstance(evidence["report"], str):
+        raise ValueError("runtime report must be Base64 text")
+    report = base64.b64decode(evidence["report"], validate=True)
+    if len(report) != REPORT_SIZE:
+        raise ValueError("invalid runtime report size")
+    return report, fixed_hex(evidence["public_key"], 33, "public key")
+
+
+def fetch_evidence(endpoint, client_cert, client_key, path="/attestation"):
+    """Return the report, public key and certificate. None if there is no next one."""
     url = urlsplit(endpoint)
     if (url.scheme != "https" or not url.hostname or url.username or url.password
             or url.query or url.fragment or url.path not in ("", "/")):
@@ -172,25 +184,37 @@ def fetch_evidence(endpoint, client_cert, client_key):
     try:
         conn.connect()
         cert = conn.sock.getpeercert(binary_form=True)
-        conn.request("GET", "/attestation", headers={"Connection": "close"})
+        conn.request("GET", path, headers={"Connection": "close"})
         response = conn.getresponse()
+        if path != "/attestation" and response.status == 404:
+            return None
         if response.status != 200:
             raise ValueError(f"runtime evidence endpoint returned HTTP {response.status}")
-        payload = response.read(4097)
-        if len(payload) > 4096:
+        payload = response.read(8193)
+        if len(payload) > 8192:
             raise ValueError("runtime evidence response is too large")
     finally:
         conn.close()
     evidence = json.loads(payload)
-    if not isinstance(evidence, dict) or set(evidence) != {"report", "public_key"}:
-        raise ValueError("invalid runtime evidence response")
-    if not isinstance(evidence["report"], str):
-        raise ValueError("runtime report must be Base64 text")
-    report = base64.b64decode(evidence["report"], validate=True)
-    if len(report) != REPORT_SIZE:
-        raise ValueError("invalid runtime report size")
-    pub = fixed_hex(evidence["public_key"], 33, "public key")
-    return report, pub, cert
+    if path == "/attestation":
+        return *check_evidence(evidence, {"report", "public_key"}), cert
+    report, pub = check_evidence(evidence, {"report", "public_key", "certificate"})
+    if not isinstance(evidence["certificate"], str):
+        raise ValueError("the next certificate must be PEM text")
+    # Converting to DER and back drops anything except this one certificate.
+    return report, pub, ssl.PEM_cert_to_DER_cert(evidence["certificate"])
+
+
+def verify_evidence(args, report, pub, cert):
+    """Check one report with the certificate digest it must be bound to."""
+    with tempfile.TemporaryDirectory() as temporary:
+        output = Path(temporary)
+        (output / "report.bin").write_bytes(report)
+        (output / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
+        return verify(argparse.Namespace(**{
+            **vars(args), "output": output,
+            "tls_cert_sha256": hashlib.sha256(cert).hexdigest(),
+        }))
 
 
 def verify_remote(args):
@@ -201,16 +225,21 @@ def verify_remote(args):
     cert_digest = hashlib.sha256(cert).hexdigest()
     if args.tls_cert_sha256 is not None and not hmac.compare_digest(args.tls_cert_sha256, cert_digest):
         raise ValueError("runtime TLS certificate does not match the pinned fingerprint")
-    args.tls_cert_sha256 = cert_digest
-    with tempfile.TemporaryDirectory() as temporary:
-        args.output = Path(temporary)
-        (args.output / "report.bin").write_bytes(report)
-        (args.output / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
-        runtime = verify(args)
+    runtime = verify_evidence(args, report, pub, cert)
+    trusted = ssl.DER_cert_to_PEM_cert(cert)
+    if getattr(args, "include_next", False):
+        following = fetch_evidence(args.endpoint, args.client_cert, args.client_key,
+                                   "/attestation/next")
+        if following is not None:
+            next_report, next_pub, next_cert = following
+            if next_pub != pub:
+                raise ValueError("the next certificate belongs to another runtime key")
+            verify_evidence(args, next_report, next_pub, next_cert)
+            trusted += ssl.DER_cert_to_PEM_cert(next_cert)
     target.mkdir(mode=0o700)
     (target / "report.bin").write_bytes(report)
     (target / "public_key.hex").write_text(pub.hex() + "\n", encoding="ascii")
-    (target / "server.pem").write_text(ssl.DER_cert_to_PEM_cert(cert), encoding="ascii")
+    (target / "server.pem").write_text(trusted, encoding="ascii")
     return runtime
 
 
@@ -242,6 +271,9 @@ def main():
                 command.add_argument("--endpoint", required=True, help="HTTPS origin of the runtime")
                 command.add_argument("--client-cert", required=True, type=Path)
                 command.add_argument("--client-key", required=True, type=Path)
+                command.add_argument("--include-next", action="store_true",
+                                     help="also verify the prepared next certificate and add it "
+                                          "to server.pem, so a gateway trusts both")
     args = parser.parse_args()
     if args.mode != "attest" and (args.vcek is None) != (args.crl is None):
         parser.error("--vcek is required with --crl and cannot be used with --ask-crl")
