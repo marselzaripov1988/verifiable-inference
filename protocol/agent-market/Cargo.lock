@@ -55,6 +55,7 @@ dependencies = [
  "cw20",
  "cw20-base",
  "cw721 0.18.0",
+ "domain-zone",
  "serde",
  "serde_json",
  "zeroize",
@@ -528,6 +529,17 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "subtle",
+]
+
+[[package]]
+name = "domain-zone"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus 1.2.0",
+ "zeroize",
 ]
 
 [[package]]

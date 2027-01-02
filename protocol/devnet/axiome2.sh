@@ -364,5 +364,39 @@ send wasm execute "$ZONE" "{\"transfer_nft\":{\"recipient\":\"$BOB\",\"token_id\
 refused "продавец меняет записи" wasm execute "$ZONE" '{"set_records":{"name":"agent","records":{"endpoint":{"host":"evil.org","path":"/"}}}}' --from alice
 ok "продажа через approve + transfer_nft: записи продавца сброшены, поддомены сняты"
 
+say "12. аукцион агента с именем из зоны"
+# Обновление кода рынка на месте (на основной сети так же: админ контракта
+# — ключ администратора), затем рынок узнаёт адрес зоны.
+send wasm migrate "$MKT" "$MKT_CODE" '{}' --from alice >/dev/null
+send wasm execute "$MKT" "{\"update_config\":{\"zone\":\"$ZONE\"}}" --from alice >/dev/null
+[ "$(smart "$MKT" '{"config":{}}' | jq -r .zone)" = "$ZONE" ] || fail "зона рынка не записана"
+[ "$(smart "$MKT" '{"config":{}}' | jq -c .auction)" = '{"min_duration":3600,"max_duration":2592000,"step_bps":500,"extend_seconds":600}' ] || fail "условия аукциона после migrate: $(smart "$MKT" '{"config":{}}' | jq -c .auction)"
+ok "рынок обновлён через migrate, лоты и настройки на месте, зона $ZONE"
+
+AG2=$(send wasm execute "$FAC2" '{"create_account":{"daily_limit":"1000"}}' --from bob | attr instantiate _contract_address)
+[ -n "$AG2" ] && [ "$AG2" != "null" ] || fail "второй агент не создан"
+# agent.axm теперь у bob (куплено в разделе 11): он даёт сейфу имя.
+send wasm execute "$ZONE" "{\"set_subdomain\":{\"parent\":\"agent\",\"label\":\"arb\",\"owner\":\"$AG2\"}}" --from bob >/dev/null
+[ "$(smart "$ZONE" '{"resolve":{"name":"arb.agent.axm"}}' | jq -r .owner)" = "$AG2" ] || fail "имя не у сейфа"
+AUC=$(echo -n '{"auction":{"start_price":"1000000","duration":3600,"denom":"uaxm","name":"arb.agent.axm"}}' | base64 -w0)
+BADN=$(echo -n '{"auction":{"start_price":"1000000","duration":3600,"denom":"uaxm","name":"bot1.agent.axm"}}' | base64 -w0)
+refused "аукцион под чужим именем" wasm execute "$COL" "{\"send_nft\":{\"contract\":\"$MKT\",\"token_id\":\"$AG2\",\"msg\":\"$BADN\"}}" --from bob
+send wasm execute "$COL" "{\"send_nft\":{\"contract\":\"$MKT\",\"token_id\":\"$AG2\",\"msg\":\"$AUC\"}}" --from bob >/dev/null
+LOT=$(smart "$MKT" "{\"auction\":{\"token_id\":\"$AG2\"}}")
+[ "$(echo "$LOT" | jq -r .name)" = "arb.agent.axm" ] || fail "лот: $LOT"
+ok "агент на аукционе под именем arb.agent.axm, старт 1 AXM, час"
+
+refused "ставка ниже старта" wasm execute "$MKT" "{\"bid\":{\"token_id\":\"$AG2\"}}" --amount 999999uaxm --from joe
+send wasm execute "$MKT" "{\"bid\":{\"token_id\":\"$AG2\"}}" --amount 1000000uaxm --from joe >/dev/null
+refused "ставка меньше шага 5%" wasm execute "$MKT" "{\"bid\":{\"token_id\":\"$AG2\"}}" --amount 1040000uaxm --from alice
+R=$(send wasm execute "$MKT" "{\"bid\":{\"token_id\":\"$AG2\"}}" --amount 1050000uaxm --from alice)
+[ "$(echo "$R" | attr wasm refunded)" = "$JOE" ] || fail "ставка joe не возвращена"
+[ "$(balance "$MKT")" = "1050000" ] || fail "в рынке лежит не одна ставка: $(balance "$MKT")"
+[ "$(smart "$MKT" "{\"auction\":{\"token_id\":\"$AG2\"}}" | jq -r .highest.bidder)" = "$ALICE" ] || fail "лидер не alice"
+ok "ставка joe перебита и возвращена той же сделкой, в рынке только ставка alice"
+refused "итог до конца торгов" wasm execute "$MKT" "{\"settle\":{\"token_id\":\"$AG2\"}}" --from joe
+refused "снять аукцион со ставками" wasm execute "$MKT" "{\"cancel_auction\":{\"token_id\":\"$AG2\"}}" --from bob
+refused "продавец выводит из сейфа на аукционе" wasm execute "$AG2" '{"withdraw":{"amount":"1"}}' --from bob
+
 say "ИТОГ"
 echo "все проверки на axmd $V прошли"
