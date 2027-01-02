@@ -6,9 +6,11 @@
   WATCH_JOURNALS  имя=путь,...               журнал, который должен расти
   WATCH_SILENT    3600                       сколько секунд тишины — тревога
   WATCH_STATE     /var/lib/vi-feed/watchdog.json
-  WATCH_CHAT      куда писать (иначе TG_CHANNEL), TG_TOKEN из /etc/vi-tg.env
+  WATCH_ENV       файл бота с TG_TOKEN и ADMINS (как tg_env у ботов кругов):
+                  тревоги уходят админам в личный чат, не в канал
 """
 import json
+import re
 import os
 import subprocess
 import sys
@@ -58,6 +60,35 @@ def check(units, journals, silent, state, sender, now, **kw):
     return new, fixed
 
 
+class Many:
+    def __init__(self, senders): self.senders = senders
+
+    def send(self, text):
+        for s in self.senders:
+            try:
+                s.send(text)
+            except Exception as e:      # noqa: BLE001
+                print(f"telegram: {e}", file=sys.stderr)
+
+
+def read_env(path):
+    env = {}
+    for line in open(path, encoding="utf-8"):
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def admins(path):
+    """Личные чаты админов из файла бота; канал не используется."""
+    env = read_env(path)
+    ids = re.findall(r"-?\d+", env.get("ADMINS", ""))
+    if not env.get("TG_TOKEN") or not ids:
+        sys.exit(f"в {path} нет TG_TOKEN или ADMINS")
+    return Many([Telegram(env["TG_TOKEN"], i) for i in ids])
+
+
 def main():
     env = os.environ
     units = [u for u in (env.get("WATCH_UNITS") or "").split(",") if u]
@@ -67,8 +98,7 @@ def main():
     if "--dry" in sys.argv:
         sender = Printer()
     else:
-        sender = Telegram(env["TG_TOKEN"],
-                          env.get("WATCH_CHAT") or env["TG_CHANNEL"])
+        sender = admins(env["WATCH_ENV"])
     try:
         state = json.load(open(path))
     except (OSError, ValueError):
