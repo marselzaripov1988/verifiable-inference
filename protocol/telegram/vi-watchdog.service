@@ -1,0 +1,10 @@
+[Unit]
+Description=Сторож ботов: тревога в Telegram, если бот стоит или молчит
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/vi-tg.env
+Environment=WATCH_UNITS=vi-arb,vi-arb-a7,vi-arb-a8,vi-lane,vi-trader,vi-feed,vi-jobs
+Environment=WATCH_JOURNALS=arb-2=/root/arb-live/arb-journal.jsonl,агент 7=/root/arb-a7/arb-journal.jsonl,агент 8=/root/arb-a8/arb-journal.jsonl
+Environment=WATCH_SILENT=3600
+ExecStart=/usr/bin/python3 /opt/vi-feed/watchdog.py
