@@ -6,11 +6,11 @@ use agent_account::trade::Execute as Trade;
 use cosmwasm_std::{coins, Addr, Empty};
 use cw_multi_test::{App, AppBuilder, AppResponse, Contract, ContractWrapper, Executor};
 
-const ALICE: &str = "alice";
-const BOB: &str = "bob";
-const CAROL: &str = "carol";
-const RUNTIME: &str = "runtime";
-const TREASURY: &str = "treasury";
+pub(crate) const ALICE: &str = "alice";
+pub(crate) const BOB: &str = "bob";
+pub(crate) const CAROL: &str = "carol";
+pub(crate) const RUNTIME: &str = "runtime";
+pub(crate) const TREASURY: &str = "treasury";
 
 fn market_code() -> Box<dyn Contract<Empty>> {
     Box::new(ContractWrapper::new(execute, instantiate, query))
@@ -54,15 +54,15 @@ fn cw20_code() -> Box<dyn Contract<Empty>> {
     ))
 }
 
-struct Env_ {
-    app: App,
-    factory: Addr,
-    collection: Addr,
-    market: Addr,
-    bartr: Addr,
+pub(crate) struct Env_ {
+    pub(crate) app: App,
+    pub(crate) factory: Addr,
+    pub(crate) collection: Addr,
+    pub(crate) market: Addr,
+    pub(crate) bartr: Addr,
 }
 
-fn setup() -> Env_ {
+pub(crate) fn setup() -> Env_ {
     let mut app = AppBuilder::new().build(|router, _, storage| {
         for who in [ALICE, BOB, CAROL, "whale"] {
             router
@@ -164,7 +164,7 @@ fn setup() -> Env_ {
 }
 
 impl Env_ {
-    fn create_agent(&mut self, owner: &str, deposit: u128) -> Addr {
+    pub(crate) fn create_agent(&mut self, owner: &str, deposit: u128) -> Addr {
         let res = self
             .app
             .execute_contract(
@@ -182,7 +182,7 @@ impl Env_ {
         cosmwasm_std::from_json(res.data.unwrap()).unwrap()
     }
 
-    fn nft_owner(&self, agent: &Addr) -> String {
+    pub(crate) fn nft_owner(&self, agent: &Addr) -> String {
         let res: cw721::OwnerOfResponse = self
             .app
             .wrap()
@@ -197,14 +197,14 @@ impl Env_ {
         res.owner
     }
 
-    fn account(&self, agent: &Addr) -> agent_account::Account {
+    pub(crate) fn account(&self, agent: &Addr) -> agent_account::Account {
         self.app
             .wrap()
             .query_wasm_smart(agent, &agent_account::QueryMsg::Account {})
             .unwrap()
     }
 
-    fn can_read(&self, agent: &Addr, who: &str) -> bool {
+    pub(crate) fn can_read(&self, agent: &Addr, who: &str) -> bool {
         self.app
             .wrap()
             .query_wasm_smart(
@@ -216,7 +216,7 @@ impl Env_ {
             .unwrap()
     }
 
-    fn balance(&self, who: &str) -> u128 {
+    pub(crate) fn balance(&self, who: &str) -> u128 {
         self.app
             .wrap()
             .query_balance(who, NATIVE_DENOM)
@@ -225,7 +225,7 @@ impl Env_ {
             .u128()
     }
 
-    fn bartr_balance(&self, who: &str) -> u128 {
+    pub(crate) fn bartr_balance(&self, who: &str) -> u128 {
         let res: cw20::BalanceResponse = self
             .app
             .wrap()
@@ -239,7 +239,7 @@ impl Env_ {
         res.balance.u128()
     }
 
-    fn agent_exec(
+    pub(crate) fn agent_exec(
         &mut self,
         sender: &str,
         agent: &Addr,
@@ -249,7 +249,7 @@ impl Env_ {
             .execute_contract(Addr::unchecked(sender), agent.clone(), msg, &[])
     }
 
-    fn list(&mut self, seller: &str, agent: &Addr, hook: &NftHook) -> anyhow::Result<AppResponse> {
+    pub(crate) fn list(&mut self, seller: &str, agent: &Addr, hook: &NftHook) -> anyhow::Result<AppResponse> {
         self.app.execute_contract(
             Addr::unchecked(seller),
             self.collection.clone(),
@@ -262,7 +262,7 @@ impl Env_ {
         )
     }
 
-    fn list_axm(&mut self, seller: &str, agent: &Addr, price: u128) {
+    pub(crate) fn list_axm(&mut self, seller: &str, agent: &Addr, price: u128) {
         self.list(
             seller,
             agent,
@@ -270,12 +270,13 @@ impl Env_ {
                 price: Uint128::new(price),
                 denom: Some(NATIVE_DENOM.into()),
                 cw20: None,
+                name: None,
             },
         )
         .unwrap();
     }
 
-    fn listing(&self, agent: &Addr) -> Option<Listing> {
+    pub(crate) fn listing(&self, agent: &Addr) -> Option<Listing> {
         self.app
             .wrap()
             .query_wasm_smart(
@@ -288,7 +289,7 @@ impl Env_ {
     }
 }
 
-fn set_runtime(env: &mut Env_, owner: &str, agent: &Addr) {
+pub(crate) fn set_runtime(env: &mut Env_, owner: &str, agent: &Addr) {
     let expires_at = env.app.block_info().time.seconds() + 86_400;
     env.agent_exec(
         owner,
@@ -314,7 +315,7 @@ fn runtime_trade() -> agent_account::ExecuteMsg {
     })
 }
 
-fn err_text(res: anyhow::Result<AppResponse>) -> String {
+pub(crate) fn err_text(res: anyhow::Result<AppResponse>) -> String {
     format!("{:?}", res.unwrap_err())
 }
 
@@ -486,6 +487,7 @@ fn buyer_pays_in_bartr() {
             price: Uint128::new(10_000),
             denom: None,
             cw20: Some(bartr),
+                name: None,
         },
     )
     .unwrap();
@@ -628,6 +630,7 @@ fn only_the_seller_manages_a_listing_and_only_agent_nfts_are_accepted() {
                 price: Uint128::new(1),
                 denom: Some(NATIVE_DENOM.into()),
                 cw20: None,
+                name: None,
             })
             .unwrap(),
         }),
@@ -642,16 +645,19 @@ fn only_the_seller_manages_a_listing_and_only_agent_nfts_are_accepted() {
             price: Uint128::new(1),
             denom: Some("ujunk".into()),
             cw20: None,
+                name: None,
         },
         NftHook::List {
             price: Uint128::new(1),
             denom: None,
             cw20: Some("junk_token".into()),
+                name: None,
         },
         NftHook::List {
             price: Uint128::zero(),
             denom: Some(NATIVE_DENOM.into()),
             cw20: None,
+                name: None,
         },
     ] {
         assert!(env.list(ALICE, &agent2, &hook).is_err());
@@ -723,8 +729,11 @@ mod spot_mock {
                     res = res.add_message(pull(&token1)?);
                 }
                 res.add_message(send_token(&token, &sender, amount / price)?)
+                    .add_attribute("token_bought", (amount / price).to_string())
             } else {
-                let res = Response::new().add_message(pull(&token)?);
+                let res = Response::new()
+                    .add_message(pull(&token)?)
+                    .add_attribute("token_bought", (amount * price).to_string());
                 if token1 == "uaxm" {
                     res.add_message(BankMsg::Send {
                         to_address: sender.clone(),

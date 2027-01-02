@@ -18,6 +18,7 @@ zeroize = "=1.8.1"
 base64ct = "=1.6.0"
 
 [dev-dependencies]
+domain-zone = { path = "../domain-zone" }
 agent-account = { path = "../agent-account" }
 agent-factory = { path = "../agent-factory" }
 agent-collection = { path = "../agent-collection", features = ["library"] }
