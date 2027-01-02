@@ -129,6 +129,11 @@ DEFAULTS = {
     # Круг сорвался в блоке (разницу забрали раньше) — этот же круг не
     # пробовать route_cooldown с; другие круги бот шлёт как обычно.
     "route_cooldown": 900,
+    # Несколько ботов кругов на одном сервере: круг (те же пулы) за claim_ttl
+    # секунд отправляет только тот, кто первым занял его в claim_dir. Иначе
+    # два бота шлют один круг в один блок, второй срывается и платит газ.
+    "claim_dir": None,
+    "claim_ttl": 30,
     # Мандат агента.
     "mandate": "static",           # "static" — пределы из настроек; "model"
     "mandate_every": 86400,        # как часто спрашивать агента, с
@@ -839,12 +844,17 @@ class ArbBot:
                 self.journal("skip", why="газ по симуляции съедает выигрыш",
                              gas=gas, **info)
                 return None
+        if not self.claim(o.key()):
+            self.hour_note(self.clock(), why="этот круг уже отправил другой бот")
+            self.journal("skip", why="этот круг уже отправил другой бот", **info)
+            return None
         try:
             res = self.wallet.send({"trade": msg}, contract=self.cfg["account"])
         except Exception as e:
             self.stats["failed"] += 1
-            self.fails += 1
             err = str(e)
+            if "insufficient funds" not in err:
+                self.fails += 1
             if "insufficient funds" in err:
                 pause = int(self.cfg["funds_pause"])
                 why = "на кошельке, который платит газ, не хватает AXM"
@@ -892,6 +902,32 @@ class ArbBot:
         self.stats["gross"] += o.gross
         self.journal("sent", txhash=res.get("txhash"), fee=fee, **info)
         return res
+
+    def claim(self, key):
+        """True — круг свободен и теперь занят этим ботом."""
+        d = self.cfg.get("claim_dir")
+        if not d:
+            return True
+        import hashlib
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, hashlib.sha1(key.encode()).hexdigest()[:16])
+        now = time.time()
+        ttl = float(self.cfg.get("claim_ttl") or 30)
+        for _ in range(2):
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    if now - os.path.getmtime(path) < ttl:
+                        return False
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+                continue
+            os.write(fd, self.cfg["account"].encode())
+            os.close(fd)
+            return True
+        return False
 
     def run(self, once=False):
         while True:

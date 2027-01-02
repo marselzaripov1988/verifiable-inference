@@ -442,6 +442,34 @@ class Bot(unittest.TestCase):
             bot.step()                               # круг ушёл
             self.assertTrue(any("trade" in m for m in w.sent))
 
+    def test_claim_one_bot_per_route(self):
+        with tempfile.TemporaryDirectory() as d:
+            bots = []
+            for i in range(2):
+                sub = os.path.join(d, str(i)); os.makedirs(sub)
+                w = FakeWallet()
+                bots.append((arb_bot.ArbBot(self.cfg(sub, dry_run=False,
+                                                    claim_dir=os.path.join(d, "claims")),
+                                            lcd=FakeLcd(snap_triangle()), wallet=w,
+                                            clock=lambda: 86400 * 3), w))
+            for b, _ in bots:
+                b.step()
+            sent = [sum("trade" in m for m in w.sent) for _, w in bots]
+            self.assertEqual(sent, [1, 0])
+
+    def test_no_gas_is_not_a_failure_streak(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = FakeWallet()
+            w.send = lambda msg, contract=None: (_ for _ in ()).throw(
+                RuntimeError("insufficient funds"))
+            clock = [86400 * 3]
+            bot = arb_bot.ArbBot(self.cfg(d, dry_run=False), lcd=FakeLcd(snap_triangle()),
+                                 wallet=w, clock=lambda: clock[0])
+            for _ in range(3):
+                bot.step()
+                clock[0] = bot.pause_until
+            self.assertEqual(bot.fails, 0)
+
     def test_repeated_failures_back_off(self):
         with tempfile.TemporaryDirectory() as d:
             w = FakeWallet()
