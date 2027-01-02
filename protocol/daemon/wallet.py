@@ -344,7 +344,10 @@ class Wallet:
                 number, seq = self._account
                 try:
                     gas = self.simulate(msg, funds, contract, sequence=seq)
-                    gas = max(int(gas * self.gas_adjustment), 50000)
+                    # Малый запас (1.05) на коротких вызовах вроде withdraw
+                    # меньше разброса записи в хранилище: 01.01 снятие газа
+                    # из сейфа восемь раз упало с out of gas на 150 единиц.
+                    gas = max(int(gas * self.gas_adjustment), gas + 20000, 50000)
                     raw = self._build(msg, funds, contract, seq, gas, number)
                     h = self._broadcast(raw)
                 except tx.TxFailed as e:
