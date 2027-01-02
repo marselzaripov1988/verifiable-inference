@@ -115,3 +115,12 @@ cargo test   # сквозные сценарии: фабрика → колле�
 RUSTFLAGS='-C link-arg=-s' cargo +1.81.0 build --release --lib --target wasm32-unknown-unknown
 cosmwasm-check target/wasm32-unknown-unknown/release/agent_market.wasm
 ```
+
+## Обновление в axiome-3
+
+[deploy/upgrade_market.py](deploy/upgrade_market.py) ставит новый код на
+действующий рынок `axm1mn4q…8a86`: загрузка `deploy/agent_market.wasm`
+(sha256 сверяется), `migrate`, адрес зоны в настройки, проверка из
+цепочки (новый код, зона, условия аукциона, число лотов то же). Подписывает
+админ рынка `axm1e4r6…4l67`. Сначала `--dry-run`: сделок нет, только
+проверки и оценка расхода (~6 AXM с запасом, по расчёту ~4,2 AXM).
