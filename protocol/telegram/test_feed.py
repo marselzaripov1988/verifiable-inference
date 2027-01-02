@@ -314,9 +314,10 @@ def main():
                           "pnl": 21028354, "trades": 6, "drawdown": 0,
                           "score": 7885632}]}])
     b3.out.clear()
-    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 500)
-    check("рейтинг", len(b3.out) == 1 and "1. arb-2.agents.axm: +21.03 AXM, "
-          "сделок 6" in b3.out[0], b3.out)
+    feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 500,
+                  agents={"jobs": "Инференс"})
+    check("рейтинг", len(b3.out) == 1 and b3.out[0].startswith("🏆") and
+          "1. arb-2.agents.axm: +21.03 AXM, сделок 6" in b3.out[0], b3.out)
     b3.out.clear()
     feed.run_once(js3, st3, b3, pause=0, daily=True, now=day0 + 86400 + 5)
     check("задания: итоги дня", len(b3.out) == 1 and "заданий проверено 1, "

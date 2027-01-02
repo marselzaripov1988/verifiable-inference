@@ -685,8 +685,11 @@ def run_once(journals, state, sender, from_start=False, verbose=False,
             text = fmt(rec, verbose) if rec is not None else None
             if text:
                 texts.append(text)
+            rating = rec is not None and rec.get("kind") == "rating"
             for text in texts:
-                text = who(name, agents) + text
+                # рейтинг — обо всех агентах, подпись журнала ему не нужна
+                if not (rating and text.startswith("🏆")):
+                    text = who(name, agents) + text
                 if len(text) > TG_LIMIT:
                     text = text[:TG_LIMIT - 1] + "…"
                 try:

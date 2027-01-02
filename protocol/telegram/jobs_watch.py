@@ -46,6 +46,7 @@ log = logging.getLogger("jobs")
 
 REGISTRY = "axm1fe5dsxm3vcnwjkvlgjk9mkvqnl6ggpay3y3r94hls7g3hz4s68tqcp547r"
 BARTR = "axm1uzldhz4dvv7k7gtc7jl5ahlj84eghc52p0r6zhnjca0d20dxcfkshsd8uz"
+ZONE = "axm1ujt8ahf9sjk770advk7688k6xfwkphyhvr5hfhf00feu28p5c8rqe9ttd2"
 LEAGUE = "axm12ss25q587g5gkzgwrssgkwax5z9r0uxr0m2tcc7fwpju82x0ekmst4s0mv"
 #: известные имена агентов (зона agents.axm); JOBS_NAMES добавляет свои.
 NAMES = {"axm1642d97cffhw5ch2f28cu06hgr7pyzcpp567mwtmyzu300r9fpwastg9qwp":
@@ -90,6 +91,23 @@ def parse_tx(tx, resp, registry=REGISTRY):
     return out
 
 
+def zone_names(lcd, parent="agents.axm", zone=ZONE):
+    """Имена агентов из зоны .axm: адрес (владелец или запись) → имя."""
+    out, after = {}, None
+    while True:
+        q = {"subdomains": {"parent": parent, "limit": 100}}
+        if after:
+            q["subdomains"]["start_after"] = after
+        rows = lcd.smart(zone, q) or []
+        for r in rows:
+            addr = (r.get("records") or {}).get("address") or r.get("owner")
+            if addr:
+                out[addr] = r["name"]
+        if len(rows) < 100:
+            return out
+        after = rows[-1]["name"]
+
+
 def rating(lcd, st, names=None, league=LEAGUE, now=None):
     """Запись рейтинга, если лига обновила оценки с прошлого раза."""
     rows = lcd.smart(league, {"leaderboard": {"limit": 20}})
@@ -99,7 +117,11 @@ def rating(lcd, st, names=None, league=LEAGUE, now=None):
     if upd <= int(st.get("rating_at") or 0):
         return None
     st["rating_at"] = upd
-    names = {**NAMES, **(names or {})}
+    try:
+        found = zone_names(lcd)
+    except Exception:  # noqa: BLE001 — без зоны останутся известные имена
+        found = {}
+    names = {**NAMES, **found, **(names or {})}
     return {"kind": "rating", "updated_at": upd,
             "t": int(time.time() if now is None else now),
             "rows": [{"agent": r["agent"], "name": names.get(r["agent"]),
