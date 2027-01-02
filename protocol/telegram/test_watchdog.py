@@ -20,4 +20,11 @@ assert len(s) == 1 and "vi-arb" in s[0] and "66 мин" in s[0], s
 assert run({"vi-arb": "failed"}, {"arb": 5000}, st) == []   # без повторов
 s = run({"vi-arb": "active"}, {"arb": 10}, st)
 assert len(s) == 1 and s[0].startswith("✅"), s
+import os, tempfile
+from watchdog import admins
+with tempfile.NamedTemporaryFile("w", delete=False) as f:
+    f.write("TG_TOKEN=t\nADMINS=11, 22\n")
+m = admins(f.name)
+assert [x.chat for x in m.senders] == ["11", "22"]
+os.remove(f.name)
 print("watchdog ok")
