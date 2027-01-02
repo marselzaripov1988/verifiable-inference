@@ -148,6 +148,7 @@ pub(crate) fn setup() -> Env_ {
                 fee_collector: TREASURY.into(),
                 cw20_tokens: vec![bartr.to_string()],
                 admin: None,
+                auction: None,
             },
             &[],
             "market",

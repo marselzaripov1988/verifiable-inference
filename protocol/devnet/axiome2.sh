@@ -370,6 +370,7 @@ say "12. аукцион агента с именем из зоны"
 send wasm migrate "$MKT" "$MKT_CODE" '{}' --from alice >/dev/null
 send wasm execute "$MKT" "{\"update_config\":{\"zone\":\"$ZONE\"}}" --from alice >/dev/null
 [ "$(smart "$MKT" '{"config":{}}' | jq -r .zone)" = "$ZONE" ] || fail "зона рынка не записана"
+[ "$(smart "$MKT" '{"config":{}}' | jq -c .auction)" = '{"min_duration":3600,"max_duration":2592000,"step_bps":500,"extend_seconds":600}' ] || fail "условия аукциона после migrate: $(smart "$MKT" '{"config":{}}' | jq -c .auction)"
 ok "рынок обновлён через migrate, лоты и настройки на месте, зона $ZONE"
 
 AG2=$(send wasm execute "$FAC2" '{"create_account":{"daily_limit":"1000"}}' --from bob | attr instantiate _contract_address)

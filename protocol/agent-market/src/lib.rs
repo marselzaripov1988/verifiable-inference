@@ -16,8 +16,10 @@
 //! Аукцион (английский): продавец отправляет NFT с `{"auction":{…}}`,
 //! указав стартовую цену и длительность. Ставка — `bid` с монетами или
 //! CW20 `send` с `{"bid":{…}}`; она держится в рынке, перебитая ставка сразу
-//! возвращается. Следующая ставка выше текущей минимум на 5%. Ставка в
-//! последние 10 минут продлевает торги до «сейчас + 10 минут». После срока
+//! возвращается. Следующая ставка выше текущей минимум на шаг (по умолчанию
+//! 5%). Ставка в последние минуты (по умолчанию 10) продлевает торги. Шаг,
+//! продление и пределы срока — в настройках рынка (`auction`); лот живёт по
+//! условиям, с которыми его выставили. После срока
 //! любой вызывает `settle`: NFT уходит победителю, деньги — продавцу за
 //! вычетом комиссии, а без ставок NFT возвращается продавцу. Снять аукцион
 //! продавец может, только пока ставок нет.
@@ -40,13 +42,17 @@ pub const NATIVE_DENOM: &str = "uaxm";
 /// Комиссия площадки не больше 10%.
 pub const FEE_BPS_MAX: u16 = 1_000;
 const PAGE_MAX: u32 = 30;
-/// Аукцион: от часа до 30 дней.
+/// Условия аукциона по умолчанию: от часа до 30 дней, шаг 5%, ставка в
+/// последние 10 минут продлевает торги на 10 минут от ставки.
 pub const AUCTION_MIN_SECONDS: u64 = 3_600;
 pub const AUCTION_MAX_SECONDS: u64 = 30 * 86_400;
-/// Ставка в последние 10 минут продлевает торги на 10 минут от ставки.
 pub const AUCTION_EXTEND_SECONDS: u64 = 600;
-/// Шаг ставки — 5% от текущей.
-pub const BID_STEP_BPS: u128 = 500;
+pub const BID_STEP_BPS: u16 = 500;
+/// Пределы для администратора: шаг 0,01–50%, продление до суток, срок до
+/// года.
+const STEP_BPS_MAX: u16 = 5_000;
+const EXTEND_SECONDS_MAX: u64 = 86_400;
+const DURATION_MAX: u64 = 365 * 86_400;
 
 const CONFIG: Item<Config> = Item::new("config");
 const LISTINGS: Map<&str, Listing> = Map::new("listings");
@@ -69,6 +75,52 @@ pub struct Config {
     /// Без зоны имя в лоте указать нельзя.
     #[serde(default)]
     pub zone: Option<Addr>,
+    /// Условия новых аукционов. Идущие торги живут по условиям, с
+    /// которыми их выставили.
+    #[serde(default)]
+    pub auction: AuctionRules,
+}
+
+#[cw_serde]
+pub struct AuctionRules {
+    pub min_duration: u64,
+    pub max_duration: u64,
+    /// Шаг ставки от текущей, в сотых долях процента (500 = 5%).
+    pub step_bps: u16,
+    /// Ставка ближе этого к концу продлевает торги до «ставка + столько».
+    pub extend_seconds: u64,
+}
+
+impl Default for AuctionRules {
+    fn default() -> Self {
+        AuctionRules {
+            min_duration: AUCTION_MIN_SECONDS,
+            max_duration: AUCTION_MAX_SECONDS,
+            step_bps: BID_STEP_BPS,
+            extend_seconds: AUCTION_EXTEND_SECONDS,
+        }
+    }
+}
+
+fn check_rules(r: &AuctionRules) -> StdResult<()> {
+    if r.min_duration == 0 || r.min_duration > r.max_duration || r.max_duration > DURATION_MAX {
+        return Err(bad("durations must satisfy 0 < min <= max <= 365 days"));
+    }
+    if r.step_bps == 0 || r.step_bps > STEP_BPS_MAX {
+        return Err(bad("step_bps must be from 1 to 5000"));
+    }
+    if r.extend_seconds > EXTEND_SECONDS_MAX {
+        return Err(bad("extend_seconds must be at most 86400"));
+    }
+    Ok(())
+}
+
+fn default_step() -> u16 {
+    BID_STEP_BPS
+}
+
+fn default_extend() -> u64 {
+    AUCTION_EXTEND_SECONDS
 }
 
 #[cw_serde]
@@ -112,6 +164,11 @@ pub struct Auction {
     pub bids: u32,
     #[serde(default)]
     pub name: Option<String>,
+    /// Шаг и продление этого лота — из настроек на момент выставления.
+    #[serde(default = "default_step")]
+    pub step_bps: u16,
+    #[serde(default = "default_extend")]
+    pub extend_seconds: u64,
 }
 
 #[cw_serde]
@@ -122,6 +179,9 @@ pub struct InstantiateMsg {
     pub cw20_tokens: Vec<String>,
     /// Без поля — тот, кто создаёт рынок.
     pub admin: Option<String>,
+    /// Без поля — условия по умолчанию.
+    #[serde(default)]
+    pub auction: Option<AuctionRules>,
 }
 
 #[cw_serde]
@@ -149,6 +209,8 @@ pub enum ExecuteMsg {
         cw20_tokens: Option<Vec<String>>,
         /// Адрес доменной зоны; пустая строка убирает её.
         zone: Option<String>,
+        /// Условия новых аукционов; на идущие торги не влияют.
+        auction: Option<AuctionRules>,
     },
 }
 
@@ -299,7 +361,9 @@ pub fn instantiate(
         fee_collector: deps.api.addr_validate(&msg.fee_collector)?,
         cw20_tokens: validate_all(deps.as_ref(), msg.cw20_tokens)?,
         zone: None,
+        auction: msg.auction.unwrap_or_default(),
     };
+    check_rules(&config.auction)?;
     CONFIG.save(deps.storage, &config)?;
     Ok(Response::new().add_attribute("action", "instantiate"))
 }
@@ -402,6 +466,7 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             fee_collector,
             cw20_tokens,
             zone,
+            auction,
         } => {
             let mut config = config;
             if info.sender != config.admin {
@@ -419,6 +484,10 @@ pub fn execute(deps: DepsMut, env: Env, info: MessageInfo, msg: ExecuteMsg) -> S
             }
             if let Some(tokens) = cw20_tokens {
                 config.cw20_tokens = validate_all(deps.as_ref(), tokens)?;
+            }
+            if let Some(rules) = auction {
+                check_rules(&rules)?;
+                config.auction = rules;
             }
             if let Some(zone) = zone {
                 config.zone = if zone.is_empty() {
@@ -489,8 +558,12 @@ fn list(
             if start_price.is_zero() {
                 return Err(bad("start_price must be positive"));
             }
-            if !(AUCTION_MIN_SECONDS..=AUCTION_MAX_SECONDS).contains(&duration) {
-                return Err(bad("duration must be from 3600 seconds to 30 days"));
+            let rules = &config.auction;
+            if !(rules.min_duration..=rules.max_duration).contains(&duration) {
+                return Err(StdError::generic_err(format!(
+                    "duration must be from {} to {} seconds",
+                    rules.min_duration, rules.max_duration
+                )));
             }
             let currency = currency_of(deps.as_ref(), &config, denom, cw20)?;
             let name = check_name(deps.as_ref(), &config, &token_id, name)?;
@@ -504,6 +577,8 @@ fn list(
                 highest: None,
                 bids: 0,
                 name: name.clone(),
+                step_bps: config.auction.step_bps,
+                extend_seconds: config.auction.extend_seconds,
             };
             AUCTIONS.save(deps.storage, &token_id, &auction)?;
             AUCTIONS_BY_SELLER.save(deps.storage, (&seller, &token_id), &Empty {})?;
@@ -603,7 +678,10 @@ fn bid(
     let min = match &auction.highest {
         None => auction.start_price,
         Some(top) => {
-            let step = top.amount.multiply_ratio(BID_STEP_BPS, 10_000u128).max(Uint128::one());
+            let step = top
+                .amount
+                .multiply_ratio(auction.step_bps as u128, 10_000u128)
+                .max(Uint128::one());
             top.amount.checked_add(step)?
         }
     };
@@ -622,8 +700,8 @@ fn bid(
         at: now,
     });
     auction.bids += 1;
-    if auction.ends_at - now < AUCTION_EXTEND_SECONDS {
-        auction.ends_at = now + AUCTION_EXTEND_SECONDS;
+    if auction.ends_at - now < auction.extend_seconds {
+        auction.ends_at = now + auction.extend_seconds;
     }
     AUCTIONS.save(deps.storage, &token_id, &auction)?;
     Ok(response

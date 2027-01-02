@@ -129,6 +129,7 @@ impl Env_ {
                     fee_collector: None,
                     cw20_tokens: None,
                     zone: Some(zone.to_string()),
+                    auction: None,
                 },
                 &[],
             )
@@ -423,4 +424,60 @@ fn sale_fails_safely_if_the_name_is_taken_away() {
         &coins(300, NATIVE_DENOM),
     );
     assert!(err_text(buy).contains("no longer owned"));
+}
+
+#[test]
+fn rules_live_in_config_and_do_not_touch_running_auctions() {
+    let mut env = setup();
+    let first = env.create_agent(ALICE, 0);
+    let second = env.create_agent(ALICE, 0);
+    env.auction(ALICE, &first, 100, HOUR, None).unwrap();
+
+    let update = |env: &mut Env_, who: &str, rules: AuctionRules| {
+        env.app.execute_contract(
+            Addr::unchecked(who),
+            env.market.clone(),
+            &ExecuteMsg::UpdateConfig {
+                admin: None,
+                fee_bps: None,
+                fee_collector: None,
+                cw20_tokens: None,
+                zone: None,
+                auction: Some(rules),
+            },
+            &[],
+        )
+    };
+    let strict = AuctionRules {
+        min_duration: 60,
+        max_duration: 2 * HOUR,
+        step_bps: 2_000,
+        extend_seconds: 0,
+    };
+    assert!(err_text(update(&mut env, BOB, strict.clone())).contains("admin required"));
+    let bad_step = AuctionRules { step_bps: 0, ..strict.clone() };
+    assert!(err_text(update(&mut env, "admin", bad_step)).contains("step_bps"));
+    let bad_span = AuctionRules { min_duration: 3 * HOUR, ..strict.clone() };
+    assert!(err_text(update(&mut env, "admin", bad_span)).contains("durations"));
+    update(&mut env, "admin", strict.clone()).unwrap();
+    let cfg: Config = env.app.wrap().query_wasm_smart(&env.market, &QueryMsg::Config {}).unwrap();
+    assert_eq!(cfg.auction, strict);
+
+    // Новый лот — по новым условиям: срок до 2 ч, шаг 20%, без продления.
+    assert!(err_text(env.auction(ALICE, &second, 100, 3 * HOUR, None)).contains("from 60 to 7200"));
+    env.auction(ALICE, &second, 100, 60, None).unwrap();
+    env.bid(BOB, &second, 100).unwrap();
+    assert!(err_text(env.bid(CAROL, &second, 119)).contains("at least 120"));
+    env.bid(CAROL, &second, 120).unwrap();
+    assert_eq!(env.lot(&second).unwrap().ends_at, env.lot(&second).unwrap().started_at + 60);
+
+    // Старый лот — по условиям при выставлении: шаг 5% и продление 10 мин.
+    let lot = env.lot(&first).unwrap();
+    assert_eq!((lot.step_bps, lot.extend_seconds), (500, 600));
+    env.bid(BOB, &first, 100).unwrap();
+    env.bid(CAROL, &first, 105).unwrap();
+    env.wait(HOUR - 30);
+    env.bid(BOB, &first, 111).unwrap();
+    let now = env.app.block_info().time.seconds();
+    assert_eq!(env.lot(&first).unwrap().ends_at, now + 600);
 }
